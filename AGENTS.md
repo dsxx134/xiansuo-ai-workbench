@@ -1,0 +1,62 @@
+<!-- LOVABLE:BEGIN -->
+> [!IMPORTANT]
+> This project is connected to [Lovable](https://lovable.dev). Avoid rewriting
+> published git history — force pushing, or rebasing/amending/squashing commits
+> that are already pushed — as it rewrites history on Lovable's side and the
+> user will likely lose their project history.
+>
+> Commits you push to the connected branch sync back to Lovable and show up in
+> the editor, so keep the branch in a working state.
+
+## What Lovable manages
+
+Rules outside this block are the project's own. Change the pieces below in
+Lovable, not by hand. With the [Lovable MCP](https://mcp.lovable.dev)
+connected, `send_message` asks Lovable to do it; otherwise ask the user to
+use the editor.
+
+- **Database.** Do not add or edit `supabase/migrations/` or `drizzle/`.
+  Ask Lovable to change the schema.
+- **Generated files.** Do not edit a file whose header says it is automatically
+  generated.
+- **AI gateway.** Keep model calls on Lovable's gateway, and keep
+  `LOVABLE_API_KEY` out of browser code.
+- **Connectors.** Lovable provides native connectors. `list_connectors` shows
+  which are enabled; `add_connector` only returns the dashboard link. When a
+  connector is enabled, calls go through the connector gateway and need
+  `LOVABLE_API_KEY`. When Lovable does not provide one, users can bring their
+  own key and store it in Secrets.
+- **Secrets.** Lovable manages them. Do not put secret values in the repo.
+<!-- LOVABLE:END -->
+
+## Workbench architecture
+- Layering: the base (understand → confirm → run steps → human decisions → results, plus reusable materials) knows no specific playbook; a playbook/SOP is data (`builtin-playbooks.ts` or owner tables). Never hard-code one scenario into the engine, routes or navigation — the owner wants many SOPs on one base.
+- Preserve TanStack Start's pinned versions and file routes; imported source is adapted to this runtime rather than replacing its entry points.
+- `workbench-engine.ts` owns pure task transitions over generic steps/outputs/decisions; server mutations apply them with revision checks so multiple views cannot silently overwrite progress.
+- Browser-submitted actions use `userActionSchema`; AI-result actions (`claim`, `understood`, `output`, `fail`) are applied only by server AI routes, so output is never presented as AI work unless the model produced it.
+- AI steps are claimed first; failures pause the task and are never auto-retried (no duplicate spend), except one format repair in `model-harness.ts`.
+- All model calls go through `askJson` (`model.server.ts`); env `LLM_*` selects the own relay, else the preview Gateway.
+- Shell images (logo, favicon) live in `public/` so self-hosting needs no asset CDN.
+- Store each task, result, material, workflow version, and event in owner-scoped Cloud tables; browser state is only transient UI state. Imports keep parsed text only, never file bytes.
+- All private functions require generated Cloud auth middleware; streaming routes validate the caller separately and consume Gateway SDK streams exactly once.
+- `mock/demo.ts` contains only the fixed labeled sample; only tasks flagged `sample` may use it, and their results are stored as samples.
+- Keep workflow versions immutable (old step shapes parse with defaults); publish or rollback affects future tasks, and publish/contact/spend confirmation cannot be disabled by configuration.
+- Client real names are masked at display time only (demo mode), via the store's `mask`; apply it wherever material-derived text is shown.
+- Use `useWebMCP` only in the page exposing the matching controls, share parameter-based mutations, and never expose approval or consequential actions through browser tools.
+- Original GitHub updates use on-demand API branches/PRs; do not replace repository metadata or claim platform saves automatically update the source repo.
+- A SOP is drafted (pasted flow, finished task, or reference draft), reviewed step by step by the owner, trial-run, then fixed; only a version with a completed real run can be fixed (`cleanRuns`, enforced server-side) and any new version returns to trial. Built-in playbooks are unreviewed reference drafts, never presented as the owner's SOP.
+- A step's `ask` makes the engine stop for human input before AI starts that step; `attach` adds materials or notes mid-task. Both are base capabilities, not SOP-specific code.
+- Knowledge files (`kind = knowledge`) map one-to-one to paths in a local workspace folder; `knowledge.ts` owns the pure category/index rules and `local-workspace.ts` the browser file access. AI only writes `proposed_category`; categories change when the owner settles the proposal, and the only local write is `.xiansuo/knowledge-index.json`.
+- The client receives only the opening text of knowledge files; full text stays server-side and is searched with `searchKnowledge`.
+- Task grouping (project, priority, horizon) lives in columns outside task `state`/`revision`, with pure rules in `task-tree.ts`; reorganising never creates, deletes or edits tasks or results, so it cannot clash with execution progress.
+- Every layout change goes through one server path that snapshots the previous layout first (backups are restorable); the client queues layout saves so rapid changes apply in order.
+- One assistant route serves every board's side panel and only returns proposals; a proposal takes effect solely through a user-confirmed server function (knowledge proposals stay in `proposed_category`, SOP proposals become a new trial version).
+- Chat history is one owner-scoped thread shared across boards so context carries over; results have no board of their own and are reached through their task.
+- A real task starts only when it references the owner's own SOP with no unsaved step edits (`sopDirty`); only server `adoptSop` clears it, and it checks `similarSops` before creating — one reusable SOP per kind of work.
+- Step output = `items` (one object, one card, one result row); `content` is derived; confirmed outputs are also filed to the step's `outputPath` in the knowledge base, best-effort.
+- Per-step material picks stay in task state (`stepMaterials`), not the SOP; empty knowledge folders live in `settings.kb.folders`.
+- Store `panel` switches the right panel (chat / work process); `returnTo` gives cross-board detours a way back.
+- Run mode = `AUTH_MODE` + `VITE_AUTH_MODE` (`cloud` | `wechat` | `local`); only `resolveCaller` decides the caller, and server functions use `requireUser`.
+- Outside `cloud`, data goes through `selfhost-db.server.ts` (role switch per transaction keeps row-level isolation); add a query shape there and in its test before using it.
+- Schema changes stay in `drizzle/migrations`; `selfhost/schema.sql` only adds what plain PostgreSQL lacks.
+- Machine-specific addresses stay in project memory, never in the repo.
