@@ -1,11 +1,11 @@
-import { INDEX_DIR, INDEX_NAME, MAX_CHARS, isReadable } from './knowledge';
+import { INDEX_DIR, INDEX_NAME, MAX_CHARS, MAX_FILES, MAX_FILE_BYTES, MAX_UNPACKED_BYTES, isReadable } from './knowledge';
 
 // 压缩包导入的纯规则：哪些文件收、哪些跳过、为什么。压缩包在浏览器里解开，只保存文字。
-export const ZIP_MAX_BYTES = 50 * 1024 * 1024; // 压缩包本身
-export const ZIP_MAX_UNPACKED = 200 * 1024 * 1024; // 解开后总大小
-export const ZIP_MAX_ENTRIES = 2000; // 解开后文件个数
-export const ZIP_MAX_FILE = 2 * 1024 * 1024; // 单个文字文件
-export const ZIP_LIMITS_TEXT = '压缩包不超过 50 MB；解开后不超过 200 MB、2000 个文件；单个文字文件不超过 2 MB';
+export const ZIP_MAX_BYTES = 100 * 1024 * 1024; // 压缩包本身
+export const ZIP_MAX_UNPACKED = MAX_UNPACKED_BYTES; // 解开后总大小（500 MB）
+export const ZIP_MAX_ENTRIES = MAX_FILES; // 解开后文件个数（5000 个）
+export const ZIP_MAX_FILE = MAX_FILE_BYTES; // 单个文字文件（2 MB）
+export const ZIP_LIMITS_TEXT = '压缩包不超过 100 MB；解开后不超过 500 MB、5000 个文件；单个文字文件不超过 2 MB';
 
 export interface ZipEntry { name: string; size: number }
 export interface ZipPlan { root: string; accept: { name: string; path: string }[]; index: string | null; skipped: { path: string; reason: string }[]; error: string | null }
@@ -13,7 +13,7 @@ export interface ZipPlan { root: string; accept: { name: string; path: string }[
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
 export function checkZipFile(name: string, size: number): string | null {
   if (!/\.zip$/i.test(name)) return '请选择 .zip 压缩包（rar、7z 请先另存为 zip）';
-  if (size > ZIP_MAX_BYTES) return `这个压缩包有 ${mb(size)}，超过 50 MB 的上限，请分成几个再传`;
+  if (size > ZIP_MAX_BYTES) return `这个压缩包有 ${mb(size)}，超过 100 MB 的上限，请分成几个再传`;
   if (size === 0) return '这个压缩包是空的';
   return null;
 }
@@ -26,14 +26,15 @@ export function planZip(zipName: string, entries: ZipEntry[]): ZipPlan {
   const files = entries.map((e) => ({ ...e, name: e.name.replace(/\\/g, '/') })).filter((e) => !e.name.endsWith('/'));
   const none = (error: string): ZipPlan => ({ root, accept: [], index: null, skipped: [], error });
   if (!files.length) return none('压缩包里没有文件');
-  if (files.length > ZIP_MAX_ENTRIES) return none(`压缩包里有 ${files.length} 个文件，超过 2000 个的上限，请分成几个再传`);
+  if (files.length > ZIP_MAX_ENTRIES) return none(`压缩包里有 ${files.length} 个文件，超过 ${ZIP_MAX_ENTRIES} 个的上限，请分成几个再传`);
   const total = files.reduce((n, e) => n + e.size, 0);
-  if (total > ZIP_MAX_UNPACKED) return none(`解开后有 ${mb(total)}，超过 200 MB 的上限，请分成几个再传`);
+  if (total > ZIP_MAX_UNPACKED) return none(`解开后有 ${mb(total)}，超过 500 MB 的上限，请分成几个再传`);
   // 整个压缩包只包着一个文件夹时，去掉这一层，路径从文件夹里面算起。
   const tops = new Set(files.filter((e) => !hidden(e.name)).map((e) => e.name.split('/')[0]));
   const strip = tops.size === 1 && files.every((e) => hidden(e.name) || e.name.includes('/')) ? `${[...tops][0]}/` : '';
   const rel = (name: string) => (strip && name.startsWith(strip) ? name.slice(strip.length) : name);
   const plan: ZipPlan = { root, accept: [], index: null, skipped: [], error: null };
+  const seen = new Set<string>();
   for (const e of files) {
     const path = rel(e.name);
     if (unsafe(e.name)) { plan.skipped.push({ path, reason: '路径不正常' }); continue; }
@@ -42,7 +43,10 @@ export function planZip(zipName: string, entries: ZipEntry[]): ZipPlan {
     if (!isReadable(e.name)) { plan.skipped.push({ path, reason: '不是文字文件（目前只收 .md .txt .csv .json .html）' }); continue; }
     if (e.size === 0) { plan.skipped.push({ path, reason: '空文件' }); continue; }
     if (e.size > ZIP_MAX_FILE) { plan.skipped.push({ path, reason: `超过 2 MB（${mb(e.size)}）` }); continue; }
-    plan.accept.push({ name: e.name, path: path.slice(0, 500) });
+    const clean = path.slice(0, 500);
+    if (seen.has(clean)) { plan.skipped.push({ path, reason: '和压缩包里另一份路径重名' }); continue; }
+    seen.add(clean);
+    plan.accept.push({ name: e.name, path: clean });
   }
   plan.accept.sort((a, b) => a.path.localeCompare(b.path, 'zh'));
   return plan;

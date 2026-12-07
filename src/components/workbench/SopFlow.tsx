@@ -26,7 +26,7 @@ export function SopFlow({ steps }: { steps: WorkflowStep[] }) {
               <p className="text-xs text-muted-foreground">交出</p>
               <p className="mt-0.5 flex items-center gap-1.5"><FileOutput className="size-3.5 text-muted-foreground" />{risky ? '你的决定' : s.outputName || s.output}</p>
               {!risky && s.outputPath && <p className="mt-1 truncate text-xs text-muted-foreground">存到 知识库 / {s.outputPath}</p>}
-              <p className={`mt-2 flex items-center gap-1.5 text-xs ${s.requiresConfirmation || risky ? 'text-attention-foreground' : 'text-muted-foreground'}`}><UserCheck className="size-3.5" />{s.requiresConfirmation || risky ? '停下来，你确认或微调后才往下' : '做完直接往下'}</p>
+              <p className={`mt-2 flex items-center gap-1.5 text-xs ${s.requiresConfirmation || risky || s.pauseOnQuestion ? 'text-attention-foreground' : 'text-muted-foreground'}`}><UserCheck className="size-3.5" />{s.requiresConfirmation || risky ? '停下来，你确认或微调后才往下' : s.pauseOnQuestion ? '做完直接往下；有疑问必须当场停' : '做完直接往下'}</p>
             </div>
           </div>
         </li>

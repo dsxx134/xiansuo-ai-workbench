@@ -32,6 +32,7 @@ HOST=127.0.0.1 PORT=3300 node --env-file=.env .output/server/index.mjs
 ## 必须知道的边界
 
 - **只监听本机地址（127.0.0.1）。** 本机模式没有登录，任何能访问到这个端口的人都等于机主。不要把它放到公网或局域网上；多人使用需要云端版。
+- **只认从本机地址打开的请求。** 用别的域名或局域网地址访问、或浏览器里别的网站发来的请求都会被拒绝。确实需要时在 `.env` 的 `LOCAL_ALLOWED_HOSTS` 里写明地址，并自己负责不让别人访问到。
 - **数据只在你的 PostgreSQL 里。** 自己定期备份：`pg_dump -Fc 库名 > 备份文件`；恢复用 `pg_restore`。
 - **AI 费用由你的接口方收取。** 每一步 AI 工作调用一次模型；失败不会自动重跑。
 - **知识库只保存文字。** 支持 txt / md / csv / json / html；原始文件不上传、不保存。
@@ -48,3 +49,13 @@ HOST=127.0.0.1 PORT=3300 node --env-file=.env .output/server/index.mjs
 | 体检接口 `db: down` | PostgreSQL 没启动或 `DATABASE_URL` 不对 |
 | 保存失败 | 日志里的 `db.failed`（带是哪张表、哪种操作） |
 | 一直停在“等你确认” | 不是故障：这一步需要你点确认或补充资料 |
+
+## 让 Claude Code、Codex 这类 Agent 工具连上你的工作台
+
+本机单人模式下不用登录。工作台跑起来后，到“设置 → 连接我的 Agent”复制一条命令即可，例如：
+
+```bash
+claude mcp add --transport http workbench http://localhost:3000/mcp
+```
+
+Agent 可以读你的任务、SOP、成果和知识库，也可以替你新建一件事；确认、开始、发布、删除仍只能你本人在工作台里点。只在自己电脑上用就不要把端口暴露到公网。

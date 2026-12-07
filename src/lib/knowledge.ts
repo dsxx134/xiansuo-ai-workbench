@@ -2,7 +2,9 @@
 export const INDEX_DIR = '.xiansuo';
 export const INDEX_NAME = 'knowledge-index.json';
 export const UNSORTED = '未分类';
-export const MAX_FILES = 300;
+export const MAX_FILES = 5000;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_UNPACKED_BYTES = 500 * 1024 * 1024;
 export const MAX_CHARS = 40000;
 // 预置的一级分类：资料先往这里归；不够用时和 AI 对话补充新的一级分类。
 export const PRESET_CATEGORIES = ['我的业务', '客户资料', '内容素材', '成交话术', '案例', '流程方法'] as const;

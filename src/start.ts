@@ -3,6 +3,7 @@ import { createStart, createCsrfMiddleware, createMiddleware } from "@tanstack/r
 import { renderErrorPage } from "./lib/error-page";
 import { attachSupabaseAuth } from "@/integrations/supabase/auth-attacher";
 import { CLIENT_AUTH_MODE } from "./lib/hosting";
+import { PREVIEW_SESSION_HEADER, isAuthError, notifyAuthError, readPreviewSessionToken } from "./lib/preview-session";
 
 const errorMiddleware = createMiddleware().server(async ({ next }) => {
   try {
@@ -44,6 +45,17 @@ const csrfMiddleware = createCsrfMiddleware({
   filter: (ctx) => ctx.handlerType === "serverFn",
 });
 
+// 公众号登录模式下：内嵌预览环境 Cookie 被浏览器拦截时自动附带短期签名通行证；服务端返回 Unauthorized 时通知全局做一次登录态核验。
+const attachPreviewSession = createMiddleware({ type: "function" }).client(async ({ next }) => {
+  const token = readPreviewSessionToken();
+  try {
+    return await next({ headers: token ? { [PREVIEW_SESSION_HEADER]: token } : {} });
+  } catch (err) {
+    if (isAuthError(err)) notifyAuthError();
+    throw err;
+  }
+});
+
 // requestMiddleware runs on every request; functionMiddleware only on server functions, where
 // client sendContext is unvalidated input. Append to these arrays, never replace them.
 // Enabling Lovable Cloud adds functionMiddleware: [attachSupabaseAuth], the bearer token that
@@ -51,7 +63,11 @@ const csrfMiddleware = createCsrfMiddleware({
 // user-managed Supabase project is connected, no middleware here sets Authorization, and the
 // project did not intentionally replace it.
 export const startInstance = createStart(() => ({
-  // 云端登录才需要带登录令牌；自己的服务器 / 本机模式靠 Cookie。
-  functionMiddleware: CLIENT_AUTH_MODE === "cloud" ? [attachSupabaseAuth] : [],
+  // 云端登录带登录令牌；公众号模式在预览 Cookie 被拦截时自动附带短期通行证并监听失效；本机模式不附加。
+  functionMiddleware: CLIENT_AUTH_MODE === "cloud" && Boolean(import.meta.env["VITE_SUPABASE_URL"] && import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"])
+    ? [attachSupabaseAuth]
+    : CLIENT_AUTH_MODE === "wechat"
+      ? [attachPreviewSession]
+      : [],
   requestMiddleware: [errorMiddleware, csrfMiddleware, requestLog],
 }));

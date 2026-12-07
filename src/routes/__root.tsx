@@ -13,6 +13,7 @@ import { useEffect, type ReactNode } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { WorkbenchProvider } from "../lib/workbench-store";
 import { AuthProvider } from "../lib/auth-context";
+import { LoginDialog } from "../components/workbench/LoginDialog";
 import { AppShell } from "../components/workbench/AppShell";
 
 import appCss from "../styles.css?url";
@@ -100,7 +101,6 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         rel: "stylesheet",
         href: appCss,
       },
-      { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&display=swap" },
       { rel: "icon", href: "/favicon.png", type: "image/png" },
     ],
   }),
@@ -130,7 +130,7 @@ function RootComponent() {
   return (
     <QueryClientProvider client={queryClient}>
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-      <AuthProvider><WorkbenchProvider><AppShell><Outlet /></AppShell><Toaster /></WorkbenchProvider></AuthProvider>
+      <AuthProvider><WorkbenchProvider><AppShell><Outlet /></AppShell><Toaster /></WorkbenchProvider><LoginDialog /></AuthProvider>
     </QueryClientProvider>
   );
 }

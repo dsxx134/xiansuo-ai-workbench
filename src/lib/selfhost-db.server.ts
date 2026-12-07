@@ -10,20 +10,27 @@ interface DbError { message: string; code: string }
 interface Result { data: unknown; error: DbError | null; count: number | null }
 type Bind = (value: unknown) => string;
 
-const TABLES = new Set(['workbench_tasks', 'workbench_results', 'workbench_playbooks', 'workbench_versions', 'workbench_events', 'workbench_rewrites', 'workbench_settings', 'workbench_materials', 'workbench_task_layout_backups', 'workbench_chat_messages']);
+const TABLES = new Set(['workbench_tasks', 'workbench_results', 'workbench_playbooks', 'workbench_versions', 'workbench_events', 'workbench_rewrites', 'workbench_settings', 'workbench_materials', 'workbench_task_layout_backups', 'workbench_chat_messages', 'workbench_memories']);
 const CONFLICT: Record<string, string> = { workbench_settings: 'owner_id' };
-const RPCS = new Set(['apply_workbench_task', 'publish_workbench_version']);
+// 这些参数是数据库数组（不是 JSON），原样传给数据库。
+const ARRAY_ARGS = new Set(['p_ids']);
+const RPCS = new Set(['apply_workbench_task', 'publish_workbench_version', 'delete_workbench_tasks', 'delete_workbench_result', 'wipe_workbench_data']);
 
 let shared: pg.Pool | undefined;
+let sharedUrl: string | undefined;
 export function pool(): pg.Pool {
-  if (shared) return shared;
   const connectionString = process.env['DATABASE_URL'];
   if (!connectionString) throw new Error('DATABASE_URL 未配置');
+  if (shared && sharedUrl === connectionString) return shared;
+  if (shared) void shared.end().catch(() => undefined);
   const iso = (v: string) => new Date(v.includes('T') ? v : `${v.replace(' ', 'T')}${/[+-]\d\d(:?\d\d)?$/.test(v) ? '' : 'Z'}`.replace(/([+-]\d\d)$/, '$1:00')).toISOString();
   pg.types.setTypeParser(1184, iso);
   pg.types.setTypeParser(1114, iso);
   pg.types.setTypeParser(20, (v: string) => Number(v));
-  shared = new pg.Pool({ connectionString, max: 10, idleTimeoutMillis: 30_000 });
+  const rawMax = Number(process.env['PG_POOL_MAX']);
+  const max = Number.isInteger(rawMax) && rawMax >= 1 && rawMax <= 20 ? rawMax : 10;
+  shared = new pg.Pool({ connectionString, max, idleTimeoutMillis: 30_000 });
+  sharedUrl = connectionString;
   shared.on('error', (e) => log('error', 'db.pool_error', { error: e.message }));
   return shared;
 }
@@ -70,6 +77,7 @@ class Query implements PromiseLike<Result> {
   eq(col: string, value: unknown) { this.filters.push((b) => `${column(col)} = ${b(value)}`); return this; }
   neq(col: string, value: unknown) { this.filters.push((b) => `${column(col)} <> ${b(value)}`); return this; }
   in(col: string, values: unknown[]) { this.filters.push((b) => `${column(col)} = ANY(${b(values)})`); return this; }
+  is(col: string, value: null) { if (value !== null) throw new Error('不支持的筛选'); this.filters.push(() => `${column(col)} IS NULL`); return this; }
   not(col: string, op: string, value: unknown) { if (op !== 'is' || value !== null) throw new Error('不支持的筛选'); this.filters.push(() => `${column(col)} IS NOT NULL`); return this; }
   // 只支持 “字段.ilike.%词%” 用逗号连接的写法。
   or(expr: string) {
@@ -135,11 +143,11 @@ class Query implements PromiseLike<Result> {
 class SelfDb {
   constructor(private readonly userId: string) {}
   from(table: string) { return new Query(this.userId, table); }
-  async rpc(name: string, args: Row): Promise<Result> {
+  async rpc(name: string, args?: Row | null): Promise<Result> {
     try {
       if (!RPCS.has(name)) throw new Error(`不支持的操作：${name}`);
       const params: unknown[] = [];
-      const list = Object.entries(args).filter(([, v]) => v !== undefined).map(([k, v]) => { params.push(encode(v)); return `${ident(k)} => $${params.length}`; }).join(', ');
+      const list = Object.entries(args ?? {}).filter(([, v]) => v !== undefined).map(([k, v]) => { params.push(ARRAY_ARGS.has(k) ? v : encode(v)); return `${ident(k)} => $${params.length}`; }).join(', ');
       const rows = await asUser(this.userId, async (client) => (await client.query<{ r: unknown }>(`SELECT public.${ident(name)}(${list}) AS r`, params)).rows);
       return { data: rows[0]?.r ?? null, error: null, count: null };
     } catch (e) { return failure(e, `rpc ${name}`); }

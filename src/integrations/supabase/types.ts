@@ -81,6 +81,70 @@ export type Database = {
           },
         ]
       }
+      workbench_memories: {
+        Row: {
+          category: string
+          confirmed_at: string | null
+          created_at: string
+          enabled: boolean
+          evidence: NonNullable<Json>
+          evidence_count: number
+          id: string
+          owner_id: string
+          playbook_id: string | null
+          playbook_title: string
+          rationale: string
+          rule: string
+          source: string
+          status: string
+          step_id: string
+          step_title: string
+          updated_at: string
+          window_days: number
+        }
+        ComputedFields: never
+        Insert: {
+          category?: string
+          confirmed_at?: string | null
+          created_at?: string
+          enabled?: boolean
+          evidence?: NonNullable<Json>
+          evidence_count?: number
+          id?: string
+          owner_id?: string
+          playbook_id?: string | null
+          playbook_title?: string
+          rationale?: string
+          rule: string
+          source?: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          updated_at?: string
+          window_days?: number
+        }
+        Update: {
+          category?: string
+          confirmed_at?: string | null
+          created_at?: string
+          enabled?: boolean
+          evidence?: NonNullable<Json>
+          evidence_count?: number
+          id?: string
+          owner_id?: string
+          playbook_id?: string | null
+          playbook_title?: string
+          rationale?: string
+          rule?: string
+          source?: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          updated_at?: string
+          window_days?: number
+        }
+        Relationships: []
+      }
       workbench_materials: {
         Row: {
           alias: string
@@ -95,6 +159,7 @@ export type Database = {
           raw: Json | null
           real_name: string
           source: string
+          task_id: string | null
           title: string
           updated_at: string
         }
@@ -112,6 +177,7 @@ export type Database = {
           raw?: Json | null
           real_name?: string
           source?: string
+          task_id?: string | null
           title: string
           updated_at?: string
         }
@@ -128,6 +194,7 @@ export type Database = {
           raw?: Json | null
           real_name?: string
           source?: string
+          task_id?: string | null
           title?: string
           updated_at?: string
         }
@@ -421,6 +488,19 @@ export type Database = {
         }
         Returns: number
       }
+      delete_workbench_result: {
+        Args: {
+          p_id: string
+          p_revision?: number
+          p_state?: Json
+          p_task_id?: string
+        }
+        Returns: number
+      }
+      delete_workbench_tasks: {
+        Args: { p_ids: string[]; p_with_files?: boolean }
+        Returns: number
+      }
       publish_workbench_version: {
         Args: {
           p_id: string
@@ -430,6 +510,7 @@ export type Database = {
         }
         Returns: number
       }
+      wipe_workbench_data: { Args: Record<PropertyKey, never>; Returns: number }
     }
     Enums: {
       [_ in never]: never

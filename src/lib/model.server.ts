@@ -1,4 +1,6 @@
 import { GatewayError, streamResponse } from '@lovable.dev/ai-gateway';
+import { serverAuthMode } from './hosting';
+import { classifyModelHttpError } from './local-model-config';
 import { validated } from './model-harness';
 import { errorInfo, log } from './log.server';
 
@@ -7,14 +9,22 @@ export class ModelError extends Error {
   constructor(message: string, readonly status: number | null, readonly unknownOutcome: boolean) { super(message); this.name = 'ModelError'; }
 }
 
-export type AskJson<T> = { system: string; user: unknown; name: string; schema: Record<string, unknown>; parse: (v: unknown) => T; onText?: (full: string) => void };
+export type ModelImage = { name: string; dataUrl: string };
+export type AskJson<T> = { system: string; user: unknown; name: string; schema: Record<string, unknown>; parse: (v: unknown) => T; onText?: (full: string) => void; images?: ModelImage[] };
 
-function ownModel(): { base: string; key: string; model: string } | null {
+async function resolveModel(): Promise<{ base: string; key: string; model: string } | null> {
+  if (serverAuthMode() === 'local') {
+    const { resolveLocalModel } = await import('./local-model-config.server');
+    const local = await resolveLocalModel();
+    if (!local) throw new ModelError('还没配置自己的模型密钥，请先前往「设置 → 模型」填写并测试通过。', 400, false);
+    return { base: local.base, key: local.key, model: local.model };
+  }
   const base = process.env['LLM_BASE_URL']; const key = process.env['LLM_API_KEY']; const model = process.env['LLM_MODEL'];
   return base && key && model ? { base: base.replace(/\/$/, ''), key, model } : null;
 }
 
-async function chat(cfg: { base: string; key: string; model: string }, messages: { role: string; content: string }[], onText?: (full: string) => void): Promise<string> {
+type ChatMessage = { role: string; content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[] };
+async function chat(cfg: { base: string; key: string; model: string }, messages: ChatMessage[], onText?: (full: string) => void, hasImages = false): Promise<string> {
   let response: Response;
   try {
     response = await fetch(`${cfg.base}/chat/completions`, {
@@ -25,7 +35,17 @@ async function chat(cfg: { base: string; key: string; model: string }, messages:
   if (!response.ok || !response.body) {
     const detail = await response.text().catch(() => '');
     log('error', 'model.http_error', { model: cfg.model, status: response.status, detail: detail.slice(0, 300) });
-    throw new ModelError(response.status === 429 ? '现在用的人比较多，请稍后再试。' : '模型服务这次没有完成，已有内容都保留着。', response.status, false);
+    if (hasImages && (response.status === 400 || response.status === 422) && /image|vision|multimodal|content|array|unknown variant/i.test(detail)) {
+      throw new ModelError('当前配置的模型暂不支持直接看图，请把图里的关键信息写成文字补充，或更换支持识图的模型接口。', response.status, false);
+    }
+    if (
+      response.status === 401 || response.status === 402 || response.status === 403 || response.status === 429 ||
+      response.status === 502 || response.status === 503 || response.status === 504 ||
+      (response.status >= 520 && response.status <= 530)
+    ) {
+      throw new ModelError(classifyModelHttpError(response.status, detail).message, response.status, false);
+    }
+    throw new ModelError('模型服务这次没有完成，已有内容都保留着。', response.status, false);
   }
   const reader = response.body.getReader(); const decoder = new TextDecoder();
   let buffer = ''; let text = ''; let finished = false;
@@ -52,7 +72,7 @@ async function chat(cfg: { base: string; key: string; model: string }, messages:
 }
 
 export async function askJson<T>(o: AskJson<T>): Promise<T> {
-  const started = Date.now(); const cfg = ownModel(); const model = cfg?.model ?? 'gateway';
+  const started = Date.now(); const cfg = await resolveModel(); const model = cfg?.model ?? 'gateway';
   try {
     const out = await run(o, cfg);
     log('info', 'model.ok', { call: o.name, model, ms: Date.now() - started });
@@ -62,11 +82,15 @@ export async function askJson<T>(o: AskJson<T>): Promise<T> {
     throw e;
   }
 }
-async function run<T>(o: AskJson<T>, cfg: ReturnType<typeof ownModel>): Promise<T> {
+async function run<T>(o: AskJson<T>, cfg: { base: string; key: string; model: string } | null): Promise<T> {
+  const images = o.images ?? [];
   if (!cfg) {
+    const userContent = images.length
+      ? [{ type: 'input_text' as const, text: JSON.stringify(o.user) }, ...images.map((im) => ({ type: 'input_image' as const, image_url: im.dataUrl, detail: 'auto' as const }))]
+      : JSON.stringify(o.user);
     const stream = await streamResponse({
       model: 'openai/gpt-6-astra',
-      input: [{ role: 'system', content: o.system }, { role: 'user', content: JSON.stringify(o.user) }],
+      input: [{ role: 'system', content: o.system }, { role: 'user', content: userContent }],
       text: { format: { type: 'json_schema', name: o.name, schema: o.schema, strict: true } },
     });
     let text = ''; let completed = false;
@@ -79,10 +103,13 @@ async function run<T>(o: AskJson<T>, cfg: ReturnType<typeof ownModel>): Promise<
     return o.parse(JSON.parse(text));
   }
   const system = `${o.system}\n\n输出格式（必须严格遵守）：只输出一个 JSON 对象，不要输出任何解释、前后缀或代码块标记。所有字段都必须出现，不能多也不能少，结构符合下面的 JSON Schema：\n${JSON.stringify(o.schema)}`;
-  const base = [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(o.user) }];
+  const userContent: ChatMessage['content'] = images.length
+    ? [{ type: 'text', text: JSON.stringify(o.user) }, ...images.map((im) => ({ type: 'image_url' as const, image_url: { url: im.dataUrl } }))]
+    : JSON.stringify(o.user);
+  const base: ChatMessage[] = [{ role: 'system', content: system }, { role: 'user', content: userContent }];
   return validated((repair) => chat(cfg, repair
     ? [...base, { role: 'assistant', content: repair.previous }, { role: 'user', content: `上面的输出不符合格式要求：${repair.reason}。请只改正格式问题，内容保持不变，重新输出完整的 JSON 对象。` }]
-    : base, o.onText), o.parse);
+    : base, o.onText, images.length > 0), o.parse);
 }
 
 export { GatewayError };

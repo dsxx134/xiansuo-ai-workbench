@@ -10,7 +10,7 @@ describe.skipIf(!url)('自己服务器的数据层', () => {
   let dbA: Awaited<ReturnType<typeof load>>; let dbB: Awaited<ReturnType<typeof load>>;
   async function load(userId: string) { const { selfDb } = await import('@/lib/selfhost-db.server'); return selfDb(userId); }
   beforeAll(async () => { process.env['DATABASE_URL'] = url; dbA = await load(A); dbB = await load(B); });
-  afterAll(async () => { const { pool } = await import('@/lib/selfhost-db.server'); await pool().query('DELETE FROM public.workbench_tasks; DELETE FROM public.workbench_materials; DELETE FROM public.workbench_settings; DELETE FROM public.workbench_playbooks; DELETE FROM public.workbench_versions;'); await pool().end(); });
+  afterAll(async () => { const { pool } = await import('@/lib/selfhost-db.server'); await pool().query('DELETE FROM public.workbench_results; DELETE FROM public.workbench_events; DELETE FROM public.workbench_chat_messages; DELETE FROM public.workbench_task_layout_backups; DELETE FROM public.workbench_tasks; DELETE FROM public.workbench_materials; DELETE FROM public.workbench_settings; DELETE FROM public.workbench_versions; DELETE FROM public.workbench_playbooks;'); await pool().end(); });
 
   it('一个人建的任务，另一个人读不到、改不了、删不掉', async () => {
     const made = await dbA.from('workbench_tasks').insert({ owner_id: A, title: '甲的任务', state: { steps: [] } }).select('*').single();
@@ -61,8 +61,107 @@ describe.skipIf(!url)('自己服务器的数据层', () => {
     expect((await dbA.from('workbench_tasks').select('state').eq('state->>playbookId', 'none').limit(5)).error).toBeNull();
   });
 
+  it('每一张存个人数据的表：别人读不到、改不了、删不掉，也不能冒名写入', async () => {
+    const task = (await dbA.from('workbench_tasks').insert({ owner_id: A, title: '隔离用', state: {} }).select('id').single()).data!.id;
+    const book = (await dbA.from('workbench_playbooks').insert({ owner_id: A, title: '甲的 SOP' }).select('id').single()).data!.id;
+    const rows: Record<string, Record<string, unknown>> = {
+      workbench_playbooks: { title: '甲的另一套 SOP' },
+      workbench_versions: { playbook_id: book, version: 1, steps: [] },
+      workbench_results: { task_id: task, title: '甲的成果' },
+      workbench_events: { task_id: task, action: 'start' },
+      workbench_materials: { title: '甲的资料', content: '只有甲能看' },
+      workbench_chat_messages: { surface: 'tasks', role: 'user', content: '甲说的话' },
+      workbench_task_layout_backups: { snapshot: [] },
+    };
+    for (const [table, row] of Object.entries(rows)) {
+      const t = table as 'workbench_materials';
+      const made = await dbA.from(t).insert({ owner_id: A, ...row } as never).select('id').single();
+      expect(made.error, `${table} 写入`).toBeNull();
+      const id = (made.data as { id: string }).id;
+      expect((await dbB.from(t).select('id').eq('id', id).maybeSingle()).data, `${table} 被别人读到`).toBeNull();
+      expect((await dbB.from(t).select('id').limit(50)).data, `${table} 列表漏给别人`).toHaveLength(0);
+      await dbB.from(t).update({ owner_id: B } as never).eq('id', id);
+      await dbB.from(t).delete().eq('id', id);
+      expect((await dbA.from(t).select('id').eq('id', id).maybeSingle()).data, `${table} 被别人改走或删掉`).not.toBeNull();
+      expect((await dbB.from(t).insert({ owner_id: A, ...row } as never)).error, `${table} 被冒名写入`).not.toBeNull();
+    }
+  });
+
+  it('删任务：过程记录和成果一起删；归档文件按选择保留或一起删；别人删不掉', async () => {
+    const mk = async (title: string) => (await dbA.from('workbench_tasks').insert({ owner_id: A, title, state: {} }).select('id').single()).data!.id;
+    const [t1, t2] = [await mk('要删的一'), await mk('要删的二')];
+    for (const t of [t1, t2]) {
+      await dbA.from('workbench_results').insert({ owner_id: A, task_id: t, title: '成果' });
+      await dbA.from('workbench_events').insert({ owner_id: A, task_id: t, action: 'start' });
+      await dbA.from('workbench_materials').insert({ owner_id: A, kind: 'knowledge', title: `归档-${t}`, content: 'x', task_id: t });
+    }
+    await dbA.from('workbench_settings').upsert({ owner_id: A, last_task_id: t1 });
+    expect((await dbB.rpc('delete_workbench_tasks', { p_ids: [t1, t2], p_with_files: true })).data).toBe(0);
+    expect((await dbA.from('workbench_tasks').select('id').in('id', [t1, t2])).data).toHaveLength(2);
+    expect((await dbA.rpc('delete_workbench_tasks', { p_ids: [t1], p_with_files: false })).data).toBe(1);
+    expect((await dbA.from('workbench_results').select('id').eq('task_id', t1)).data).toHaveLength(0);
+    expect((await dbA.from('workbench_events').select('id').eq('task_id', t1)).data).toHaveLength(0);
+    expect((await dbA.from('workbench_materials').select('id').eq('task_id', t1)).data).toHaveLength(1);
+    expect((await dbA.from('workbench_settings').select('last_task_id').maybeSingle()).data?.last_task_id).toBeNull();
+    expect((await dbA.rpc('delete_workbench_tasks', { p_ids: [t2], p_with_files: true })).data).toBe(1);
+    expect((await dbA.from('workbench_materials').select('id').eq('task_id', t2)).data).toHaveLength(0);
+  });
+
+  it('删单份成果：任务保留并按版本号同步卡片；版本号不对整件事不动；别人删不掉', async () => {
+    const task = (await dbA.from('workbench_tasks').insert({ owner_id: A, title: '留着的任务', state: { n: 2 } }).select('*').single()).data!;
+    const res = (await dbA.from('workbench_results').insert({ owner_id: A, task_id: task.id, title: '第 1 篇' }).select('id').single()).data!.id;
+    expect((await dbB.rpc('delete_workbench_result', { p_id: res })).error).not.toBeNull();
+    expect((await dbA.rpc('delete_workbench_result', { p_id: res, p_task_id: task.id, p_revision: task.revision + 5, p_state: { n: 1 } })).error).not.toBeNull();
+    expect((await dbA.from('workbench_results').select('id').eq('id', res).maybeSingle()).data).not.toBeNull();
+    const ok = await dbA.rpc('delete_workbench_result', { p_id: res, p_task_id: task.id, p_revision: task.revision, p_state: { n: 1 } });
+    expect(ok.error).toBeNull(); expect(ok.data).toBe(task.revision + 1);
+    expect((await dbA.from('workbench_results').select('id').eq('id', res).maybeSingle()).data).toBeNull();
+    expect((await dbA.from('workbench_tasks').select('state').eq('id', task.id).single()).data?.state).toEqual({ n: 1 });
+  });
+
+  it('删 SOP 带走各个版本；删资料后引用它的成果保留、关联清空；批量删资料返回编号', async () => {
+    const book = (await dbA.from('workbench_playbooks').insert({ owner_id: A, title: '要删的 SOP' }).select('id').single()).data!.id;
+    await dbA.from('workbench_versions').insert({ owner_id: A, playbook_id: book, version: 1, steps: [] });
+    expect((await dbB.from('workbench_playbooks').delete().eq('id', book).select('id')).data).toHaveLength(0);
+    expect((await dbA.from('workbench_playbooks').delete().eq('id', book).select('id')).data).toHaveLength(1);
+    expect((await dbA.from('workbench_versions').select('id').eq('playbook_id', book)).data).toHaveLength(0);
+    const mat = (await dbA.from('workbench_materials').insert({ owner_id: A, title: '被引用的资料', content: 'x' }).select('id').single()).data!.id;
+    const res = (await dbA.from('workbench_results').insert({ owner_id: A, title: '引用资料的成果', material_id: mat }).select('id').single()).data!.id;
+    expect((await dbA.from('workbench_materials').delete().in('id', [mat]).select('id')).data).toHaveLength(1);
+    const kept = await dbA.from('workbench_results').select('material_id,owner_id').eq('id', res).single();
+    expect(kept.data?.material_id).toBeNull(); expect(kept.data?.owner_id).toBe(A);
+  });
+
+  it('清空我的全部数据：只清自己的，别人的原样还在', async () => {
+    await dbB.from('workbench_tasks').insert({ owner_id: B, title: '乙的任务', state: {} });
+    await dbB.from('workbench_materials').insert({ owner_id: B, title: '乙的资料', content: 'y' });
+    expect((await dbA.rpc('wipe_workbench_data')).error).toBeNull();
+    for (const t of ['workbench_tasks', 'workbench_results', 'workbench_playbooks', 'workbench_versions', 'workbench_events', 'workbench_materials', 'workbench_chat_messages', 'workbench_task_layout_backups', 'workbench_settings'] as const) {
+      expect((await dbA.from(t).select('*').limit(5)).data, `${t} 没清干净`).toHaveLength(0);
+    }
+    expect((await dbB.from('workbench_tasks').select('id').limit(5)).data).toHaveLength(1);
+    expect((await dbB.from('workbench_materials').select('id').limit(5)).data).toHaveLength(1);
+  });
+
   it('只接受认识的表和字段名', async () => {
     expect(() => dbA.from('pg_user' as 'workbench_tasks')).toThrow();
     expect((await dbA.from('workbench_tasks').select('id; drop table x' as 'id')).error).not.toBeNull();
+  });
+
+  it('知识库回收站：移入回收站后不挡同路径重导、可恢复、彻底删除只清回收站且隔离他人', async () => {
+    const ins = await dbA.from('workbench_materials').insert({ owner_id: A, kind: 'knowledge', title: '旧文件', content: 'old', path: '复用/a.md', source: '目录A' }).select('id').single();
+    const oldId = ins.data!.id;
+    expect((await dbA.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).eq('id', oldId).is('deleted_at' as never, null)).error).toBeNull();
+    // 活跃列表看不到，回收站看得到
+    expect((await dbA.from('workbench_materials').select('id').eq('id', oldId).is('deleted_at' as never, null)).data).toHaveLength(0);
+    expect((await dbA.from('workbench_materials').select('id').eq('id', oldId).not('deleted_at' as never, 'is', null)).data).toHaveLength(1);
+    // 别人改不动也删不掉
+    expect((await dbB.from('workbench_materials').delete().eq('id', oldId).not('deleted_at' as never, 'is', null).select('id')).data).toHaveLength(0);
+    // 同一路径可重新导入（因为唯一索引仅约束 deleted_at IS NULL）
+    const fresh = await dbA.from('workbench_materials').insert({ owner_id: A, kind: 'knowledge', title: '新文件', content: 'new', path: '复用/a.md', source: '目录A' }).select('id').single();
+    expect(fresh.error).toBeNull();
+    // 彻底删除回收站记录不影响新文件
+    expect((await dbA.from('workbench_materials').delete().eq('id', oldId).not('deleted_at' as never, 'is', null).select('id')).data).toHaveLength(1);
+    expect((await dbA.from('workbench_materials').select('id').eq('id', fresh.data!.id).is('deleted_at' as never, null)).data).toHaveLength(1);
   });
 });

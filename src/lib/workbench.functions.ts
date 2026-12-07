@@ -1,14 +1,21 @@
 import { createServerFn } from '@tanstack/react-start';
 import { requireUser } from './require-user';
 import { z } from 'zod';
-import { applyAction, cleanRuns, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
-import { MAX_CHARS, UNSORTED, cleanCategory } from './knowledge';
+import { applyAction, cleanRuns, dropResultItem, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
+import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
+import { MEMORY_CATEGORIES, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
 import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, type Layout, type LayoutChange } from './task-tree';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database, Json } from '@/integrations/supabase/types';
 const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
-const MATERIAL_COLUMNS = 'id,owner_id,kind,category,title,content,alias,real_name,source,path,proposed_category,created_at,updated_at';
+const MATERIAL_COLUMNS = 'id,owner_id,kind,category,title,content,alias,real_name,source,path,proposed_category,task_id,created_at,updated_at,deleted_at';
+const MAX_MATERIAL_ROWS = MAX_FILES + 500;
+export type MaterialRow = {
+  id: string; owner_id: string; kind: string; category: string; title: string; content: string;
+  alias: string; real_name: string; source: string; path: string; proposed_category: string | null;
+  task_id: string | null; created_at: string; updated_at: string; deleted_at: string | null;
+};
 const kbShape = z.object({ roots: z.array(z.string().max(200)).max(30).default([]), folders: z.array(z.string().max(130)).max(200).default([]), workspace: z.string().max(200).default(''), chat: z.array(z.object({ role: z.enum(['user', 'ai']), text: z.string() })).default([]), fixedAt: z.string().nullable().default(null) }).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null });
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ offset: z.number().int().nonnegative().default(0) }).parse(d)).handler(async ({ context, data }) => {
@@ -19,16 +26,22 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
     db.from('workbench_playbooks').select('*').order('created_at', { ascending: false }).limit(50),
     db.from('workbench_versions').select('*').order('version', { ascending: false }).limit(200),
     db.from('workbench_settings').select('*').maybeSingle(),
-    db.from('workbench_materials').select(MATERIAL_COLUMNS).order('created_at', { ascending: true }).limit(1000),
+    db.from('workbench_materials').select(MATERIAL_COLUMNS).is('deleted_at' as never, null).order('created_at', { ascending: true }).limit(MAX_MATERIAL_ROWS),
     db.from('workbench_chat_messages').select('id,surface,role,content,suggestions,created_at').order('created_at', { ascending: false }).limit(60),
+    db.from('workbench_memories').select('*').order('updated_at', { ascending: false }).limit(200),
+    db.from('workbench_materials').select(MATERIAL_COLUMNS).not('deleted_at' as never, 'is', null).order('deleted_at' as never, { ascending: false }).limit(MAX_MATERIAL_ROWS),
   ]);
   for (const r of all) if (r.error) throw new Error(r.error.message);
+  const activeMats = ((all[5].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
+  const trashedMats = ((all[8].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
   return {
     tasks: (all[0].data ?? []).map((t) => ({ ...t, state: json(upgradeState(t.state)) })), results: all[1].data ?? [], playbooks: all[2].data ?? [], versions: all[3].data ?? [],
     settings: all[4].data ? { ...all[4].data, kb: json(kbShape.parse(all[4].data.kb)) } : null,
     // 知识库文件正文留在云端，页面只拿开头用于识别和搜索。
-    materials: (all[5].data ?? []).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m)), taskCount: all[0].count ?? 0, resultCount: all[1].count ?? 0,
+    materials: activeMats, taskCount: all[0].count ?? 0, resultCount: all[1].count ?? 0,
     chat: (all[6].data ?? []).reverse().map((m) => ({ id: m.id, surface: m.surface, role: m.role, content: m.content, suggestions: z.array(z.string()).catch([]).parse(m.suggestions), created_at: m.created_at })),
+    memories: all[7].data ?? [],
+    trashedMaterials: trashedMats,
   };
 });
 
@@ -61,7 +74,7 @@ export const mutateTask = createServerFn({ method: 'POST' }).middleware([require
   const results = await withClient(context.supabase, state, made);
   const applied = await context.supabase.rpc('apply_workbench_task', { p_id: data.id, p_revision: data.revision, p_state: json(state), p_action: data.action.type, p_results: json(results) });
   if (applied.error) throw new Error(applied.error.message);
-  await fileOutputs(context.supabase, made);
+  await fileOutputs(context.supabase, made, data.id);
   return { ...r.data, state: json(state), revision: applied.data };
 });
 
@@ -144,11 +157,11 @@ export const saveMaterial = createServerFn({ method: 'POST' }).middleware([requi
     ? await context.supabase.from('workbench_materials').update({ ...values, updated_at: new Date().toISOString() }).eq('id', id).select(MATERIAL_COLUMNS).single()
     : await context.supabase.from('workbench_materials').insert({ ...values, owner_id: context.userId, source: source || '手动填写' }).select(MATERIAL_COLUMNS).single();
   if (r.error) throw new Error('资料没有保存成功，请重试');
-  return r.data;
+  return r.data as unknown as MaterialRow;
 });
 export const deleteMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_materials').delete().eq('id', data.id);
-  if (r.error) throw new Error('删除失败，请重试');
+  const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).eq('id', data.id).is('deleted_at' as never, null);
+  if (r.error) throw new Error('移入回收站失败，请重试');
   return { ok: true };
 });
 export const importMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
@@ -207,22 +220,47 @@ export const changePlaybook = createServerFn({ method: 'POST' }).middleware([req
 // 打开本地工作区后，把读到的文字文件对应进知识库：同一路径的文件更新内容，新文件新增。只存文字，不存文件本身。
 export const syncKnowledge = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
   workspace: z.string().max(200),
-  files: z.array(z.object({ path: z.string().min(1).max(500), title: z.string().min(1).max(120), content: z.string().min(1).max(MAX_CHARS), category: z.string().max(130) })).min(1).max(25),
+  files: z.array(z.object({ path: z.string().min(1).max(500), title: z.string().min(1).max(120), content: z.string().min(1).max(MAX_CHARS), category: z.string().max(130) })).min(1).max(100),
 }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
-  // 同一个文件夹里同一路径才算同一份文件；不同文件夹里碰巧同名的路径互不影响。
-  const existing = await db.from('workbench_materials').select('id,path').eq('kind', 'knowledge').eq('source', data.workspace).in('path', data.files.map((f) => f.path));
+  // 同批次内按 path 去重，并清理 NUL 字节避免数据库拒收。
+  const dedup = new Map<string, (typeof data.files)[number]>();
+  for (const f of data.files) {
+    const cleanContent = f.content.replace(/\u0000/g, '').trim();
+    if (!cleanContent) continue;
+    dedup.set(f.path, { ...f, title: f.title.replace(/\u0000/g, '').trim() || '未命名', content: cleanContent });
+  }
+  const batch = [...dedup.values()];
+  if (!batch.length) return { added: 0, updated: 0 };
+  // 数据库按 (owner_id, path) 唯一：先查同路径是否已被自己其他文件夹占用，冲突时自动带文件夹前缀区分，避免唯一键报错。
+  const existing = await db.from('workbench_materials').select('id,path,source').eq('kind', 'knowledge').is('deleted_at' as never, null).in('path', batch.map((f) => f.path));
   if (existing.error) throw new Error('读取知识库失败，请重试');
-  const known = new Map(existing.data.map((m) => [m.path, m.id]));
+  const existingByPath = new Map(existing.data.map((m) => [m.path, m]));
+  const scopedPrefix = data.workspace.trim() ? `${data.workspace.trim()}/` : 'folder/';
+  const resolvedMap = new Map<string, (typeof batch)[number]>();
+  for (const f of batch) {
+    const hit = existingByPath.get(f.path);
+    const next = !hit || hit.source === data.workspace ? f : { ...f, path: `${scopedPrefix}${f.path}`.slice(0, 500) };
+    resolvedMap.set(next.path, next);
+  }
+  const resolved = [...resolvedMap.values()];
+  const originalPaths = new Set(batch.map((f) => f.path));
+  const extraPaths = resolved.filter((f) => !originalPaths.has(f.path)).map((f) => f.path);
+  if (extraPaths.length) {
+    const extra = await db.from('workbench_materials').select('id,path,source').eq('kind', 'knowledge').is('deleted_at' as never, null).in('path', extraPaths);
+    if (extra.error) throw new Error('读取知识库失败，请重试');
+    for (const m of extra.data) existingByPath.set(m.path, m);
+  }
   const now = new Date().toISOString(); let added = 0; let updated = 0;
-  const fresh = data.files.filter((f) => !known.has(f.path));
+  const fresh = resolved.filter((f) => !existingByPath.has(f.path));
   if (fresh.length) {
     const r = await db.from('workbench_materials').insert(fresh.map((f) => ({ owner_id: context.userId, kind: 'knowledge', path: f.path, title: f.title, content: f.content, category: cleanCategory(f.category), source: data.workspace })));
     if (r.error) throw new Error('文件没有存入知识库，请重试');
     added = fresh.length;
   }
-  for (const f of data.files) {
-    const id = known.get(f.path); if (!id) continue;
+  const toUpdate = resolved.filter((f) => existingByPath.has(f.path));
+  for (const f of toUpdate) {
+    const id = existingByPath.get(f.path)?.id; if (!id) continue;
     const category = cleanCategory(f.category);
     const r = await db.from('workbench_materials').update({ content: f.content, source: data.workspace, updated_at: now, ...(category ? { category } : {}) }).eq('id', id);
     if (r.error) throw new Error('文件没有更新成功，请重试');
@@ -238,7 +276,7 @@ export const setWorkspaceName = createServerFn({ method: 'POST' }).middleware([r
   const kb = kbShape.parse(st.data?.kb ?? {});
   let roots = kb.roots.length ? kb.roots : kb.workspace ? [kb.workspace] : [];
   if (data.merge) {
-    const old = await db.from('workbench_materials').select('id,path').eq('kind', 'knowledge').eq('source', data.merge.root).neq('path', '').limit(1000);
+    const old = await db.from('workbench_materials').select('id,path').eq('kind', 'knowledge').eq('source', data.merge.root).neq('path', '').is('deleted_at' as never, null).limit(MAX_MATERIAL_ROWS);
     if (old.error) throw new Error('读取已连接的文件夹失败，请重试');
     for (const m of old.data) {
       const r = await db.from('workbench_materials').update({ path: `${data.merge.prefix}${m.path}`.slice(0, 500), source: data.workspace }).eq('id', m.id);
@@ -254,14 +292,14 @@ export const setWorkspaceName = createServerFn({ method: 'POST' }).middleware([r
 // 手动微调一份文件的分类：有待确认的方案时改方案，否则直接改已固化的分类。
 export const moveKnowledge = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), category: z.string().max(130), proposal: z.boolean() }).parse(d)).handler(async ({ data, context }) => {
   const category = cleanCategory(data.category) || UNSORTED;
-  const r = await context.supabase.from('workbench_materials').update(data.proposal ? { proposed_category: category } : { category }).eq('id', data.id).eq('kind', 'knowledge');
+  const r = await context.supabase.from('workbench_materials').update(data.proposal ? { proposed_category: category } : { category }).eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null);
   if (r.error) throw new Error('没有改成功，请重试');
   return { ok: true };
 });
 // 固化（或放弃）AI 提出的分类方案。
 export const settleKnowledge = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ accept: z.boolean() }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
-  const ms = await db.from('workbench_materials').select('id,proposed_category').eq('kind', 'knowledge').not('proposed_category', 'is', null).limit(1000);
+  const ms = await db.from('workbench_materials').select('id,proposed_category').eq('kind', 'knowledge').is('deleted_at' as never, null).not('proposed_category', 'is', null).limit(MAX_MATERIAL_ROWS);
   if (ms.error) throw new Error('读取方案失败，请重试');
   if (data.accept) {
     if (!ms.data.length) throw new Error('现在没有待确认的方案');
@@ -285,7 +323,7 @@ export const settleKnowledge = createServerFn({ method: 'POST' }).middleware([re
 export const searchKnowledge = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ q: z.string().min(2).max(60) }).parse(d)).handler(async ({ data, context }) => {
   const q = data.q.replace(/[,()%_\\"*]/g, ' ').trim();
   if (q.length < 2) return [];
-  const r = await context.supabase.from('workbench_materials').select('id,content').or(`title.ilike.%${q}%,path.ilike.%${q}%,content.ilike.%${q}%`).limit(30);
+  const r = await context.supabase.from('workbench_materials').select('id,content').is('deleted_at' as never, null).or(`title.ilike.%${q}%,path.ilike.%${q}%,content.ilike.%${q}%`).limit(30);
   if (r.error) throw new Error('搜索没有成功，请重试');
   return r.data.map((m) => { const at = m.content.indexOf(q); return { id: m.id, snippet: at >= 0 ? m.content.slice(Math.max(0, at - 30), at + 60).replace(/\s+/g, ' ') : '' }; });
 });
@@ -339,5 +377,336 @@ export const restoreLayout = createServerFn({ method: 'POST' }).middleware([requ
 export const clearChat = createServerFn({ method: 'POST' }).middleware([requireUser]).handler(async ({ context }) => {
   const r = await context.supabase.from('workbench_chat_messages').delete().eq('owner_id', context.userId);
   if (r.error) throw new Error('没有清空成功，请重试');
+  return { ok: true };
+});
+
+// ── 删除：每个人只能删自己的；连带的数据在数据库里一次删完，要么全成功要么全不动。──
+// 删任务：过程记录和名下成果一起删；归档到知识库的产出文件默认保留，withFiles 时一起删。
+export const deleteTasks = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(200), withFiles: z.boolean().default(false) }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.rpc('delete_workbench_tasks', { p_ids: data.ids, p_with_files: data.withFiles });
+  if (r.error) throw new Error('删除失败，什么都没有删，请重试');
+  return { count: r.data };
+});
+// 删单份成果：任务保留；这一步有多张卡时，任务里对应的那张卡同步去掉。
+export const deleteResult = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const res = await db.from('workbench_results').select('id,task_id,title').eq('id', data.id).single();
+  if (res.error) throw new Error('没找到这份成果');
+  const task = res.data.task_id ? await db.from('workbench_tasks').select('*').eq('id', res.data.task_id).maybeSingle() : { data: null };
+  const prev = task.data ? upgradeState(task.data.state) : null;
+  const next = prev ? dropResultItem(prev, res.data.title) : null;
+  const changed = !!task.data && !!next && next !== prev;
+  const r = await db.rpc('delete_workbench_result', changed ? { p_id: data.id, p_task_id: task.data!.id, p_revision: task.data!.revision, p_state: json(next) } : { p_id: data.id });
+  if (r.error) throw new Error(r.error.message.includes('其他页面') ? r.error.message : '删除失败，请重试');
+  return { task: changed ? { ...task.data!, state: json(next), revision: r.data } : null };
+});
+// 删 SOP：各个版本一起删；用过它的任务保留（任务里存着当时的步骤）。
+export const deletePlaybook = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_playbooks').delete().eq('id', data.id).select('id');
+  if (r.error || !r.data.length) throw new Error('删除失败，请重试');
+  return { ok: true };
+});
+// 批量移入回收站：只移入工作台回收站（可恢复），不碰电脑上的文件；引用它的成果保留。
+export const deleteMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', data.ids).is('deleted_at' as never, null).select('id');
+  if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试');
+  return { count: r.data.length };
+});
+// 删整个分类：这一类和它下面各层里的知识库文件移入回收站（可恢复），同时去掉空分类。
+export const deleteCategory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ path: z.string().min(1).max(130) }).parse(d)).handler(async ({ data, context }) => {
+  const path = cleanCategory(data.path); const db = context.supabase;
+  if (!path) throw new Error('没找到这个分类');
+  const inside = (c: string) => c === path || c.startsWith(`${path}/`);
+  const all = await db.from('workbench_materials').select('id,category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(MAX_MATERIAL_ROWS);
+  if (all.error) throw new Error('删除失败，请重试');
+  const ids = all.data.filter((m) => inside(m.category)).map((m) => m.id);
+  if (ids.length) { const r = await db.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', ids).is('deleted_at' as never, null); if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试'); }
+  const st = await db.from('workbench_settings').select('kb').maybeSingle();
+  const kb = kbShape.parse(st.data?.kb ?? {});
+  if (kb.folders.some(inside)) { const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders: kb.folders.filter((f) => !inside(f)) }) }); if (r.error) throw new Error('文件已删除，但空分类没有去掉，请重试'); }
+  return { count: ids.length };
+});
+// 从回收站恢复资料/知识库文件；如果同名路径已被新导入占用，自动带前缀避免冲突。
+export const restoreMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const trashed = await db.from('workbench_materials').select('id,path').in('id', data.ids).not('deleted_at' as never, 'is', null);
+  if (trashed.error) throw new Error('读取回收站失败，请重试');
+  const trashedRows = (trashed.data ?? []) as unknown as { id: string; path: string }[];
+  if (!trashedRows.length) return { count: 0 };
+  const paths = [...new Set(trashedRows.map((m) => m.path).filter(Boolean))];
+  const active = paths.length ? await db.from('workbench_materials').select('path').is('deleted_at' as never, null).in('path', paths) : { data: [], error: null };
+  if (active.error) throw new Error('检查已有文件失败，请重试');
+  const activeRows = (active.data ?? []) as unknown as { path: string }[];
+  const taken = new Set(activeRows.map((m) => m.path));
+  let count = 0;
+  for (const m of trashedRows) {
+    const patch: Record<string, unknown> = { deleted_at: null };
+    if (m.path) {
+      let target = m.path;
+      if (taken.has(target)) { target = `恢复/${m.id.slice(0, 8)}/${m.path}`.slice(0, 500); patch['path'] = target; }
+      taken.add(target);
+    }
+    const r = await db.from('workbench_materials').update(patch as never).eq('id', m.id).not('deleted_at' as never, 'is', null);
+    if (r.error) throw new Error('恢复失败，请重试');
+    count += 1;
+  }
+  return { count };
+});
+// 彻底删除回收站里的指定记录（不可恢复；保留电脑原文件与已生成的成果）。
+export const purgeMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_materials').delete().in('id', data.ids).not('deleted_at' as never, 'is', null).select('id');
+  if (r.error) throw new Error('彻底删除失败，请重试');
+  return { count: r.data.length };
+});
+// 清空回收站（不可恢复；仅清除当前账号已在回收站里的记录）。
+export const emptyTrash = createServerFn({ method: 'POST' }).middleware([requireUser]).handler(async ({ context }) => {
+  const r = await context.supabase.from('workbench_materials').delete().not('deleted_at' as never, 'is', null).select('id');
+  if (r.error) throw new Error('清空回收站失败，请重试');
+  return { count: r.data.length };
+});
+// 知识库新建一份文字文件（如果目标文件夹还不存在，一并记进文件夹列表）。
+export const createKnowledgeFile = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  title: z.string().trim().min(1).max(120),
+  content: z.string().trim().min(1).max(MAX_CHARS),
+  category: z.string().max(130).default(''),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const category = cleanCategory(data.category);
+  const content = data.content.replace(/\u0000/g, '').trim();
+  if (!content) throw new Error('请填写文件内容');
+  const r = await db.from('workbench_materials').insert({
+    owner_id: context.userId, kind: 'knowledge', category, title: data.title.replace(/\u0000/g, '').trim(),
+    content, source: '手动新建', path: '',
+  }).select(MATERIAL_COLUMNS).single();
+  if (r.error) throw new Error('文件没有保存成功，请重试');
+  if (category) {
+    const st = await db.from('workbench_settings').select('kb').maybeSingle();
+    const kb = kbShape.parse(st.data?.kb ?? {});
+    if (!kb.folders.includes(category)) {
+      const folders = [...kb.folders, category].slice(-200);
+      await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders }) });
+    }
+  }
+  return r.data as unknown as MaterialRow;
+});
+// 根据标题与正文，让 AI 结合现有知识库文件夹给出归档位置建议（只提议，不自动写入）。
+export const suggestKnowledgePlacement = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  title: z.string().trim().max(120).default(''),
+  content: z.string().trim().min(1).max(8000),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const [st, ms] = await Promise.all([
+    db.from('workbench_settings').select('kb').maybeSingle(),
+    db.from('workbench_materials').select('category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(500),
+  ]);
+  const kb = kbShape.parse(st.data?.kb ?? {});
+  const { knownPaths } = await import('./knowledge');
+  const catRows = (ms.data ?? []) as unknown as { category: string }[];
+  const existing = knownPaths(catRows.map((m) => m.category), kb.folders);
+  const { askJson } = await import('./model.server');
+  const schema = z.object({
+    category: z.string().min(1).max(130),
+    isNewFolder: z.boolean().default(false),
+    reason: z.string().min(1).max(180),
+    alternatives: z.array(z.string().min(1).max(130)).max(3).default([]),
+  });
+  const jsonSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['category', 'isNewFolder', 'reason', 'alternatives'],
+    properties: {
+      category: { type: 'string' },
+      isNewFolder: { type: 'boolean' },
+      reason: { type: 'string' },
+      alternatives: { type: 'array', items: { type: 'string' } },
+    },
+  };
+  const out = await askJson({
+    name: 'knowledge_suggest_placement',
+    system: '你是知识库整理助手。根据用户刚写的标题和内容，结合已有文件夹列表，给出最合适的归档文件夹路径（用“/”分隔，最多4层）。优先使用已有文件夹；如果确实不适合任何已有文件夹，可以建议新建一个清晰简短的文件夹路径，并把 isNewFolder 设为 true。只给简洁客观的理由，不要编造事实。',
+    user: { 已有文件夹: existing, 标题: data.title || '未命名', 内容: data.content.slice(0, 3000) },
+    schema: jsonSchema,
+    parse: (v) => schema.parse(v),
+  });
+  const category = cleanCategory(out.category) || UNSORTED;
+  const alternatives = [...new Set(out.alternatives.map(cleanCategory).filter((x) => x && x !== category))].slice(0, 3);
+  return { category, isNewFolder: !existing.includes(category), reason: out.reason, alternatives };
+});
+// 清空我的全部数据：任务、成果、SOP、资料、对话、布局备份、设置。必须原样输入确认文字。
+export const wipeMyData = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ confirm: z.literal('删除全部') }).parse(d)).handler(async ({ context }) => {
+  const r = await context.supabase.rpc('wipe_workbench_data');
+  if (r.error) throw new Error('没有清空成功，什么都没有删，请重试');
+  return { ok: true };
+});
+
+// 知识库文件的全文：页面平时只拿开头，打开预览时才取全文。
+export const getMaterialText = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_materials').select('content').eq('id', data.id).single();
+  if (r.error) throw new Error('没找到这份文件');
+  return { content: r.data.content };
+});
+// 在工作台里改知识库文件的标题、文件夹和正文：只改工作台里的这一份，不写回电脑上的原文件。
+export const saveMaterialText = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  id: z.string().uuid(),
+  content: z.string().min(1).max(MAX_CHARS),
+  title: z.string().trim().min(1).max(120).optional(),
+  category: z.string().max(130).optional(),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const content = data.content.replace(/\u0000/g, '').trim();
+  if (!content) throw new Error('文件内容不能为空');
+  const patch: { content: string; updated_at: string; title?: string; category?: string } = { content, updated_at: new Date().toISOString() };
+  if (data.title !== undefined) {
+    const cleanTitle = data.title.replace(/\u0000/g, '').trim();
+    if (!cleanTitle) throw new Error('文件标题不能为空');
+    patch.title = cleanTitle;
+  }
+  let cleanCat: string | undefined;
+  if (data.category !== undefined) {
+    cleanCat = cleanCategory(data.category);
+    patch.category = cleanCat;
+  }
+  const r = await db.from('workbench_materials').update(patch).eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null).select('id');
+  if (r.error || !r.data.length) throw new Error('没有保存成功，请重试');
+  if (cleanCat) {
+    const st = await db.from('workbench_settings').select('kb').maybeSingle();
+    const kb = kbShape.parse(st.data?.kb ?? {});
+    if (!kb.folders.includes(cleanCat)) {
+      const folders = [...kb.folders, cleanCat].slice(-200);
+      await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders }) });
+    }
+  }
+  return { ok: true };
+});
+
+// 记忆与偏好库：手动新增或修改一条偏好记忆。
+export const saveMemory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  id: z.string().uuid().optional(),
+  playbookId: z.string().uuid().nullable().optional(),
+  playbookTitle: z.string().max(120).optional(),
+  stepId: z.string().max(80).optional(),
+  stepTitle: z.string().max(120).optional(),
+  category: z.string().max(40).default('表达语气'),
+  rule: z.string().min(2).max(600),
+  rationale: z.string().max(600).optional(),
+  enabled: z.boolean().optional(),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const category = normalizeCategory(data.category);
+  const now = new Date().toISOString();
+  let playbookTitle = (data.playbookTitle ?? '').trim();
+  if (data.playbookId && !playbookTitle) {
+    const p = await db.from('workbench_playbooks').select('title').eq('id', data.playbookId).maybeSingle();
+    if (p.data?.title) playbookTitle = p.data.title;
+  }
+  if (data.id) {
+    const patch: Database['public']['Tables']['workbench_memories']['Update'] = {
+      category,
+      rule: data.rule.trim(),
+      updated_at: now,
+      ...(data.rationale !== undefined ? { rationale: data.rationale.trim() } : {}),
+      ...(data.playbookId !== undefined ? { playbook_id: data.playbookId, playbook_title: data.playbookId ? playbookTitle : '' } : {}),
+      ...(data.stepId !== undefined ? { step_id: data.stepId } : {}),
+      ...(data.stepTitle !== undefined ? { step_title: data.stepTitle.trim() } : {}),
+      ...(data.enabled !== undefined ? { enabled: data.enabled } : {}),
+    };
+    const r = await db.from('workbench_memories').update(patch).eq('id', data.id).select('*').single();
+    if (r.error) throw new Error('这条偏好没有保存成功，请重试');
+    return r.data;
+  }
+  const r = await db.from('workbench_memories').insert({
+    owner_id: context.userId,
+    playbook_id: data.playbookId ?? null,
+    playbook_title: data.playbookId ? playbookTitle : '',
+    step_id: data.stepId ?? '',
+    step_title: (data.stepTitle ?? '').trim(),
+    category,
+    rule: data.rule.trim(),
+    rationale: (data.rationale ?? '').trim(),
+    status: 'confirmed',
+    enabled: data.enabled ?? true,
+    source: 'manual',
+    evidence_count: 1,
+    evidence: json([]),
+    window_days: 7,
+    confirmed_at: now,
+    updated_at: now,
+  }).select('*').single();
+  if (r.error) throw new Error('新增偏好失败，请重试');
+  return r.data;
+});
+
+// 审定或启停一条偏好建议：确认记入记忆库 / 忽略 / 恢复待审 / 暂停或恢复生效。
+export const settleMemory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  id: z.string().uuid(),
+  status: z.enum(['pending', 'confirmed', 'dismissed']).optional(),
+  enabled: z.boolean().optional(),
+  rule: z.string().min(2).max(600).optional(),
+  category: z.enum(MEMORY_CATEGORIES).optional(),
+}).parse(d)).handler(async ({ data, context }) => {
+  const now = new Date().toISOString();
+  const patch: Database['public']['Tables']['workbench_memories']['Update'] = { updated_at: now };
+  if (data.status !== undefined) {
+    patch.status = data.status;
+    if (data.status === 'confirmed') { patch.confirmed_at = now; patch.enabled = true; }
+  }
+  if (data.enabled !== undefined) patch.enabled = data.enabled;
+  if (data.rule !== undefined) patch.rule = data.rule.trim();
+  if (data.category !== undefined) patch.category = data.category;
+  const r = await context.supabase.from('workbench_memories').update(patch).eq('id', data.id).select('*').single();
+  if (r.error) throw new Error('没有更新成功，请重试');
+  return r.data;
+});
+
+// 确认一条偏好并写入对应 SOP 的目标步骤：自动存为新版（状态回到试跑中，由老板跑通后再固化）。
+export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  id: z.string().uuid(),
+  playbookId: z.string().uuid().optional(),
+  rule: z.string().min(2).max(600).optional(),
+  category: z.enum(MEMORY_CATEGORIES).optional(),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const memRes = await db.from('workbench_memories').select('*').eq('id', data.id).single();
+  if (memRes.error) throw new Error('没找到这条偏好记忆');
+  const mem = memRes.data;
+  const targetPlaybookId = data.playbookId ?? mem.playbook_id;
+  if (!targetPlaybookId) throw new Error('请先为这条偏好选定要写入哪套业务 SOP');
+  const pb = await db.from('workbench_playbooks').select('*').eq('id', targetPlaybookId).single();
+  if (pb.error) throw new Error('没找到对应的业务 SOP');
+  const ver = await db.from('workbench_versions').select('steps').eq('playbook_id', pb.data.id).eq('version', pb.data.current_version).single();
+  if (ver.error) throw new Error('读取 SOP 当前版本失败');
+  const currentSteps = z.array(stepSchema).parse(ver.data.steps);
+  const finalRule = (data.rule ?? mem.rule).trim();
+  const merged = mergePreferenceIntoSteps(currentSteps, mem.step_id, mem.step_title, finalRule);
+  let nextVersion = pb.data.current_version;
+  if (merged.changed) {
+    const pub = await db.rpc('publish_workbench_version', {
+      p_id: pb.data.id,
+      p_revision: pb.data.revision,
+      p_steps: json(normalizeSteps(merged.steps)),
+      p_note: `从记忆偏好库采纳：${finalRule.slice(0, 60)}`,
+    });
+    if (pub.error) throw new Error(pub.error.message);
+    nextVersion = pub.data;
+  }
+  const now = new Date().toISOString();
+  const updated = await db.from('workbench_memories').update({
+    playbook_id: pb.data.id,
+    playbook_title: pb.data.title,
+    step_title: merged.stepTitle || mem.step_title,
+    rule: finalRule,
+    ...(data.category ? { category: data.category } : {}),
+    status: 'adopted',
+    enabled: true,
+    confirmed_at: now,
+    updated_at: now,
+  }).eq('id', mem.id).select('*').single();
+  if (updated.error) throw new Error('SOP 已更新，但偏好状态记录失败，请刷新查看');
+  return { memory: updated.data, playbookTitle: pb.data.title, version: nextVersion, stepTitle: merged.stepTitle, changed: merged.changed };
+});
+
+export const deleteMemory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_memories').delete().eq('id', data.id).select('id');
+  if (r.error || !r.data.length) throw new Error('删除失败，请重试');
   return { ok: true };
 });

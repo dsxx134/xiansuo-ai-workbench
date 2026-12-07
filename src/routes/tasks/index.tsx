@@ -1,8 +1,9 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { CalendarRange, Check, ChevronRight, FileText, Flag, Folder, FolderInput, History, Inbox, ListTree, Loader2, Pencil, Sparkles, Timer, X } from "lucide-react";
+import { CalendarRange, Check, ChevronRight, FileText, Flag, Folder, FolderInput, History, Inbox, ListTree, Loader2, Pencil, Sparkles, Timer, Trash2, X } from "lucide-react";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide } from "lucide-react";
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
+import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -37,6 +38,9 @@ const VIEW_LABEL: Record<View, string> = { project: "按项目", status: "按状
 const PRIORITY_TONE: Record<Priority, string> = { high: "bg-attention-soft text-attention-foreground", medium: "bg-primary-soft text-accent-foreground", low: "bg-muted text-muted-foreground" };
 type Node = Layout & { sop: string; stage: ReturnType<typeof stageOf>; updatedAt: string; title: string; was: Layout; changed: boolean; sample: boolean; confirming: boolean; done: number; total: number; doing: string; steps: { id: string; title: string; status: string }[] };
 
+// 多选删除：进入“选择”后每行出现勾选框；平时每行末尾有一个删除按钮。
+const Picking = createContext<{ on: boolean; picked: Set<string>; toggle: (id: string) => void; ask: (ids: string[]) => void }>({ on: false, picked: new Set(), toggle: () => undefined, ask: () => undefined });
+
 function TasksPage() {
   const wb = useWorkbench();
   const search = Route.useSearch();
@@ -60,13 +64,32 @@ function TasksPage() {
   const orphans = wb.hasMore ? [] : wb.results.filter((r) => !wb.tasks.some((t) => t.id === r.taskId));
   const waiting = nodes.filter((n) => n.stage === "confirm" || n.stage === "decide").length;
   const finished = nodes.filter((n) => n.stage === "done").length;
+  const [picking, setPicking] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [doomed, setDoomed] = useState<string[] | null>(null);
+  const [withFiles, setWithFiles] = useState(false);
+  const toggle = (id: string) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const doomedTasks = (doomed ?? []).map((id) => nodes.find((n) => n.id === id)).filter((n): n is Node => !!n);
+  const doomedResults = wb.results.filter((r) => doomed?.includes(r.taskId)).length;
+  const doomedFiles = wb.materials.filter((m) => m.task_id && doomed?.includes(m.task_id)).length;
   const move = (change: { id: string; project?: string; priority?: Priority; horizon?: Layout["horizon"] }) => { if (!locked) void wb.changeLayout([change]); };
   const adopt = async () => { if (!proposal) return; const n = proposal.length; if (await wb.changeLayout(proposal, "AI 整理之前")) { wb.setLayoutProposal(null); toast.success(`已调整 ${n} 件。改动前的结构已备份，可在“还原”里找回`); } };
 
   return (
     <div className="mx-auto max-w-4xl px-5 pb-16 pt-6 md:px-8">
       <TaskListTools tasks={wb.tasks} /><ResultTools results={wb.results} />
+      <ConfirmDelete open={!!doomed} onOpenChange={(o) => { if (!o) setDoomed(null); }} title={doomedTasks.length === 1 ? `删除「${wb.mask(doomedTasks[0]?.title ?? "")}」？` : `删除这 ${doomedTasks.length} 件任务？`}
+        onConfirm={async () => { const n = doomedTasks.length; const ok = await wb.removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
+        <p>会一起删掉：这{doomedTasks.length > 1 ? "些" : "件"}任务的步骤进度和过程记录{doomedResults ? `、名下的 ${doomedResults} 份成果` : ""}。删除后不能恢复。</p>
+        <p>会保留：所用的 SOP、知识库里的资料。</p>
+        {doomedFiles > 0 && <label className="flex items-start gap-2 text-foreground"><input type="checkbox" className="mt-1" checked={withFiles} onChange={(e) => setWithFiles(e.target.checked)} /><span>同时删除它归档到知识库的 {doomedFiles} 份产出文件（不勾就留在知识库里）</span></label>}
+        {doomedTasks.some((t) => t.stage === "running") && <p className="text-attention-foreground">其中有 AI 正在做的任务，没做完的那份结果会作废。</p>}
+      </ConfirmDelete>
+      <Picking.Provider value={{ on: picking, picked, toggle, ask: (ids) => { setWithFiles(false); setDoomed(ids); } }}>
       <PageHeader icon={ListTree} title="任务清单" hint="每件事到哪一步、做出了什么，都在这棵树里。">
+        {nodes.length > 0 && (picking
+          ? <><Button size="sm" variant="destructive" disabled={!picked.size || locked} onClick={() => { setWithFiles(false); setDoomed([...picked]); }}><Trash2 className="size-4" />删除所选（{picked.size}）</Button><Button size="sm" variant="ghost" onClick={() => { setPicking(false); setPicked(new Set()); }}>取消</Button></>
+          : <Button size="sm" variant="ghost" onClick={() => setPicking(true)}>选择</Button>)}
         {wb.userId && <Backups disabled={locked} />}
       </PageHeader>
 
@@ -112,6 +135,7 @@ function TasksPage() {
           <Button asChild className="mt-4"><Link to="/">去首页说一件事</Link></Button>
         </div>
       )}
+      </Picking.Provider>
     </div>
   );
 }
@@ -179,6 +203,7 @@ function GroupCard({ group, view, projects, locked, onMove }: { group: NestedGro
 
 function TaskRow({ t, view, projects, locked, onMove }: { t: Node; view: View; projects: string[]; locked: boolean; onMove: (c: { id: string; project?: string; priority?: Priority; horizon?: Layout["horizon"] }) => void }) {
   const wb = useWorkbench();
+  const pick = useContext(Picking);
   const [open, setOpen] = useState(false);
   const [moving, setMoving] = useState(false);
   const [name, setName] = useState("");
@@ -189,6 +214,7 @@ function TaskRow({ t, view, projects, locked, onMove }: { t: Node; view: View; p
     <li draggable={view === "project" && !locked} onDragStart={(e) => { e.dataTransfer.setData("text/task-id", t.id); e.dataTransfer.effectAllowed = "move"; }}
       className={`rounded-xl ${t.changed ? "my-1 ring-2 ring-attention/60" : ""}`} data-testid="task-row">
       <div className="flex items-center gap-2 rounded-xl px-2 py-2 hover:bg-muted">
+        {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4 shrink-0" />}
         <button type="button" aria-expanded={open} aria-label={`${open ? "收起" : "展开"}「${t.title}」的步骤和成果`} onClick={() => setOpen(!open)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground"><ChevronRight className={`size-4 transition-transform ${open ? "rotate-90" : ""}`} /></button>
         <StageIcon stage={t.stage} />
         <Link to={t.confirming ? "/tasks/$id/confirm" : "/tasks/$id"} params={{ id: t.id }} className="min-w-0 flex-1">
@@ -212,6 +238,7 @@ function TaskRow({ t, view, projects, locked, onMove }: { t: Node; view: View; p
             </form>
           </PopoverContent>
         </Popover>
+        {!pick.on && <button type="button" disabled={locked} title="删除这件任务" aria-label={`删除「${t.title}」`} onClick={() => pick.ask([t.id])} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-card hover:text-destructive disabled:opacity-50"><Trash2 className="size-4" /></button>}
       </div>
       {open && (
         <div className="ml-9 border-l border-border pb-2 pl-4">

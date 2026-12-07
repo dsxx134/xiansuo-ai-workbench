@@ -1,29 +1,29 @@
-# 线索 AI · 一人公司工作台
+# Welcome to your Lovable project
 
-像跟同事交代工作一样说一句话，AI 先理解、和你确认，再按一套你审过的 SOP 一步步做；需要你拍板的地方会停下来等你，做完的成果沉淀进知识库，下次接着用。
+This project was built with [Lovable](https://lovable.dev).
 
-## 它是什么
+## Build with Lovable
 
-- **通用底座**：理解与确认 → 逐步执行 → 人工决策 → 成果沉淀，再加可复用的业务资料。底座不认识任何具体业务。
-- **业务 SOP 是数据**：一套 SOP 经过“起草 → 逐步审定 → 试跑 → 固化”才算你的；同类的事复用同一套，越用越准。
-- **一个对象一张卡**：7 篇笔记就是 7 张卡，每张都能单独改、单独让 AI 改、单独确认。
-- **知识库对应本地文件夹**：一键整理成多级分类，AI 只提建议，你确认后才生效。
-- **关键动作永远由人确认**：发布、联系客户、花钱，配置关不掉；AI 失败会暂停，不会偷偷重试花钱。
+Open your project in the [Lovable editor](https://lovable.dev) and keep building.
 
-## 开源版包含什么
+- **Ship faster**: describe what you want to build and Lovable handles the code.
+- **Stay in sync**: connect the project to GitHub and every change made in Lovable is committed straight to your repository.
+- **Full ownership**: this code is yours. Push to your repository and your changes sync back into Lovable, ready for your next prompt.
 
-本仓库是**本机单人版**：不用登录，数据存在你自己的 PostgreSQL，AI 用你自己的 OpenAI 兼容接口。内置的 SOP 只是未审定的参考草稿。
+## Development
 
-怎么跑起来、有哪些边界：见 [docs/self-hosting.md](docs/self-hosting.md)。
-
-多人使用、微信登录、免配置的云端版不在本仓库里。
-
-## 开发
+Prefer working locally? You need Node.js and npm — [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating).
 
 ```sh
-npm install
+git clone <this-repository-url>
+cd <repository-name>
+npm i
 npm run dev
-npm run test -- --maxWorkers=2
 ```
 
-代码约定见 [AGENTS.md](AGENTS.md)。
+## Built with
+
+- TanStack Start
+- TypeScript
+- React
+- Tailwind CSS

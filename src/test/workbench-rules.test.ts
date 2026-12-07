@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { applyAction, cleanRuns, similarSops, initialTask, normalizeSteps, pendingWork, restoreTask, resultsFor, stepSchema, upgradeState, userActionSchema, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
+import { applyAction, cleanRuns, dropResultItem, similarSops, initialTask, normalizeSteps, pendingWork, restoreTask, resultsFor, stepSchema, upgradeState, userActionSchema, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
 import { BUILTIN_PLAYBOOKS } from '@/lib/builtin-playbooks';
 import { parseCsv, rowsToMaterials } from '@/lib/csv';
 import { buildTree, cleanCategory, makeIndex, readIndex } from '@/lib/knowledge';
 
-const work = (id: string, confirm = false): WorkflowStep => ({ id, title: `步骤${id}`, detail: '', kind: 'work', requiresConfirmation: confirm, needs: [], output: '文档', ask: '', outputName: '', outputPath: '' });
+const work = (id: string, confirm = false, pauseOnQuestion = false): WorkflowStep => ({ id, title: `步骤${id}`, detail: '', kind: 'work', requiresConfirmation: confirm, pauseOnQuestion, needs: [], output: '文档', ask: '', outputName: '', outputPath: '' });
 const understood = (steps?: WorkflowStep[], question: string | null = null) => ({ type: 'understood' as const, payload: { goal: '目标', materials: [], deliverables: ['成果'], question, questionWhy: '', options: [], basis: '临时拟定', materialIds: [], ...(steps ? { steps, playbookId: SOP_ID, playbookTitle: '测试 SOP' } : {}) } });
 const SOP_ID = '11111111-1111-4111-8111-111111111111';
 const out = (stepId: string, questions: string[] = []) => ({ type: 'output' as const, payload: { stepId, title: `成果${stepId}`, summary: '摘要', content: '正文', items: [], questions } });
@@ -39,10 +39,122 @@ describe('底座流转规则', () => {
     expect(resultsFor(s, confirmed)).toEqual([{ title: '成果a', business: '测试 SOP', kind: '文档', summary: '摘要', content: '正文', sample: false, name: '', path: '' }]);
   });
 
-  it('资料不足时即使步骤不要求确认也会停下来问你', () => {
-    const s = generate(started([work('a')]), 'a', ['客户的客单价是多少？']);
+  it('不用确认的一步资料不足：先占位往下走，不停；一点都交不出来才当场停', () => {
+    const s = generate(started([work('a'), work('b', true)]), 'a', ['客户的客单价是多少？']);
+    expect(s.status).toBe('running');
+    expect(s.decisions).toEqual([]);
+    expect(s.steps[0]?.status).toBe('done');
+    expect(s.outputs[0]?.held).toBe(true);
+    // 先占位的成果还不算成果，不会存进成果和知识库。
+    expect(resultsFor(started([work('a'), work('b', true)]), s)).toEqual([]);
+    const claimed = applyAction(started([work('a')]), { type: 'claim', target: 'a' });
+    const empty = applyAction(claimed, { type: 'output', payload: { stepId: 'a', title: '空', summary: '', content: '', items: [], questions: ['客户是谁？'] } });
+    expect(empty.status).toBe('waiting');
+    expect(empty.decisions[0]?.context).toContain('客户是谁？');
+  });
+
+  it('攒下的问题在下一个要确认的步骤一次问完；确认后先占位的成果才算数', () => {
+    const steps = [work('a'), work('b'), work('c', true)];
+    let s = generate(started(steps), 'a', ['客单价是多少？', '活动到哪天？']);
+    s = generate(applyAction(s, { type: 'tick' }), 'b', ['用哪张配图？']);
+    expect(s.status).toBe('running');
+    const held = s;
+    s = generate(applyAction(s, { type: 'tick' }), 'c', ['发几条？']);
     expect(s.status).toBe('waiting');
-    expect(s.decisions[0]?.context).toContain('客户的客单价是多少？');
+    const d = s.decisions.filter((x) => !x.resolved);
+    expect(d).toHaveLength(1);
+    expect(d[0]?.title).toContain('4 处');
+    for (const q of ['客单价是多少？', '活动到哪天？', '用哪张配图？', '发几条？']) expect(d[0]?.context).toContain(q);
+    // 等你看的时候，先占位的卡还能改。
+    const edited = applyAction(s, { type: 'edit', stepId: 'a', content: '客单价 399' });
+    expect(edited.outputs[0]?.content).toBe('客单价 399');
+    const confirmed = applyAction(edited, { type: 'resolve', id: 'confirm-c', option: 'confirm', note: '活动到月底' });
+    expect(confirmed.outputs.some((o) => o.held)).toBe(false);
+    expect(resultsFor(edited, confirmed).map((r) => r.title)).toEqual(['成果a', '成果b', '成果c']);
+    expect(resultsFor(edited, confirmed)[0]?.content).toBe('客单价 399');
+    expect(resultsFor(held, confirmed).map((r) => r.title)).toEqual(['成果a', '成果b', '成果c']);
+    expect(() => applyAction(confirmed, { type: 'edit', stepId: 'a', content: 'x' })).toThrow();
+    expect(applyAction(applyAction(confirmed, { type: 'tick' }), { type: 'tick' }).status).toBe('done');
+  });
+
+  it('重做要确认的那一步后，问过的占位问题不再重复列', () => {
+    let s = generate(started([work('a'), work('c', true)]), 'a', ['客单价是多少？']);
+    s = generate(applyAction(s, { type: 'tick' }), 'c');
+    expect(s.decisions[0]?.context).toContain('客单价是多少？');
+    s = generate(applyAction(s, { type: 'redo', stepId: 'c', note: '客单价 399' }), 'c');
+    expect(s.decisions.filter((x) => !x.resolved)[0]?.context).not.toContain('客单价是多少？');
+    expect(s.outputs[0]?.held).toBe(true);
+  });
+
+  it('后面没有要确认的步骤：结束前停一次，看过才收尾', () => {
+    const before = generate(started([work('a')]), 'a', ['客单价是多少？']);
+    const s = applyAction(before, { type: 'tick' });
+    expect(s.status).toBe('waiting');
+    expect(s.decisions[0]?.context).toContain('客单价是多少？');
+    expect(resultsFor(before, s)).toEqual([]);
+    const ok = applyAction(s, { type: 'resolve', id: 'wrapup', option: 'confirm' });
+    expect(resultsFor(s, ok).map((r) => r.title)).toEqual(['成果a']);
+    expect(applyAction(ok, { type: 'tick' }).status).toBe('done');
+  });
+
+  it('“开始前要你补充”的步骤和发布确认，也会带上攒下的问题，只列一次', () => {
+    const ask = { ...work('b'), ask: '给今天的素材' };
+    let s = applyAction(generate(started([work('a'), ask, work('c', true)]), 'a', ['客单价是多少？']), { type: 'tick' });
+    expect(s.decisions[0]?.kind).toBe('input');
+    expect(s.decisions[0]?.context).toContain('客单价是多少？');
+    s = generate(applyAction(s, { type: 'resolve', id: 'input-b', option: 'provided', note: '399' }), 'b');
+    expect(s.outputs[0]?.held).toBe(true);
+    s = generate(applyAction(s, { type: 'tick' }), 'c');
+    expect(s.decisions.filter((x) => !x.resolved)[0]?.context).not.toContain('客单价是多少？');
+    const pub = { ...work('p'), kind: 'publish' as const, requiresConfirmation: true };
+    let r = generate(started([work('a'), pub]), 'a', ['客单价是多少？']);
+    r = applyAction(applyAction(r, { type: 'tick' }), { type: 'tick' });
+    expect(r.decisions[0]?.kind).toBe('publish');
+    expect(r.decisions[0]?.context).toContain('客单价是多少？');
+  });
+
+  it('开启“这一步有疑问必须当场停”的非确认步骤：有疑问当场停、不占位；没疑问照常往下走', () => {
+    const withGap = generate(started([work('a', false, true), work('b')]), 'a', ['客户预算区间是多少？']);
+    expect(withGap.status).toBe('waiting');
+    expect(withGap.steps[0]?.status).toBe('doing');
+    expect(withGap.outputs[0]?.held).toBeUndefined();
+    expect(withGap.decisions[0]?.id).toBe('confirm-a');
+    expect(withGap.decisions[0]?.context).toContain('客户预算区间是多少？');
+    expect(resultsFor(started([work('a', false, true), work('b')]), withGap)).toEqual([]);
+    const resolved = applyAction(withGap, { type: 'resolve', id: 'confirm-a', option: 'confirm', note: '预算 2 万' });
+    expect(resolved.status).toBe('running');
+    expect(resolved.steps[0]?.status).toBe('done');
+    expect(resultsFor(withGap, resolved).map((r) => r.title)).toEqual(['成果a']);
+
+    // 没有疑问时照常不停、直接完成
+    const noGap = generate(started([work('a', false, true), work('b')]), 'a', []);
+    expect(noGap.status).toBe('running');
+    expect(noGap.decisions).toEqual([]);
+    expect(noGap.steps[0]?.status).toBe('done');
+    expect(noGap.outputs[0]?.held).toBeUndefined();
+  });
+
+  it('确认页切换 pauseOnQuestion 会标记步骤已改，必须存回 SOP 才能开始', () => {
+    let s = applyAction(initialTask('事'), understood([work('a')]));
+    expect(s.steps[0]?.pauseOnQuestion).toBe(false);
+    s = applyAction(s, { type: 'step', stepId: 'a', patch: { pauseOnQuestion: true } });
+    expect(s.steps[0]?.pauseOnQuestion).toBe(true);
+    expect(s.sopDirty).toBe(true);
+    expect(() => applyAction(s, { type: 'start' })).toThrow();
+    s = applyAction(s, { type: 'sop', playbookId: SOP_ID, version: 2, title: '测试 SOP' });
+    expect(s.sopDirty).toBe(false);
+    expect(applyAction(s, { type: 'start' }).status).toBe('running');
+  });
+
+  it('旧步骤没有 pauseOnQuestion 字段，默认按 false 读取', () => {
+    const parsed = stepSchema.parse({ id: 'legacy', title: '旧步', detail: '', kind: 'work', requiresConfirmation: false });
+    expect(parsed.pauseOnQuestion).toBe(false);
+  });
+
+  it('旧任务没有占位标记，照常打开', () => {
+    const old = upgradeState(JSON.parse(JSON.stringify(generate(started([work('a', true)]), 'a'))));
+    expect(old.outputs[0]?.held).toBeUndefined();
+    expect(applyAction(old, { type: 'resolve', id: 'confirm-a', option: 'confirm' }).steps[0]?.status).toBe('done');
   });
 
   it('补充要求后重做：旧成果作废，要求会带到之后的生成里', () => {
@@ -268,5 +380,86 @@ describe('一个对象一张卡', () => {
     const old = upgradeState({ ...made(), outputs: [{ stepId: 'a', title: '旧成果', summary: '', content: '整段正文', questions: [], edited: false }] });
     expect(old.outputs[0]?.items).toEqual([]);
     expect(old.outputs[0]?.content).toBe('整段正文');
+  });
+});
+
+describe('删除成果时同步任务里的卡片', () => {
+  const multi = (): TaskState => {
+    const s = started([work('a', true)]);
+    const claimed = applyAction(s, { type: 'claim', target: 'a' });
+    const withItems = applyAction(claimed, { type: 'output', payload: { stepId: 'a', title: '三条朋友圈', summary: '', content: '', items: [{ title: '第一条', body: '一' }, { title: '第二条', body: '二' }, { title: '第三条', body: '三' }], questions: [] } });
+    return applyAction(withItems, { type: 'resolve', id: 'confirm-a', option: 'confirm' });
+  };
+  it('一步有多张卡：删掉其中一份成果，任务里只去掉那一张，其余不动', () => {
+    const before = multi();
+    const after = dropResultItem(before, '第二条');
+    expect(after.outputs[0]?.items.map((i) => i.title)).toEqual(['第一条', '第三条']);
+    expect(after.outputs[0]?.content).not.toContain('二');
+    expect(after.steps).toEqual(before.steps);
+    expect(before.outputs[0]?.items).toHaveLength(3);
+  });
+  it('只剩一张卡、名称对不上、或这一步还没确认时，任务原样不动', () => {
+    const before = multi();
+    expect(dropResultItem(before, '不存在的')).toBe(before);
+    const one = dropResultItem(dropResultItem(before, '第一条'), '第二条');
+    expect(dropResultItem(one, '第三条')).toBe(one);
+    const unconfirmed = applyAction(applyAction(started([work('a', true)]), { type: 'claim', target: 'a' }), { type: 'output', payload: { stepId: 'a', title: 't', summary: '', content: '', items: [{ title: '第一条', body: '一' }, { title: '第二条', body: '二' }], questions: [] } });
+    expect(dropResultItem(unconfirmed, '第一条')).toBe(unconfirmed);
+  });
+});
+
+describe('保留 AI 原稿，供后面的步骤对比改动', () => {
+  const waiting = () => applyAction(applyAction(started([work('a', true)]), { type: 'claim', target: 'a' }), { type: 'output', payload: { stepId: 'a', title: 't', summary: '', content: '', items: [{ title: '第一条', body: 'AI 写的' }, { title: '第二条', body: '没动过' }], questions: [] } });
+  it('第一次改动时记下 AI 原稿；再改不覆盖原稿；没改过的对象没有原稿', () => {
+    let s = applyAction(waiting(), { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '人改的第一版' });
+    s = applyAction(s, { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '人改的第二版' });
+    const [first, second] = s.outputs[0]!.items;
+    expect(first).toMatchObject({ body: '人改的第二版', original: 'AI 写的', edited: true });
+    expect(second?.original).toBeUndefined();
+    expect(upgradeState(JSON.parse(JSON.stringify(s))).outputs[0]?.items[0]?.original).toBe('AI 写的');
+  });
+  it('预置的参考草稿都符合步骤格式，发布类步骤一定要人确认', () => {
+    for (const p of BUILTIN_PLAYBOOKS) {
+      const steps = normalizeSteps(stepSchema.array().parse(p.steps));
+      for (const x of steps.filter((x) => x.kind !== 'work')) expect(x.requiresConfirmation, `${p.title}/${x.title}`).toBe(true);
+    }
+  });
+});
+
+describe('真实试跑里发现的两条', () => {
+  it('同一件事里问过的问题不再问第二遍，新问题照常问', async () => {
+    const { freshQuestions } = await import('@/lib/workbench-engine');
+    const asked = ['第 3 条要写的公众号名称是什么？', '三条朋友圈分别有没有现成配图或截图可用？'];
+    expect(freshQuestions(asked, ['第3条要写的公众号名称是什么', '三条朋友圈分别有没有现成配图或截图可用？没有的话今天是否先不配图？', '今天几点发？', '今天几点发？']))
+      .toEqual(['今天几点发？']);
+    expect(freshQuestions([], ['公众号叫什么？'])).toEqual(['公众号叫什么？']);
+  });
+  it('复盘把改成果卡、改步骤、补材料都算作你的修改或补充', async () => {
+    const { reviewSuggestions } = await import('@/lib/workbench-engine');
+    const lines = reviewSuggestions(['editItem', 'supplement', 'attach', 'step', 'redo', 'output', 'claim'].map((action) => ({ action })));
+    expect(lines[0]).toContain('做了 5 次修改或补充，其中 1 次是让 AI 重做');
+  });
+  it('已完成步骤的重做补充不再带入后续步骤；本步重做补充归入最高优先级', async () => {
+    const { scopeSupplements } = await import('@/lib/workbench-engine');
+    const s1 = { ...work('s1', true), title: '定一周内容方向和选题' };
+    const s2 = { ...work('s2', true), title: '排一周发布节奏' };
+    let s = generate(started([s1, s2]), 's1');
+    s = applyAction(s, { type: 'redo', stepId: 's1', note: '选题不用管，重新开始' });
+    s = generate(s, 's1');
+    s = applyAction(s, { type: 'resolve', id: 'confirm-s1', option: 'confirm', note: '统一直接引导关注' });
+    s = applyAction(s, { type: 'tick' });
+    const firstPass = scopeSupplements(s, s2);
+    expect(firstPass.current).toEqual([]);
+    expect(firstPass.background).toEqual(['统一直接引导关注']);
+    s = applyAction(generate(s, 's2'), { type: 'redo', stepId: 's2', note: '周三和周五对调' });
+    const secondPass = scopeSupplements(s, s2);
+    expect(secondPass.current).toEqual(['周三和周五对调']);
+    expect(secondPass.background).toEqual(['统一直接引导关注']);
+  });
+  it('单步 AI 追问去重后最多保留 3 条', async () => {
+    const { MAX_STEP_QUESTIONS, trimStepQuestions } = await import('@/lib/workbench-engine');
+    expect(MAX_STEP_QUESTIONS).toBe(3);
+    expect(trimStepQuestions(['已有问题一？'], ['已有问题一', '问题二？', '问题三？', '问题四？', '问题五？']))
+      .toEqual(['问题二？', '问题三？', '问题四？']);
   });
 });
