@@ -13,8 +13,12 @@ await client.connect();
 try {
   await client.query(await readFile(join(root, 'selfhost/schema.sql'), 'utf8'));
   const done = new Set((await client.query('SELECT name FROM public.selfhost_migrations')).rows.map((r) => r.name));
-  const dir = join(root, 'drizzle/migrations');
-  const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
+  let dir = process.env.MIGRATIONS_DIR || join(root, 'drizzle/migrations');
+  let files = (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.sql')).sort();
+  if (!files.length && !process.env.MIGRATIONS_DIR) {
+    dir = join(root, 'electron/sql');
+    files = (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.sql')).sort();
+  }
   for (const file of files) {
     if (done.has(file)) continue;
     const sql = (await readFile(join(dir, file), 'utf8')).replaceAll('--> statement-breakpoint', '');

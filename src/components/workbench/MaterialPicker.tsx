@@ -73,7 +73,7 @@ export function MaterialPicker({ selected, onAdd, onRemove, disabled = false, la
             </Command>
           </PopoverContent>
         </Popover>
-        {allowUpload && <><input ref={fileRef} type="file" accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*" aria-label="上传资料文件" className="hidden" onChange={(e) => void upload(e.target.files?.[0])} />
+        {allowUpload && <><input ref={fileRef} type="file" accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*" aria-label="上传资料文件" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; void upload(f); }} />
         <Button type="button" variant="outline" size="sm" className="bg-card" disabled={disabled || uploading} onClick={() => fileRef.current?.click()}><Paperclip className="size-3.5" />{uploading ? '正在读取…' : '上传文件'}</Button></>}
       </div>
     </div>

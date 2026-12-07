@@ -1,12 +1,18 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ConfirmDelete } from './ConfirmDelete';
+import { DocArea } from './DocArea';
+import { KnowledgeToolbar, KnowledgeTrash } from './KnowledgeActions';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { getMaterialText, saveMaterialText } from '@/lib/workbench.functions';
 import { useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
-import { Building2, Check, ChevronRight, FileArchive, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Plus, Sparkles, UserRound, X } from 'lucide-react';
+import { Building2, Check, ChevronRight, ExternalLink, FileArchive, FilePlus2, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Pencil, Plus, Sparkles, Trash2, Upload, UserRound, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { ImportButton } from '@/components/workbench/ImportButton';
-import { INDEX_DIR, INDEX_NAME, UNSORTED, buildTree, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
-import { canWriteIndex, downloadIndex, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
+import { INDEX_DIR, INDEX_NAME, MAX_FILES, UNSORTED, buildTree, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
+import { canUseDirectoryPicker, canWriteIndex, downloadIndex, isEmbeddedFrame, openFromFiles, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
 import { ZIP_LIMITS_TEXT } from '@/lib/zip-import';
 import { getMaterialRaw, moveKnowledge, settleKnowledge, setWorkspaceName, syncKnowledge } from '@/lib/workbench.functions';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
@@ -14,8 +20,11 @@ import { useWorkbench, type Material } from '@/lib/workbench-store';
 const BUSINESS = '我的业务'; const CLIENTS = '客户资料';
 type IndexRow = { path: string; title: string; category: string };
 async function saveIndex(rows: IndexRow[]) {
-  if (canWriteIndex()) { await writeIndex(rows); toast.success(`索引已写进工作区的 ${INDEX_DIR}/${INDEX_NAME}`); }
-  else { downloadIndex(rows); toast.info(`这次没有连着本地文件夹，索引已下载；请放进工作区的 ${INDEX_DIR} 文件夹里`); }
+  if (canWriteIndex()) {
+    try { await writeIndex(rows); toast.success(`索引已写进工作区的 ${INDEX_DIR}/${INDEX_NAME}`); return; }
+    catch { /* 未授予写入权限或目录只读，退回下载方式 */ }
+  }
+  downloadIndex(rows); toast.info(`当前窗口没有写入权限，索引已下载；请放进工作区的 ${INDEX_DIR} 文件夹里`);
 }
 const indexRows = (files: Material[], useProposal: boolean): IndexRow[] => files.filter((f) => f.kind === 'knowledge').map((f) => ({ path: f.path, title: f.title, category: (useProposal ? f.proposed_category ?? f.category : f.category) || UNSORTED }));
 
@@ -24,15 +33,24 @@ export function WorkspaceCard() {
   const wb = useWorkbench();
   const sync = useServerFn(syncKnowledge); const rename = useServerFn(setWorkspaceName);
   const [working, setWorking] = useState('');
-  const [opened, setOpened] = useState<{ skipped: number; hadIndex: boolean; writable: boolean; count: number } | null>(null);
+  const [opened, setOpened] = useState<{ skipped: number; hadIndex: boolean; writable: boolean; count: number; capped?: string } | null>(null);
+  const [pickerFallback, setPickerFallback] = useState('');
   const dirRef = useRef<HTMLInputElement>(null);
+  const filesRef = useRef<HTMLInputElement>(null);
   const zipRef = useRef<HTMLInputElement>(null);
   const [zipReport, setZipReport] = useState<(ZipReport & { name: string }) | null>(null);
+  const [embeddedUrl, setEmbeddedUrl] = useState('');
+  useEffect(() => { if (isEmbeddedFrame()) setEmbeddedUrl(window.location.href); }, []);
   const count = wb.materials.filter((m) => m.kind === 'knowledge').length;
+  const bindDirInput = (el: HTMLInputElement | null) => {
+    dirRef.current = el;
+    if (el) { (el as HTMLInputElement & { webkitdirectory: boolean }).webkitdirectory = true; el.setAttribute('directory', ''); }
+  };
 
   const local = wb.materials.filter((m) => m.kind === 'knowledge' && m.path);
   const rootFiles = (root: string) => local.filter((m) => m.source === root);
   const load = async (ws: OpenedWorkspace) => {
+    setPickerFallback('');
     // 先看和已连接的文件夹是什么关系：里面的子文件夹不重复收；上一级则把原来那个并进来。
     const rel = relateFolder(ws.name, ws.files.map((f) => f.path), wb.kb.roots.map((root) => ({ root, paths: rootFiles(root).map((m) => m.path) })));
     if (rel.kind === 'inside') { toast.info(`「${ws.name}」已经包含在已连接的「${rel.root}」里，不用再连一次`); return; }
@@ -45,18 +63,35 @@ export function WorkspaceCard() {
     if (rel.kind === 'parent') { await rename({ data: { workspace: ws.name, merge: { root: rel.root, prefix: rel.prefix } } }); toast.info(`「${rel.root}」在「${ws.name}」里面，已合并成一个，原有的分类都保留`); }
     let added = 0; let updated = 0; let batch: OpenedWorkspace['files'] = []; let size = 0; let done = 0;
     const flush = async () => { if (!batch.length) return; const r = await sync({ data: { workspace: ws.name, files: batch } }); added += r.added; updated += r.updated; done += batch.length; setWorking(`正在对应文件 ${done}/${ws.files.length}…`); batch = []; size = 0; };
-    for (const f of ws.files) { if (batch.length >= 25 || size + f.content.length > 250_000) await flush(); batch.push(f); size += f.content.length; }
+    for (const f of ws.files) { if (batch.length >= 100 || size + f.content.length > 350_000) await flush(); batch.push(f); size += f.content.length; }
     await flush();
     if (rel.kind !== 'parent') await rename({ data: { workspace: ws.name } });
     await wb.refresh();
-    setOpened({ skipped: ws.skipped, hadIndex: ws.hadIndex, writable: ws.writable, count: ws.files.length });
+    setOpened({ skipped: ws.skipped, hadIndex: ws.hadIndex, writable: ws.writable, count: ws.files.length, ...(ws.capped ? { capped: ws.capped } : {}) });
     toast.success(`已对应 ${ws.files.length} 份文件：新增 ${added}，更新 ${updated}`);
   };
   const run = async (label: string, work: () => Promise<void>) => { if (working) return; setWorking(label); try { await work(); } catch (e) { toast.error(e instanceof Error ? e.message : '没有完成，请重试'); } finally { setWorking(''); } };
-  const open = () => run('等你选择文件夹…', async () => { const ws = await openWorkspace(); if (ws) await load(ws); else dirRef.current?.click(); });
-  const fromInput = (list: FileList | null) => { if (list?.length) void run('正在读取文件夹…', async () => { await load(await openFromInput(list)); if (dirRef.current) dirRef.current.value = ''; }); };
+  const open = () => {
+    if (working) return;
+    setPickerFallback('');
+    // 跨站内嵌预览或不支持目录读写接口时，必须在点击回调里同步触发 input，否则浏览器会因丢失点击手势拦截弹窗。
+    if (!canUseDirectoryPicker()) { dirRef.current?.click(); return; }
+    void run('等你选择文件夹…', async () => {
+      const res = await openWorkspace((label) => setWorking(label));
+      if (res.kind === 'ok') { await load(res.ws); return; }
+      if (res.kind === 'fallback') { setPickerFallback(res.reason); toast.error(res.reason); }
+    });
+  };
+  const fromInput = (files: File[]) => {
+    if (!files.length) { toast.info('这个文件夹里没有可读的文件'); return; }
+    void run('正在读取文件夹…', async () => { await load(await openFromInput(files, (label) => setWorking(label))); });
+  };
+  const fromFiles = (files: File[]) => {
+    if (!files.length) return;
+    void run('正在读取文件…', async () => { await load(await openFromFiles(files, (label) => setWorking(label))); });
+  };
 
-  const fromZip = (file: File | undefined) => { if (file) void run('正在解开压缩包…', async () => { setZipReport(null); try { const { ws, report } = await openFromZip(file); setZipReport({ ...report, name: file.name }); await load(ws); } finally { if (zipRef.current) zipRef.current.value = ''; } }); };
+  const fromZip = (file: File | undefined) => { if (file) void run('正在解开压缩包…', async () => { setZipReport(null); const { ws, report } = await openFromZip(file, (label) => setWorking(label)); setZipReport({ ...report, name: file.name }); await load(ws); }); };
 
   return (
     <section className="rounded-2xl border border-border bg-card p-5" aria-label="本地工作区">
@@ -66,10 +101,23 @@ export function WorkspaceCard() {
           <div className="min-w-0"><h2 className="font-semibold">本地文件夹</h2><p className="truncate text-sm text-muted-foreground">{wb.kb.roots.length ? `已连接 ${wb.kb.roots.length} 个 · 共 ${count} 份文件` : '还没有连接文件夹'}</p></div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" disabled={!!working || !wb.userId} onClick={() => zipRef.current?.click()}><FileArchive className="size-4" />上传压缩包</Button>
-          <Button disabled={!!working || !wb.userId} onClick={() => void open()}>{working ? <><Loader2 className="size-4 animate-spin" />{working}</> : wb.kb.roots.length ? '再连接一个文件夹' : '连接本地文件夹'}</Button>
+          <Button variant="outline" disabled={!!working} onClick={() => (wb.userId ? zipRef.current?.click() : wb.askLogin('登录后才能上传资料'))}><FileArchive className="size-4" />上传压缩包</Button>
+          <Button variant="outline" disabled={!!working} onClick={() => (wb.userId ? filesRef.current?.click() : wb.askLogin('登录后才能上传资料'))}><Upload className="size-4" />上传多个文件</Button>
+          <Button disabled={!!working} onClick={() => (wb.userId ? open() : wb.askLogin('登录后才能连接本地文件夹'))}>{working ? <><Loader2 className="size-4 animate-spin" />{working}</> : wb.kb.roots.length ? '再连接一个文件夹' : '连接本地文件夹'}</Button>
         </div>
       </div>
+      {embeddedUrl && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/70 px-3 py-2 text-xs text-muted-foreground">
+          <span>当前在内嵌预览窗口：可直接选文件夹读取、批量上传文件或上传压缩包；若浏览器限制选文件夹或需自动写回本地索引，请在新标签页打开。</span>
+          <a href={embeddedUrl} target="_blank" rel="noopener noreferrer" className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"><ExternalLink className="size-3" />在新标签页打开</a>
+        </div>
+      )}
+      {pickerFallback && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-attention/50 bg-attention-soft px-3 py-2 text-xs text-attention-foreground" role="alert">
+          <span>{pickerFallback}</span>
+          <Button type="button" size="sm" variant="outline" className="bg-card" disabled={!!working} onClick={() => dirRef.current?.click()}>改用普通方式选择文件夹</Button>
+        </div>
+      )}
       {wb.kb.roots.length > 0 && (
         <ul className="mt-4 divide-y divide-border rounded-xl border border-border text-sm" aria-label="已连接的文件夹">
           {wb.kb.roots.map((root) => { const files = rootFiles(root); return (
@@ -82,8 +130,9 @@ export function WorkspaceCard() {
         </ul>
       )}
       {wb.kb.roots.length > 0 && <p className="mt-2 text-xs text-muted-foreground">想更新某个文件夹里的内容，再连接它一次就会同步。连接已连接文件夹里面的子文件夹不会重复收录；连接它的上一级会合并成一个。浏览器只告诉我们文件夹的名字，看不到它在电脑上的完整位置。</p>}
-      <input ref={dirRef} type="file" multiple aria-label="选择工作区文件夹" className="hidden" {...{ webkitdirectory: '' }} onChange={(e) => fromInput(e.target.files)} />
-      <input ref={zipRef} type="file" accept=".zip,application/zip" aria-label="选择压缩包" className="hidden" onChange={(e) => fromZip(e.target.files?.[0])} />
+      <input ref={bindDirInput} type="file" multiple aria-label="选择工作区文件夹" className="sr-only" {...{ webkitdirectory: '' }} onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; fromInput(list); }} />
+      <input ref={filesRef} type="file" multiple accept=".md,.markdown,.txt,.csv,.json,.html,.htm,text/*" aria-label="选择多个文字文件" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; fromFiles(list); }} />
+      <input ref={zipRef} type="file" accept=".zip,application/zip" aria-label="选择压缩包" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; fromZip(f); }} />
       {zipReport && (
         <div className="mt-3 rounded-xl border border-border p-3 text-sm" aria-label="压缩包导入结果">
           <p className="font-medium">「{zipReport.name}」：收了 {zipReport.total} 份文字文件{zipReport.skipped.length ? `，跳过 ${zipReport.skipped.length} 个` : ''}</p>
@@ -96,8 +145,8 @@ export function WorkspaceCard() {
           )}
         </div>
       )}
-      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文字文件{opened.skipped ? `，另有 ${opened.skipped} 个文件没有读（图片、Word、PDF、表格软件文件、超过 400KB 或空文件）` : ''}。{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹。' : '当前窗口不能直接写本地文件，固化后索引会以下载的方式给你。'}</p>}
-      <p className="mt-3 text-xs leading-relaxed text-muted-foreground">上传压缩包：{ZIP_LIMITS_TEXT}。压缩包在你的浏览器里解开，只把里面的文字保存到线索 AI 的服务器，压缩包本身不上传。</p>
+      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文字文件{opened.skipped ? `，另有 ${opened.skipped} 个文件没有读（图片、Word、PDF、表格软件文件、超过 2 MB、空文件或无法读取的文件）` : ''}。{opened.capped ? `${opened.capped}。` : ''}{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹（若无写入权限则自动改为下载）。' : '当前窗口不能直接写本地文件，固化后索引会以下载的方式给你。'}</p>}
+      <p className="mt-3 text-xs leading-relaxed text-muted-foreground">本地文件夹：最多 {MAX_FILES} 份文字文件，总计不超过 500 MB，单份不超过 2 MB。上传压缩包：{ZIP_LIMITS_TEXT}。压缩包在你的浏览器里解开，只把里面的文字保存到线索 AI 的服务器，压缩包本身不上传。</p>
       <p className="mt-1 text-xs leading-relaxed text-muted-foreground">只读取并保存文字，不上传文件本身，也不移动或改动本地文件；只会在你确认分类后写入一个索引文件（{INDEX_DIR}/{INDEX_NAME}）。</p>
       {count > 0 && <Button className="mt-3" size="sm" variant="outline" disabled={!!working} onClick={() => void run('正在保存索引…', () => saveIndex(indexRows(wb.materials, false)))}>保存索引到本地</Button>}
     </section>
@@ -105,10 +154,19 @@ export function WorkspaceCard() {
 }
 
 // 知识库这棵树：预置的一级分类在前，你填写的业务资料、客户资料和本地文件都归在里面。
+// 多选删除知识库文件：进入“选择”后每份文件前出现勾选框。
+const PickFiles = createContext<{ on: boolean; picked: Set<string>; toggle: (id: string) => void }>({ on: false, picked: new Set(), toggle: () => undefined });
+const subtreeFiles = (n: TreeNode<Material>): Material[] => [...n.items.filter((f) => f.kind === 'knowledge'), ...n.children.flatMap(subtreeFiles)];
+
 export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void; onAdd: (kind: 'business' | 'client') => void }) {
   const wb = useWorkbench();
   const move = useServerFn(moveKnowledge); const settle = useServerFn(settleKnowledge);
   const [working, setWorking] = useState('');
+  const [picking, setPicking] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [openTrash, setOpenTrash] = useState(false);
+  const [prefillCategory, setPrefillCategory] = useState<string | null>(null);
+  const toggle = (id: string) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const files = wb.materials.filter((m) => m.kind === 'knowledge');
   const reviewing = files.some((f) => f.proposed_category !== null);
   const categoryOf = (m: Material) => m.kind === 'business' ? `${BUSINESS}/${m.category || '其他'}` : m.kind === 'client' ? CLIENTS : (reviewing ? m.proposed_category ?? m.category : m.category) || UNSORTED;
@@ -126,6 +184,8 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
 
   return (
     <section className="mt-6" aria-label="知识库结构">
+      {!wb.demoMode && <KnowledgeToolbar disabled={busy} openTrash={openTrash} onToggleTrash={() => setOpenTrash((v) => !v)} prefillCategory={prefillCategory} onPrefillConsumed={() => setPrefillCategory(null)} />}
+      {openTrash && !wb.demoMode && <KnowledgeTrash items={wb.trashedMaterials} disabled={busy} />}
       {reviewing ? (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm text-attention-foreground" role="status">
           <span><span className="font-medium">这是 AI 提的分类方案，还没有生效。</span>{changed ? ` ${changed} 份文件的位置会变。` : ''}不合适的，在右边继续说，或点文件旁的“移到”。</span>
@@ -138,18 +198,35 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
         </div>
       )}
       <datalist id="kb-categories">{categories.map((c) => <option key={c} value={c} />)}</datalist>
+      {files.length > 0 && !reviewing && !wb.demoMode && <div className="mb-2 flex items-center justify-end gap-2 text-xs">
+        {picking ? <>
+          <ConfirmDelete title={`把这 ${picked.size} 份文件移入回收站？`} action="移入回收站" trigger={<Button size="sm" variant="destructive" disabled={!picked.size || busy}><Trash2 className="size-3.5" />移入回收站（{picked.size}）</Button>}
+            onConfirm={async () => { const n = picked.size; const ok = await wb.removeMaterials([...picked]); if (ok) { setPicked(new Set()); setPicking(false); toast.success(`已移入回收站（${n} 份），可随时恢复`); } return ok; }}>
+            <p>会移入知识库回收站，随时可以恢复或彻底清空。</p><p>会保留：你电脑上的原文件、用过这些文件的任务和成果。</p>
+          </ConfirmDelete>
+          <Button size="sm" variant="ghost" onClick={() => { setPicking(false); setPicked(new Set()); }}>取消</Button>
+        </> : <Button size="sm" variant="ghost" onClick={() => setPicking(true)}>选择文件</Button>}
+      </div>}
+      <PickFiles.Provider value={{ on: picking, picked, toggle }}>
       <div className="space-y-2">
-        {tree.children.map((n) => <Branch key={n.path} node={n} depth={0} reviewing={reviewing} disabled={busy || wb.demoMode} actions={actions} onMove={moveTo} onEdit={onEdit} />)}
+        {tree.children.map((n) => <Branch key={n.path} node={n} depth={0} reviewing={reviewing} disabled={busy || wb.demoMode} actions={actions} onMove={moveTo} onEdit={onEdit} onCreateFile={(cat) => { setPrefillCategory(cat); window.scrollTo({ top: 0, behavior: 'smooth' }); }} />)}
       </div>
+      </PickFiles.Provider>
     </section>
   );
 }
 
-function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit }: { node: TreeNode<Material>; depth: number; reviewing: boolean; disabled: boolean; actions: (name: string) => ReactNode; onMove: (id: string, category: string) => void; onEdit: (m: Material) => void }) {
+function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onCreateFile }: { node: TreeNode<Material>; depth: number; reviewing: boolean; disabled: boolean; actions: (name: string) => ReactNode; onMove: (id: string, category: string) => void; onEdit: (m: Material) => void; onCreateFile: (category: string) => void }) {
   // 有内容的分类默认展开；你自己点过开合后以你的为准。
   const [toggled, setOpen] = useState<boolean | null>(null);
+  const [shown, setShown] = useState(100);
   const open = toggled ?? (depth > 0 || node.count > 0 || node.children.length > 0);
   const top = depth === 0;
+  const wb = useWorkbench();
+  const inside = subtreeFiles(node);
+  const own = (c: string) => c === node.path || c.startsWith(`${node.path}/`);
+  const deletable = !reviewing && !disabled && node.path !== BUSINESS && !node.path.startsWith(`${BUSINESS}/`) && node.path !== CLIENTS && (inside.length > 0 || wb.kb.folders.some(own));
+  const canAddKnowledgeFile = !disabled && node.path !== BUSINESS && !node.path.startsWith(`${BUSINESS}/`) && node.path !== CLIENTS;
   return (
     <div className={top ? 'rounded-2xl border border-border bg-card p-2' : 'pl-4'}>
       <div className="flex items-center gap-1">
@@ -158,10 +235,19 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit }: {
           <span className={`min-w-0 truncate ${top ? 'font-semibold' : 'font-medium'} ${node.count ? '' : 'text-muted-foreground'}`}>{node.name}</span><span className="rounded-full bg-muted px-1.5 text-xs text-muted-foreground">{node.count}</span>
         </button>
         {top && actions(node.name)}
+        {canAddKnowledgeFile && (
+          <button type="button" title={`在「${node.path}」下新建文件`} aria-label={`在「${node.path}」下新建文件`} onClick={() => onCreateFile(node.path === UNSORTED ? '' : node.path)} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><FilePlus2 className="size-3.5" /></button>
+        )}
+        {deletable && <ConfirmDelete title={`删除分类「${node.path}」？`} action="移入回收站" trigger={<button type="button" title="删除这个分类" aria-label={`删除分类「${node.path}」`} className="shrink-0 rounded-md p-1 text-muted-foreground hover:text-destructive"><Trash2 className="size-3.5" /></button>}
+          onConfirm={async () => { const ok = node.path === UNSORTED ? await wb.removeMaterials(inside.map((f) => f.id)) : await wb.removeCategory(node.path); if (ok) toast.success('已移入回收站，可随时恢复'); return ok; }}>
+          <p>这个分类{node.children.length ? '和它下面各层' : ''}里的 {inside.length} 份知识库文件会移入回收站，可随时恢复。</p>
+          <p>会保留：你电脑上的原文件、用过这些文件的任务和成果。</p>
+        </ConfirmDelete>}
       </div>
       {open && <>
-        {node.children.map((c) => <Branch key={c.path} node={c} depth={depth + 1} reviewing={reviewing} disabled={disabled} actions={actions} onMove={onMove} onEdit={onEdit} />)}
-        <ul className="pl-6">{node.items.map((f) => f.kind === 'knowledge' ? <FileRow key={f.id} file={f} reviewing={reviewing} disabled={disabled} onMove={onMove} /> : <MaterialRow key={f.id} m={f} onEdit={() => onEdit(f)} />)}</ul>
+        {node.children.map((c) => <Branch key={c.path} node={c} depth={depth + 1} reviewing={reviewing} disabled={disabled} actions={actions} onMove={onMove} onEdit={onEdit} onCreateFile={onCreateFile} />)}
+        <ul className="pl-6">{node.items.slice(0, shown).map((f) => f.kind === 'knowledge' ? <FileRow key={f.id} file={f} reviewing={reviewing} disabled={disabled} onMove={onMove} /> : <MaterialRow key={f.id} m={f} onEdit={() => onEdit(f)} />)}</ul>
+        {node.items.length > shown && <div className="pl-8 pt-1"><Button type="button" size="sm" variant="ghost" onClick={() => setShown((n) => n + 100)}>再显示 100 份（还有 {node.items.length - shown} 份）</Button></div>}
         {top && !node.count && <p className="px-8 pb-1 text-xs text-muted-foreground">{node.name === BUSINESS ? '先写三条：卖什么、客户付费前常问什么、一个真实案例。' : node.name === CLIENTS ? '导入你收集的诊断表，或手动添加一位。' : '还没有资料归到这里。'}</p>}
       </>}
     </div>
@@ -170,6 +256,25 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit }: {
 
 function FileRow({ file, reviewing, disabled, onMove }: { file: Material; reviewing: boolean; disabled: boolean; onMove: (id: string, category: string) => void }) {
   const wb = useWorkbench();
+  const pick = useContext(PickFiles);
+  const readText = useServerFn(getMaterialText); const writeText = useServerFn(saveMaterialText);
+  const [doc, setDoc] = useState<{ title: string; category: string; text: string; draft: string; editing: boolean; saving: boolean } | null>(null);
+  const openDoc = async (startEditing = false) => {
+    try {
+      const r = await readText({ data: { id: file.id } });
+      setDoc({ title: file.title, category: file.category || '', text: r.content, draft: r.content, editing: startEditing && !wb.demoMode, saving: false });
+    } catch (e) { toast.error(e instanceof Error ? e.message : '没有打开'); }
+  };
+  const saveDoc = async () => {
+    if (!doc || !doc.draft.trim() || !doc.title.trim()) return;
+    setDoc({ ...doc, saving: true });
+    try {
+      await writeText({ data: { id: file.id, title: doc.title.trim(), category: doc.category.trim(), content: doc.draft } });
+      await wb.refresh();
+      setDoc(null);
+      toast.success('已保存');
+    } catch (e) { setDoc({ ...doc, saving: false }); toast.error(e instanceof Error ? e.message : '没有保存成功'); }
+  };
   const [moving, setMoving] = useState(false);
   const [target, setTarget] = useState('');
   const was = file.category || UNSORTED;
@@ -177,12 +282,43 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
   return (
     <li className={`rounded-lg px-1.5 py-1 text-sm hover:bg-muted ${moved ? 'ring-1 ring-attention/60' : ''}`}>
       <div className="flex items-start gap-1.5">
-        <FileText className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+        {pick.on ? <input type="checkbox" aria-label={`选中 ${file.title}`} checked={pick.picked.has(file.id)} onChange={() => pick.toggle(file.id)} className="mt-0.5 size-3.5 shrink-0" /> : <FileText className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />}
         <div className="min-w-0 flex-1">
-          <p className="truncate">{wb.mask(file.title)}</p>
+          <button type="button" title="打开阅读" onClick={() => void openDoc(false)} className="block max-w-full truncate text-left hover:text-primary hover:underline">{wb.mask(file.title)}</button>
+          {doc && <Dialog open onOpenChange={(o) => { if (!o && !doc.saving) setDoc(null); }}>
+            <DialogContent className="flex max-h-[88vh] max-w-3xl flex-col">
+              <DialogHeader>
+                <DialogTitle>{doc.editing ? '编辑知识库文件' : wb.mask(doc.title)}</DialogTitle>
+                <DialogDescription>{file.path ? `${file.source} / ${file.path}。在这里改的只是工作台里的这一份，不会写回你电脑上的文件；重新读取这个文件夹时，以电脑上的为准。` : (file.source || '手动新建')}</DialogDescription>
+              </DialogHeader>
+              {doc.editing && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="text-xs text-muted-foreground">文件标题<Input className="mt-1" aria-label="编辑文件标题" value={doc.title} maxLength={120} onChange={(e) => setDoc((d) => (d ? { ...d, title: e.target.value } : d))} /></label>
+                  <label className="text-xs text-muted-foreground">归档文件夹<Input list="kb-categories" className="mt-1" aria-label="编辑文件分类" value={doc.category} maxLength={130} placeholder="留空放未分类" onChange={(e) => setDoc((d) => (d ? { ...d, category: e.target.value } : d))} /></label>
+                </div>
+              )}
+              <div className="min-h-0 flex-1 overflow-y-auto"><DocArea value={doc.editing ? doc.text : wb.mask(doc.text)} editable={doc.editing} onChange={(draft) => setDoc((d) => (d ? { ...d, draft } : d))} label="文件内容" /></div>
+              <div className="flex justify-end gap-2">
+                {doc.editing ? <><Button variant="ghost" disabled={doc.saving} onClick={() => setDoc({ ...doc, title: file.title, category: file.category || '', draft: doc.text, editing: false })}>取消</Button><Button disabled={doc.saving || !doc.draft.trim() || !doc.title.trim()} onClick={() => void saveDoc()}>{doc.saving ? '正在保存…' : '保存'}</Button></>
+                  : !wb.demoMode && <Button variant="outline" onClick={() => setDoc({ ...doc, editing: true })}><Pencil className="size-3.5" />编辑</Button>}
+              </div>
+            </DialogContent>
+          </Dialog>}
           <p className="truncate text-xs text-muted-foreground">{file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
         </div>
-        {!moving && <span className="flex shrink-0 gap-2 text-xs text-muted-foreground"><button type="button" disabled={disabled} className="hover:text-primary" onClick={() => { setTarget(''); setMoving(true); }}>移到</button>{!reviewing && <button type="button" disabled={disabled} className="hover:text-destructive" onClick={() => { if (window.confirm(`把「${file.title}」从知识库移除？本地文件不受影响。`)) void wb.removeMaterial(file.id); }}>移除</button>}</span>}
+        {!moving && (
+          <span className="flex shrink-0 gap-2 text-xs text-muted-foreground">
+            {!wb.demoMode && <button type="button" disabled={disabled} aria-label={`编辑 ${file.title}`} className="hover:text-primary" onClick={() => void openDoc(true)}>编辑</button>}
+            <button type="button" disabled={disabled} className="hover:text-primary" onClick={() => { setTarget(''); setMoving(true); }}>移到</button>
+            {!reviewing && (
+              <ConfirmDelete title={`把「${wb.mask(file.title)}」移入回收站？`} action="移入回收站" trigger={<button type="button" disabled={disabled} className="hover:text-destructive">移除</button>}
+                onConfirm={async () => { const ok = await wb.removeMaterial(file.id); if (ok) toast.success('已移入回收站，可随时恢复'); return ok; }}>
+                <p>会移入知识库回收站，随时可以恢复或彻底删除。</p>
+                <p>会保留：你电脑上的原文件、用过这份文件的任务和成果。</p>
+              </ConfirmDelete>
+            )}
+          </span>
+        )}
       </div>
       {moving && (
         <form className="mt-1.5 flex gap-2 pl-5" onSubmit={(e) => { e.preventDefault(); if (target.trim()) { onMove(file.id, target); setMoving(false); } }}>
@@ -221,7 +357,11 @@ function MaterialRow({ m, onEdit }: { m: Material; onEdit: () => void }) {
           <p className="whitespace-pre-wrap leading-relaxed">{wb.mask(m.content)}</p>
           <div className="mt-3 flex flex-wrap gap-3 text-xs">
             {client && raw === undefined && !wb.demoMode && <button className="text-primary" onClick={() => void loadRaw()}>查看导入时的原始回答</button>}
-            <button className="text-muted-foreground hover:text-destructive" onClick={async () => { if (window.confirm(`删除「${name}」？已做出的成果不会被删除。`)) { if (await wb.removeMaterial(m.id)) toast.success('已删除'); } }}>删除这份资料</button>
+            <ConfirmDelete title={`把「${name}」移入回收站？`} action="移入回收站" trigger={<button type="button" className="text-muted-foreground hover:text-destructive">删除这份资料</button>}
+              onConfirm={async () => { const ok = await wb.removeMaterial(m.id); if (ok) toast.success('已移入回收站，可随时恢复'); return ok; }}>
+              <p>会移入回收站，随时可以恢复或彻底删除。</p>
+              <p>会保留：已经做出的任务成果。</p>
+            </ConfirmDelete>
           </div>
           {raw === null && <p className="mt-2 text-xs text-muted-foreground">这份资料是手动填写的，没有导入时的原始回答。</p>}
           {raw && <dl className="mt-3 space-y-2 rounded-lg bg-muted p-3 text-xs">{Object.entries(raw).map(([k, v]) => <div key={k}><dt className="text-muted-foreground">{k}</dt><dd className="whitespace-pre-wrap">{v}</dd></div>)}</dl>}

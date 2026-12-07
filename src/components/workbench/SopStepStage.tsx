@@ -1,0 +1,206 @@
+import { ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronDown, ChevronRight, FileOutput, Hand, HelpCircle, Inbox, Pencil, ShieldAlert, Trash2, UserCheck, Wrench } from "lucide-react";
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { OUTPUT_KINDS, stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
+import { CategoryPicker } from "./CategoryPicker";
+
+const RISKY = ["publish", "contact", "spend"];
+const KIND_TEXT: Record<WorkflowStep["kind"], string> = { work: "AI 来做", publish: "对外发布（只能你确认）", contact: "联系客户（只能你确认）", spend: "花钱（只能你确认）" };
+const RISK_SHORT: Record<string, string> = { publish: "对外发布", contact: "联系客户", spend: "花钱" };
+const NEEDS = [["business", "我的业务"], ["client", "客户资料"], ["knowledge", "知识库文件"]] as const;
+
+interface Props {
+  step: WorkflowStep;
+  idx: number;
+  total: number;
+  editing: boolean;
+  onToggleEdit: (open: boolean) => void;
+  onPatch: (id: string, change: Partial<WorkflowStep>) => void;
+  onMove: (delta: number) => void;
+  onRemove: () => void;
+  onSelect: (next: number) => void;
+}
+
+export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch, onMove, onRemove, onSelect }: Props) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const risky = RISKY.includes(step.kind);
+
+  const toggleNeed = (key: (typeof NEEDS)[number][0]) => {
+    const on = step.needs.includes(key);
+    onPatch(step.id, { needs: on ? step.needs.filter((x) => x !== key) : [...step.needs, key] });
+  };
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col @container/step">
+      <div className="flex-1 p-4 md:p-5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-primary-soft text-xs font-semibold text-primary">{idx + 1}</span>
+            {editing ? (
+              <Input aria-label={`第 ${idx + 1} 步名称`} value={step.title} maxLength={120} onChange={(e) => onPatch(step.id, { title: e.target.value })} placeholder="输入这一步的名称" className="h-9 min-w-0 flex-1 text-sm font-semibold" />
+            ) : (
+              <div className="min-w-0 flex-1">
+                <h3 className="text-base font-semibold leading-snug text-foreground">{step.title.trim() || "未命名步骤"}</h3>
+                {risky && <p className="mt-0.5 flex items-center gap-1 text-xs text-attention-foreground"><ShieldAlert className="size-3.5 shrink-0" />{RISK_SHORT[step.kind] ?? step.kind}，只能你本人确认</p>}
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button type="button" size="sm" variant={editing ? "secondary" : "ghost"} className="h-7 gap-1 px-2 text-xs" onClick={() => onToggleEdit(!editing)}>
+              {editing ? <><Check className="size-3.5" />完成编辑</> : <><Pencil className="size-3.5" />微调</>}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" className="size-6 p-0 text-muted-foreground" disabled={idx === 0} onClick={() => onMove(-1)} aria-label="上移" title="上移一步"><ArrowUp className="size-3.5" /></Button>
+            <Button type="button" size="sm" variant="ghost" className="size-6 p-0 text-muted-foreground" disabled={idx === total - 1} onClick={() => onMove(1)} aria-label="下移" title="下移一步"><ArrowDown className="size-3.5" /></Button>
+            <Button type="button" size="sm" variant="ghost" className="size-6 p-0 text-muted-foreground hover:text-destructive" disabled={total <= 1} onClick={onRemove} aria-label="移除" title="移除这一步"><Trash2 className="size-3.5" /></Button>
+          </div>
+        </div>
+
+        {editing ? (
+          <div className="mt-4 space-y-3" data-testid="step-edit-form">
+            <label className="block text-xs font-medium text-muted-foreground">
+              处理 · 这一步具体做什么、交出什么（固定要求）
+              <Textarea className="mt-1.5 min-h-28 text-sm leading-relaxed text-foreground" aria-label={`第 ${idx + 1} 步要求`} value={step.detail} maxLength={2000} onChange={(e) => onPatch(step.id, { detail: e.target.value })} placeholder="写得越具体，AI 每次做得越一致。" />
+            </label>
+            <div className="grid grid-cols-1 gap-3 @[520px]/step:grid-cols-2">
+              <div className="rounded-xl bg-muted/55 p-3 space-y-2.5">
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground"><Inbox className="size-3.5 text-primary" />输入 · 用到什么</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {NEEDS.map(([k, label]) => {
+                    const on = step.needs.includes(k);
+                    return <button key={k} type="button" disabled={risky} aria-pressed={on} onClick={() => toggleNeed(k)} className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${on ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card text-muted-foreground hover:text-foreground"}`}>{label}</button>;
+                  })}
+                </div>
+                <label className="block text-xs text-muted-foreground">
+                  开始前要你补充什么（留空 = AI 直接做）
+                  <Input className="mt-1 h-8 bg-card text-xs text-foreground" aria-label={`第 ${idx + 1} 步开始前要补充`} value={step.ask} maxLength={500} disabled={risky} onChange={(e) => onPatch(step.id, { ask: e.target.value })} placeholder="例如：这次主推哪个产品" />
+                </label>
+              </div>
+              <div className="rounded-xl bg-muted/55 p-3 space-y-2.5">
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground"><FileOutput className="size-3.5 text-primary" />输出 · 交出什么、存到哪</p>
+                {risky ? (
+                  <p className="text-xs text-attention-foreground">这类步骤产出的是你的确认决定，不会自动对外执行。</p>
+                ) : (
+                  <>
+                    <div className="flex gap-1.5">
+                      <Input aria-label={`第 ${idx + 1} 步产出物名称`} value={step.outputName} maxLength={120} onChange={(e) => onPatch(step.id, { outputName: e.target.value })} placeholder="产出物叫什么，如：获客卡点分析" className="h-8 min-w-0 flex-1 bg-card text-xs" />
+                      <select aria-label={`第 ${idx + 1} 步成果类型`} value={step.output} onChange={(e) => onPatch(step.id, { output: stepSchema.shape.output.parse(e.target.value) })} className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground">
+                        {OUTPUT_KINDS.map((k) => <option key={k}>{k}</option>)}
+                      </select>
+                    </div>
+                    <CategoryPicker value={step.outputPath} onPick={(path) => onPatch(step.id, { outputPath: path })} />
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="rounded-xl border border-border/80 bg-muted/25">
+              <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} className="flex w-full items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground hover:text-foreground">
+                {moreOpen ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
+                <span className="font-medium text-foreground">更多设置</span>
+                <span className="truncate text-[11px]">谁来做（{KIND_TEXT[step.kind]}）· 外部 Skill / 连接器</span>
+              </button>
+              {moreOpen && (
+                <div className="space-y-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
+                  <label className="block text-muted-foreground">谁来做
+                    <select aria-label={`第 ${idx + 1} 步谁来做`} value={step.kind} onChange={(e) => onPatch(step.id, { kind: stepSchema.shape.kind.parse(e.target.value) })} className="mt-1 block h-8 w-full max-w-xs rounded-md border border-input bg-card px-2 text-xs text-foreground">
+                      {Object.entries(KIND_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                  </label>
+                  <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground"><Wrench className="size-3 shrink-0" />调用的 Skill / 连接器：当前默认使用工作台内置 AI（本机连接器接入后可在此按步绑定）</p>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-4 grid grid-cols-1 gap-2 @[560px]/step:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.25fr)_auto_minmax(0,1.15fr)] @[560px]/step:items-stretch" data-testid="step-io">
+            <div className="flex flex-col rounded-xl bg-muted/55 p-3">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><Inbox className="size-3.5 text-primary" />输入 · 用到的资料</p>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {idx > 0 && <span className="rounded-full border border-border/70 bg-card px-2.5 py-0.5 text-xs text-muted-foreground">前面确认过的成果</span>}
+                {NEEDS.map(([k, label]) => {
+                  const on = step.needs.includes(k);
+                  return <button key={k} type="button" disabled={risky} aria-pressed={on} onClick={() => toggleNeed(k)} className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${on ? "border-primary/40 bg-primary-soft font-medium text-primary" : "border-border/70 bg-card text-muted-foreground hover:text-foreground"}`}>{label}</button>;
+                })}
+              </div>
+              {step.ask.trim() ? (
+                <p className="mt-2.5 flex gap-1.5 rounded-lg bg-attention-soft px-2.5 py-2 text-xs text-attention-foreground"><Hand className="mt-0.5 size-3.5 shrink-0" /><span>开始前你要补充：{step.ask}</span></p>
+              ) : (
+                <p className="mt-2.5 text-xs text-muted-foreground/80">{!step.needs.length && idx === 0 ? "只用你交代的话 · AI 直接开工" : "开始前无需额外补充"}</p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-center text-muted-foreground/60" aria-hidden>
+              <ArrowDown className="size-4 @[560px]/step:hidden" />
+              <ArrowRight className="hidden size-4 @[560px]/step:block" />
+            </div>
+
+            <div className="flex flex-col rounded-xl border border-primary/25 bg-card p-3 shadow-2xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-primary">{risky ? <ShieldAlert className="size-3.5 text-attention" /> : <Bot className="size-3.5" />}处理 · {risky ? "人工决策" : "AI 执行与 Skill"}</p>
+                <button type="button" onClick={() => onToggleEdit(true)} className="shrink-0 text-[11px] text-muted-foreground hover:text-primary">改做法</button>
+              </div>
+              <p className="mt-2 flex-1 whitespace-pre-line text-sm leading-relaxed text-foreground/90">
+                {step.detail.trim() || <span className="text-muted-foreground">还没写具体做法，点右上角「微调」补充。</span>}
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-dashed border-border/80 pt-2.5 text-[11px] text-muted-foreground">
+                <Wrench className="size-3 shrink-0 text-primary/70" />
+                <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">{risky ? "人工拍板门控" : "默认：工作台内置 AI"}</span>
+                <span>外部 Skill 待接入</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center text-muted-foreground/60" aria-hidden>
+              <ArrowDown className="size-4 @[560px]/step:hidden" />
+              <ArrowRight className="hidden size-4 @[560px]/step:block" />
+            </div>
+
+            <div className="flex flex-col rounded-xl bg-muted/55 p-3">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><FileOutput className="size-3.5 text-primary" />输出 · 交出与归档</p>
+              {risky ? (
+                <p className="mt-2.5 text-xs leading-relaxed text-attention-foreground">产出你的确认决定，绝不绕过本人自动执行。</p>
+              ) : (
+                <>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm font-medium text-foreground">
+                    {step.outputName.trim() ? <span className="leading-snug">{step.outputName}</span> : <button type="button" onClick={() => onToggleEdit(true)} className="text-left text-xs font-normal text-attention-foreground hover:underline">还没起名字，点“微调”填一个</button>}
+                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">{step.output}</span>
+                  </div>
+                  <div className="mt-2.5">
+                    <CategoryPicker value={step.outputPath} onPick={(path) => onPatch(step.id, { outputPath: path })} />
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border/60 pt-3">
+          {risky ? (
+            <p className="flex items-center gap-1.5 text-xs text-attention-foreground"><ShieldAlert className="size-3.5" />涉及{RISK_SHORT[step.kind] ?? step.kind}，做完必须停下来等你本人确认</p>
+          ) : (
+            <>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground hover:text-foreground">
+                <input type="checkbox" aria-label={`第 ${idx + 1} 步做完停下确认`} checked={step.requiresConfirmation} onChange={(e) => onPatch(step.id, { requiresConfirmation: e.target.checked })} className="size-3.5 accent-primary" />
+                <UserCheck className="size-3.5" />做完停下来，等我确认或微调后再往下
+              </label>
+              {!step.requiresConfirmation && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground hover:text-foreground">
+                  <input type="checkbox" aria-label={`第 ${idx + 1} 步有疑问必须当场停`} checked={step.pauseOnQuestion} onChange={(e) => onPatch(step.id, { pauseOnQuestion: e.target.checked })} className="size-3.5 accent-primary" />
+                  <HelpCircle className="size-3.5" />这一步有疑问必须当场停
+                </label>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <footer className="mt-auto flex items-center justify-between border-t border-border/70 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground md:px-5">
+        <span>第 {idx + 1} / {total} 步</span>
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={idx === 0} onClick={() => onSelect(idx - 1)}>上一步</Button>
+          <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={idx === total - 1} onClick={() => onSelect(idx + 1)}>下一步</Button>
+        </div>
+      </footer>
+    </div>
+  );
+}

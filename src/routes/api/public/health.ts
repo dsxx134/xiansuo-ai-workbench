@@ -11,7 +11,11 @@ export const Route = createFileRoute('/api/public/health')({
         if (mode !== 'cloud') {
           try { const { pool } = await import('@/lib/selfhost-db.server'); await pool().query('SELECT 1'); db = 'ok'; } catch { db = 'down'; }
         }
-        const model = process.env['LLM_BASE_URL'] && process.env['LLM_API_KEY'] && process.env['LLM_MODEL'] ? 'own' : 'gateway';
+        let model: 'own' | 'gateway' | 'unconfigured' = process.env['LLM_BASE_URL'] && process.env['LLM_API_KEY'] && process.env['LLM_MODEL'] ? 'own' : 'gateway';
+        if (mode === 'local') {
+          const { resolveLocalModel } = await import('@/lib/local-model-config.server');
+          model = (await resolveLocalModel()) ? 'own' : 'unconfigured';
+        }
         return Response.json({ ok: db !== 'down', mode, db, model, time: new Date().toISOString() }, { status: db === 'down' ? 503 : 200, headers: { 'Cache-Control': 'no-store' } });
       },
     },

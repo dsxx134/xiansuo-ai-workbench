@@ -8,8 +8,12 @@
 // hosting already compresses at the edge.
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
+import { mcpPlugin } from "@lovable.dev/mcp-js/stacks/tanstack/vite";
 
 export default defineConfig({
+  // 对外 Agent 接入：读 src/lib/mcp/index.ts，自动生成 /mcp 和它的说明路由（不要手写那两个路由文件）。
+  // 生成物已经提交在仓库里；这个插件在 Windows 上会因路径分隔符报错，所以在 Windows 上构建时跳过它。
+  vite: { plugins: process.platform === "win32" ? [] : [mcpPlugin()] },
   tanstackStart: {
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
     // nitro/vite builds from this

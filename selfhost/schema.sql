@@ -21,7 +21,29 @@ CREATE TABLE IF NOT EXISTS public.workbench_accounts (
   last_login_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (provider, external_id)
 );
+-- 登录批次：退出登录时加一，之前发出去的会话随即作废。
+ALTER TABLE public.workbench_accounts ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 ALTER TABLE public.workbench_accounts ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.workbench_accounts FROM authenticated, anon, PUBLIC;
 CREATE TABLE IF NOT EXISTS public.selfhost_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
 REVOKE ALL ON public.selfhost_migrations FROM authenticated, anon, PUBLIC;
+
+-- 外部 Agent 授权（公众号登录方式下由工作台自己签发；云端由 Lovable Cloud 提供，用不到这几张表）。
+-- 只有服务端授权流程读写，登录后的身份没有任何权限。
+CREATE TABLE IF NOT EXISTS public.workbench_oauth_keys (kid text PRIMARY KEY, private_jwk jsonb NOT NULL, public_jwk jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS public.workbench_oauth_clients (client_id text PRIMARY KEY, client_name text NOT NULL DEFAULT '', redirect_uris jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS public.workbench_oauth_codes (
+  code_hash text PRIMARY KEY, client_id text NOT NULL REFERENCES public.workbench_oauth_clients(client_id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES public.workbench_accounts(id) ON DELETE CASCADE, session_version integer NOT NULL,
+  redirect_uri text NOT NULL, code_challenge text NOT NULL, expires_at timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS public.workbench_oauth_grants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), client_id text NOT NULL REFERENCES public.workbench_oauth_clients(client_id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES public.workbench_accounts(id) ON DELETE CASCADE, session_version integer NOT NULL,
+  refresh_hash text NOT NULL UNIQUE, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
+CREATE INDEX IF NOT EXISTS oauth_grants_user ON public.workbench_oauth_grants(user_id);
+DO $$ DECLARE t text; BEGIN
+  FOREACH t IN ARRAY ARRAY['workbench_oauth_keys','workbench_oauth_clients','workbench_oauth_codes','workbench_oauth_grants'] LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('REVOKE ALL ON public.%I FROM authenticated, anon, PUBLIC', t);
+  END LOOP;
+END $$;

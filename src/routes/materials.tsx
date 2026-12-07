@@ -1,16 +1,24 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
-import { FolderOpen, Library } from "lucide-react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { Brain, FolderOpen, FolderTree, Library } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { KnowledgeTree } from "@/components/workbench/KnowledgeBase";
+import { MemoryVault } from "@/components/workbench/MemoryVault";
 import { PageHeader } from "@/components/workbench/bits";
 import { MaterialTools } from "@/components/workbench/PageTools";
+import { PREVIEW_MEMORIES } from "@/lib/mock/memory-preview";
 import { useWorkbench, type Material, type MaterialDraft } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/materials")({
+  validateSearch: (search: Record<string, unknown>): { tab?: "memory" | "files"; sop?: string } => {
+    const out: { tab?: "memory" | "files"; sop?: string } = {};
+    if (search["tab"] === "memory" || search["tab"] === "files") out.tab = search["tab"];
+    if (typeof search["sop"] === "string" && search["sop"]) out.sop = search["sop"];
+    return out;
+  },
   head: () => ({
     meta: [
       { title: "知识库 · 线索 AI" },
@@ -29,21 +37,47 @@ const blank = (kind: "business" | "client"): MaterialDraft => ({ kind, category:
 
 function MaterialsPage() {
   const wb = useWorkbench();
+  const search = Route.useSearch();
+  const navigate = useNavigate();
   const [draft, setDraft] = useState<MaterialDraft | null>(null);
+  const activeTab: "files" | "memory" = search.tab ?? (wb.userId ? "files" : "memory");
+  const [livePending, setLivePending] = useState<number | null>(null);
+  const pendingCount = wb.userId
+    ? wb.memories.filter((m) => m.status === "pending").length
+    : (livePending ?? PREVIEW_MEMORIES.filter((m) => m.status === "pending").length);
+  const setTab = (tab: "files" | "memory") =>
+    void navigate({ to: "/materials", search: tab === "memory" ? { tab, ...(search.sop ? { sop: search.sop } : {}) } : { tab }, replace: true });
   const edit = (m: Material) => { setDraft({ id: m.id, kind: m.kind === "client" ? "client" : "business", category: m.category, title: m.title, content: m.content, alias: m.alias, real_name: m.real_name }); window.scrollTo({ top: 0 }); };
 
   return (
     <div className="mx-auto max-w-4xl px-5 pb-16 pt-6 md:px-8">
       <MaterialTools materials={wb.materials} />
-      <PageHeader icon={Library} title="知识库" hint="AI 做事只依据这里有的资料，没有的不会替你编。">
+      <PageHeader icon={Library} title="知识库" hint="资料与偏好记忆统一沉淀在这里，AI 只依据你确认过的内容做事。">
         {wb.userId && <Button asChild variant="outline" size="sm"><Link to="/settings"><FolderOpen className="size-4" />{wb.kb.roots.length ? `本地：${wb.kb.roots.slice(0, 2).join("、")}${wb.kb.roots.length > 2 ? ` 等 ${wb.kb.roots.length} 个` : ""}` : "连接本地文件夹"}</Link></Button>}
       </PageHeader>
-      {!wb.userId
-        ? <p className="mt-8 rounded-2xl border border-dashed border-border p-6 text-sm text-muted-foreground"><Link to="/auth" className="text-primary">登录</Link>后可以连接本地文件夹、保存你的业务介绍和客户资料。</p>
-        : <>
+
+      <div className="mt-5 inline-flex rounded-2xl border border-border bg-muted/60 p-1 text-sm" role="tablist" aria-label="知识库板块">
+        <button type="button" role="tab" aria-selected={activeTab === "memory"} onClick={() => setTab("memory")} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 font-medium transition-colors ${activeTab === "memory" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
+          <Brain className="size-4 text-primary" />
+          <span>记忆与偏好</span>
+          {pendingCount > 0 && <span className="rounded-full bg-attention-soft px-2 py-0.5 text-xs font-medium text-attention-foreground">{pendingCount} 待确认</span>}
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === "files"} onClick={() => setTab("files")} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 font-medium transition-colors ${activeTab === "files" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
+          <FolderTree className="size-4" />
+          <span>资料与目录</span>
+        </button>
+      </div>
+
+      {activeTab === "memory" ? (
+        <MemoryVault initialSopId={search.sop ?? ""} onPendingChange={setLivePending} />
+      ) : !wb.userId ? (
+        <p className="mt-6 rounded-2xl border border-dashed border-border p-6 text-sm text-muted-foreground"><button type="button" onClick={() => wb.askLogin("登录后可以连接本地文件夹并保存资料")} className="text-primary hover:underline">登录</button>后可以连接本地文件夹、保存你的业务介绍和客户资料；当前可先在左侧「记忆与偏好」体验交互预览。</p>
+      ) : (
+        <>
           {draft && <Editor key={draft.id ?? `new-${draft.kind}`} draft={draft} onClose={() => setDraft(null)} />}
           <KnowledgeTree onEdit={edit} onAdd={(kind) => { setDraft(blank(kind)); window.scrollTo({ top: 0 }); }} />
-        </>}
+        </>
+      )}
     </div>
   );
 }

@@ -1,9 +1,13 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, Copy, Download, RotateCcw, WandSparkles } from "lucide-react";
+import { ArrowLeft, Copy, Download, RotateCcw, Trash2, WandSparkles } from "lucide-react";
+import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { plainText } from "@/lib/doc-text";
+import { copyText } from "@/lib/clipboard";
+import { DocArea } from "@/components/workbench/DocArea";
 import { ResultTools } from "@/components/workbench/PageTools";
 import { aiStream } from "@/lib/ai-stream";
 import { useWorkbench } from "@/lib/workbench-store";
@@ -50,8 +54,8 @@ function ResultPage() {
     finally { setRevising(false); setPartial(""); }
   };
   const download = () => {
-    const url = URL.createObjectURL(new Blob([`${wb.mask(r.title)}\n\n${shown}\n`], { type: "text/plain;charset=utf-8" }));
-    const a = document.createElement("a"); a.href = url; a.download = `${wb.mask(r.title).replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.txt`; a.click(); URL.revokeObjectURL(url);
+    const url = URL.createObjectURL(new Blob([`# ${wb.mask(r.title)}\n\n${shown}\n`], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a"); a.href = url; a.download = `${wb.mask(r.title).replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.md`; a.click(); URL.revokeObjectURL(url);
   };
 
   return (
@@ -64,19 +68,24 @@ function ResultPage() {
 
       {mode === "view" && (
         <div className="mt-6 flex flex-wrap gap-2">
-          <Button variant="outline" onClick={async () => { try { await navigator.clipboard.writeText(shown); toast.success("已复制"); } catch { toast.error("无法复制，请手动选择文字复制"); } }}><Copy className="size-4" />复制</Button>
+          <Button variant="outline" onClick={async () => { if (await copyText(plainText(shown))) toast.success("已复制为纯文字，可以直接粘贴发布"); else toast.error("无法复制，请手动选择文字复制"); }}><Copy className="size-4" />复制</Button>
           <Button variant="outline" onClick={download}><Download className="size-4" />导出文档</Button>
           {real && !wb.demoMode && <Button variant="outline" onClick={() => { setDraft(r.content); setMode("edit"); }}>修改</Button>}
           {real && !wb.demoMode && <Button variant="outline" onClick={() => { setProposal(null); setMode("ask"); }}><WandSparkles className="size-4" />让 AI 改</Button>}
           {wb.tasks.some((t) => t.id === r.taskId) && <Button variant="outline" onClick={() => navigate({ to: "/tasks/$id", params: { id: r.taskId } })}>回到这件事</Button>}
           <Button onClick={() => { wb.setComposer(`参考之前的成果「${r.title}」，再做一份：`); void navigate({ to: "/" }); }}><RotateCcw className="size-4" />据此再做一件事</Button>
+          {real && <ConfirmDelete title={`删除成果「${wb.mask(r.title)}」？`} trigger={<Button variant="ghost" className="text-muted-foreground hover:text-destructive"><Trash2 className="size-4" />删除</Button>}
+            onConfirm={async () => { const ok = await wb.removeResult(r.id); if (ok) { toast.success("已删除这份成果"); void navigate({ to: "/tasks" }); } return ok; }}>
+            <p>只删这一份成果，删除后不能恢复。</p>
+            <p>会保留：它所属的任务、其他成果，以及已经归档到知识库里的那份文件。</p>
+          </ConfirmDelete>}
         </div>
       )}
       {wb.demoMode && real && <p className="mt-3 text-xs text-muted-foreground">演示模式下隐藏了真实姓名，复制和导出的也是隐藏后的文字；要修改请先关闭演示模式。</p>}
 
       {mode === "edit" && (
         <div className="mt-6">
-          <Textarea aria-label="成果内容" value={draft} onChange={(e) => setDraft(e.target.value)} className="min-h-96 leading-relaxed" />
+          <DocArea editable value={r.content} onChange={setDraft} label="成果内容" />
           <div className="mt-3 flex gap-2">
             <Button onClick={async () => { if (await wb.updateResult(r.id, draft)) { setMode("view"); toast.success("已保存修改"); } }}>保存</Button>
             <Button variant="ghost" onClick={() => setMode("view")}>取消</Button>
@@ -107,7 +116,7 @@ function ResultPage() {
         </div>
       )}
 
-      {mode !== "edit" && <div className="mt-6 whitespace-pre-wrap rounded-xl border border-border bg-card p-6 leading-relaxed">{shown}</div>}
+      {mode !== "edit" && <DocArea value={shown} className="mt-6" label="成果内容" />}
     </div>
   );
 }

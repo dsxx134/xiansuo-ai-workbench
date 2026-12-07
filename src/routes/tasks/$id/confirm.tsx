@@ -7,7 +7,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { CategoryPicker } from "@/components/workbench/CategoryPicker";
 import { MaterialPicker } from "@/components/workbench/MaterialPicker";
 import { SopFlow } from "@/components/workbench/SopFlow";
-import type { TaskState } from "@/lib/workbench-engine";
+import { SupplementComposer } from "@/components/workbench/SupplementComposer";
+import type { ImageRef, TaskState } from "@/lib/workbench-engine";
 import { materialName, materialPath, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/tasks/$id/confirm")({
@@ -30,6 +31,8 @@ function ConfirmPage() {
   const navigate = useNavigate();
   const t = wb.task;
   const [extra, setExtra] = useState("");
+  const [extraMats, setExtraMats] = useState<string[]>([]);
+  const [extraImgs, setExtraImgs] = useState<ImageRef[]>([]);
 
   if (!wb.hasTask) {
     return (
@@ -45,10 +48,16 @@ function ConfirmPage() {
   const editable = !locked && !t.sample && !wb.demoMode;
   const sopReady = t.sample || (!!t.playbookId && !t.sopDirty);
   const usedIn = (mid: string) => t.steps.flatMap((s, i) => ((t.stepMaterials[s.id] ?? []).includes(mid) ? [i + 1] : []));
-  const supplement = async (value: string) => { if (await wb.act({ type: "supplement", value })) setExtra(""); };
+  const supplement = async () => {
+    if (await wb.act({
+      type: "supplement", value: extra.trim(),
+      ...(extraMats.length ? { materialIds: extraMats } : {}),
+      ...(extraImgs.length ? { images: extraImgs } : {}),
+    })) { setExtra(""); setExtraMats([]); setExtraImgs([]); }
+  };
 
   return (
-    <div className="mx-auto max-w-3xl px-8 pb-24 pt-6">
+    <div className="mx-auto max-w-3xl px-5 pb-24 pt-6 md:px-8">
       <Link to="/tasks" className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-sm text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-4" />任务清单</Link>
       <p className="text-sm text-muted-foreground">第 1 步 · 先对齐，再动手{t.sample && " · 示例演示，不调用 AI"}</p>
       <h1 className="mt-1 text-3xl font-semibold tracking-tight">我是这样理解的，你看对不对</h1>
@@ -65,12 +74,15 @@ function ConfirmPage() {
             <>
               <p className="font-medium">AI 这次没有理解成功</p>
               <p className="mt-1 text-sm text-muted-foreground">{t.error}</p>
-              <Button className="mt-4" disabled={wb.busy} onClick={() => void wb.act({ type: "reunderstand" })}>再试一次</Button>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button disabled={wb.busy} onClick={() => void wb.act({ type: "reunderstand" })}>再试一次</Button>
+                {t.error.includes("设置 → 模型") && <Button asChild variant="outline"><Link to="/settings">去设置 → 模型</Link></Button>}
+              </div>
             </>
           ) : wb.ai.active || t.sample ? (
             <p className="flex items-center gap-2"><Loader2 className="size-4 animate-spin text-primary" />{wb.ai.status || "正在理解你说的话…"}</p>
           ) : !wb.userId ? (
-            <p className="text-sm text-muted-foreground"><Link to="/auth" className="text-primary">登录</Link>后 AI 才能理解并处理这件事。</p>
+            <p className="text-sm text-muted-foreground"><button type="button" onClick={() => wb.askLogin("登录后 AI 才能理解并处理这件事")} className="text-primary hover:underline">登录</button>后 AI 才能理解并处理这件事。</p>
           ) : (
             <>
               <p className="text-sm text-muted-foreground">AI 还没有给出理解。如果你在别的页面已经开始，稍等后刷新；否则可以让它重新开始。</p>
@@ -81,7 +93,7 @@ function ConfirmPage() {
       ) : (
         <>
           {u.question && !locked && (
-            <div className="mt-6 rounded-2xl border-2 border-attention/50 bg-attention-soft p-5">
+            <div id="confirm-question" className="mt-6 scroll-mt-16 rounded-2xl border-2 border-attention/50 bg-attention-soft p-5">
               <div className="flex items-start gap-3">
                 <HelpCircle className="mt-0.5 size-5 shrink-0 text-attention-foreground" />
                 <div className="min-w-0 flex-1">
@@ -101,11 +113,15 @@ function ConfirmPage() {
             </div>
           )}
 
-          <div className="mt-8 space-y-8">
-            <EditableBlock label="我理解你想" edited={t.edited.includes("goal")} value={wb.mask(u.goal)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { goal: v } })} />
-            <EditableList label="我已经掌握的资料" edited={t.edited.includes("materials")} items={u.materials.map(wb.mask)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { materials: v } })} />
-            <EditableList label="最后准备交给你" edited={t.edited.includes("deliverables")} items={u.deliverables.map(wb.mask)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { deliverables: v } })} />
-            <section aria-label="这件事的 SOP">
+          <div className="mt-6 space-y-6">
+            <div className="space-y-4 rounded-2xl border border-border bg-card/60 p-4 md:p-5">
+              <EditableBlock label="我理解你想" edited={t.edited.includes("goal")} value={wb.mask(u.goal)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { goal: v } })} />
+              <div className="grid gap-4 border-t border-border/70 pt-4 sm:grid-cols-2">
+                <EditableList label="我已经掌握的资料" edited={t.edited.includes("materials")} items={u.materials.map(wb.mask)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { materials: v } })} />
+                <EditableList label="最后准备交给你" edited={t.edited.includes("deliverables")} items={u.deliverables.map(wb.mask)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { deliverables: v } })} />
+              </div>
+            </div>
+            <section id="confirm-sop" aria-label="这件事的 SOP" className="scroll-mt-16">
               <h2 className="mb-2 flex items-center gap-1.5 text-sm font-medium text-primary"><BookOpen className="size-4" />先定 SOP：这件事按哪套流程做</h2>
               {t.sample ? <p className="mb-3 text-xs text-muted-foreground">{u.basis}</p> : <SopCard t={t} id={id} locked={locked} />}
               {editable
@@ -138,23 +154,38 @@ function ConfirmPage() {
             {!locked && !t.sample && (
               <section>
                 <h2 className="mb-2 text-sm font-medium text-primary">还有要补充或纠正的吗</h2>
-                <Textarea aria-label="补充或纠正" value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="例如：重点放在抖音，不用写小红书；这位客户预算有限。" className="min-h-20" />
-                <Button className="mt-2" size="sm" variant="outline" disabled={!extra.trim() || wb.busy} onClick={() => void supplement(extra.trim())}>按我的补充重新理解</Button>
+                <SupplementComposer
+                  label="补充或纠正"
+                  placeholder="例如：重点放在抖音，不用写小红书；也可以直接引用知识库或附图片。"
+                  value={extra} onChange={setExtra}
+                  materialIds={extraMats} onMaterialIds={setExtraMats}
+                  images={extraImgs} onImages={setExtraImgs}
+                  disabled={wb.busy} maxLength={5000}
+                />
+                <Button className="mt-2" size="sm" variant="outline" disabled={(!extra.trim() && !extraMats.length && !extraImgs.length) || wb.busy} onClick={() => void supplement()}>按我的补充重新理解</Button>
               </section>
             )}
           </div>
         </>
       )}
 
-      <div className="sticky bottom-0 mt-10 flex items-center justify-between gap-4 border-t border-border bg-background/95 py-4 backdrop-blur">
+      <div className="sticky bottom-0 mt-10 flex flex-col items-stretch justify-between gap-3 border-t border-border bg-background/95 py-4 backdrop-blur sm:flex-row sm:items-center">
         <p className="text-sm text-muted-foreground">
           {locked ? "已确认，AI 正在按这个理解工作。" : !u.ready ? "AI 讲清理解后，你确认了才会开始。" : u.question && !t.answer ? "先回答上面的问题，再开始。" : !sopReady ? "先在上面把步骤定成你的 SOP，再开始产出。" : "都没问题就可以开始了。对外发布、联系客户、花钱之前一定会再问你。"}
         </p>
-        {locked ? (
-          <Button asChild><Link to="/tasks/$id" params={{ id }} onClick={() => wb.showPanel("process")}>去看进展</Link></Button>
-        ) : (
-          <Button disabled={!u.ready || (!!u.question && !t.answer) || !sopReady || wb.busy} onClick={async () => { if (await wb.act({ type: "start" })) await navigate({ to: "/tasks/$id", params: { id } }); }}>确认，开始做</Button>
-        )}
+        <div className="flex shrink-0 items-center justify-end gap-2">
+          {!locked && u.ready && u.question && !t.answer && (
+            <Button type="button" variant="outline" size="sm" onClick={() => document.getElementById("confirm-question")?.scrollIntoView({ behavior: "smooth", block: "center" })} data-testid="jump-to-blocker">去回答问题</Button>
+          )}
+          {!locked && u.ready && (!u.question || !!t.answer) && !sopReady && (
+            <Button type="button" variant="outline" size="sm" onClick={() => document.getElementById("confirm-sop")?.scrollIntoView({ behavior: "smooth", block: "start" })} data-testid="jump-to-blocker">去定 SOP</Button>
+          )}
+          {locked ? (
+            <Button asChild><Link to="/tasks/$id" params={{ id }} onClick={() => wb.showPanel("process")}>去看进展</Link></Button>
+          ) : (
+            <Button disabled={!u.ready || (!!u.question && !t.answer) || !sopReady || wb.busy} onClick={async () => { if (await wb.act({ type: "start" })) await navigate({ to: "/tasks/$id", params: { id } }); }}>确认，开始做</Button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -269,7 +300,7 @@ function StepCard({ t, index, stepId, id }: { t: TaskState; index: number; stepI
   const risky = s.kind !== "work";
   const picked = t.stepMaterials[s.id] ?? [];
   const missing = !!s.outputPath && !wb.kbPaths.includes(s.outputPath);
-  const patch = (p: { title?: string; detail?: string; ask?: string; requiresConfirmation?: boolean; outputName?: string; outputPath?: string }) => wb.act({ type: "step", stepId: s.id, patch: p });
+  const patch = (p: { title?: string; detail?: string; ask?: string; requiresConfirmation?: boolean; pauseOnQuestion?: boolean; outputName?: string; outputPath?: string }) => wb.act({ type: "step", stepId: s.id, patch: p });
   const goBuild = () => wb.setReturnTo({ taskId: id, label: `${wb.tasks.find((x) => x.id === id)?.title ?? "这件事"} · 第 ${index + 1} 步`, confirm: true });
   return (
     <li className="rounded-2xl border border-border bg-card p-4 text-sm" data-testid={`step-${index + 1}`}>
@@ -319,7 +350,12 @@ function StepCard({ t, index, stepId, id }: { t: TaskState; index: number; stepI
             </div>
           )}
           {!editing && !risky && (
-            <label className="mt-3 flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.requiresConfirmation} disabled={wb.busy} onChange={(e) => void patch({ requiresConfirmation: e.target.checked })} className="size-3.5 accent-primary" /><UserCheck className="size-3.5" />做完停下来，等我确认或微调后再往下</label>
+            <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
+              <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.requiresConfirmation} disabled={wb.busy} onChange={(e) => void patch({ requiresConfirmation: e.target.checked })} className="size-3.5 accent-primary" /><UserCheck className="size-3.5" />做完停下来，等我确认或微调后再往下</label>
+              {!s.requiresConfirmation && (
+                <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.pauseOnQuestion} disabled={wb.busy} onChange={(e) => void patch({ pauseOnQuestion: e.target.checked })} className="size-3.5 accent-primary" /><HelpCircle className="size-3.5" />这一步有疑问必须当场停</label>
+              )}
+            </div>
           )}
         </div>
       </div>

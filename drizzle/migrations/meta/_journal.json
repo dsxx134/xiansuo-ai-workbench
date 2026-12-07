@@ -43,6 +43,13 @@
       "when": 1796564150417,
       "tag": "0005_task_list_layout_chat",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796575511507,
+      "tag": "0006_owner_delete",
+      "breakpoints": true
     }
   ]
 }

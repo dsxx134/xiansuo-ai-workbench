@@ -1,0 +1,12 @@
+{
+  "name": "xiansuo-workbench",
+  "productName": "Xiansuo Workbench",
+  "version": "0.1.0",
+  "description": "线索 AI 工作台（本机桌面初版演示）",
+  "main": "main.cjs",
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.1",
+    "@electric-sql/pglite-socket": "0.3.1",
+    "pg": "8.23.1"
+  }
+}

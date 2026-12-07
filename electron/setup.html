@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>首次启动向导 · 线索 AI 工作台（本机版）</title>
+  <style>
+    :root { --bg:#faf9f7; --card:#ffffff; --fg:#1c1917; --muted:#78716c; --border:#e7e5e4; --primary:#2563eb; --primary-soft:#eff6ff; --ok:#15803d; --ok-soft:#f0fdf4; --warn:#b45309; --warn-soft:#fffbeb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }
+    .wrap { max-width:680px; margin:0 auto; padding:36px 24px 64px; }
+    h1 { font-size:24px; margin:0 0 6px; letter-spacing:-0.02em; }
+    .sub { color:var(--muted); font-size:14px; margin:0 0 24px; }
+    .steps { display:flex; gap:10px; margin-bottom:22px; }
+    .pill { flex:1; border:1px solid var(--border); background:var(--card); border-radius:12px; padding:10px 12px; font-size:13px; color:var(--muted); }
+    .pill.active { border-color:var(--primary); background:var(--primary-soft); color:var(--primary); font-weight:600; }
+    .pill.done { border-color:#bbf7d0; background:var(--ok-soft); color:var(--ok); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:22px; box-shadow:0 4px 18px rgba(0,0,0,.03); }
+    .card h2 { font-size:17px; margin:0 0 6px; }
+    .hint { font-size:13px; color:var(--muted); margin:0 0 16px; }
+    label { display:block; font-size:13px; font-weight:500; margin:12px 0 6px; }
+    input[type=text], input[type=password] { width:100%; padding:9px 12px; border:1px solid var(--border); border-radius:10px; font-size:14px; outline:none; }
+    input:focus { border-color:var(--primary); }
+    .row { display:flex; gap:10px; align-items:center; }
+    .row > input { flex:1; }
+    .choice { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+    .chip { border:1px solid var(--border); background:#fff; border-radius:999px; padding:6px 14px; font-size:13px; cursor:pointer; }
+    .chip.on { border-color:var(--primary); background:var(--primary); color:#fff; }
+    .option { display:block; border:1px solid var(--border); border-radius:12px; padding:12px 14px; margin-bottom:10px; cursor:pointer; }
+    .option.on { border-color:var(--primary); background:var(--primary-soft); }
+    .option b { display:block; font-size:14px; }
+    .option span { font-size:12px; color:var(--muted); }
+    .actions { display:flex; gap:10px; justify-content:flex-end; margin-top:20px; flex-wrap:wrap; }
+    button { border:1px solid var(--border); background:#fff; color:var(--fg); border-radius:10px; padding:9px 16px; font-size:14px; cursor:pointer; font-weight:500; }
+    button.primary { border-color:var(--primary); background:var(--primary); color:#fff; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .msg { margin-top:14px; padding:10px 12px; border-radius:10px; font-size:13px; display:none; }
+    .msg.ok { display:block; background:var(--ok-soft); color:var(--ok); border:1px solid #bbf7d0; }
+    .msg.err { display:block; background:var(--warn-soft); color:var(--warn); border:1px solid #fde68a; }
+    .hidden { display:none; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    @media (max-width:560px) { .grid2 { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>欢迎使用线索 AI 工作台（本机桌面版）</h1>
+    <p class="sub">所有任务、知识库与模型密钥只保存在你的电脑本地，绝不内置平台密钥。完成 3 步即可进入首页。</p>
+    <div id="bootErr" class="msg"></div>
+    <div class="steps">
+      <div id="p1" class="pill active">1. 选择数据目录</div>
+      <div id="p2" class="pill">2. 连接本地数据库</div>
+      <div id="p3" class="pill">3. 配置模型密钥</div>
+    </div>
+
+    <section id="s1" class="card">
+      <h2>第 1 步 · 选择本机数据目录</h2>
+      <p class="hint">你的本地数据库、任务记录与加密后的模型密钥都会放在这个目录里，卸载或更新程序不会丢失。</p>
+      <label for="dataDir">数据保存路径</label>
+      <div class="row">
+        <input id="dataDir" type="text" readonly />
+        <button type="button" id="pickDirBtn">更换目录</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="toStep2">下一步：连接数据库</button>
+      </div>
+    </section>
+
+    <section id="s2" class="card hidden">
+      <h2>第 2 步 · 选择本地数据库</h2>
+      <p class="hint">演示与日常个人使用推荐直接启用内置数据库，零安装、双击即用。</p>
+      <label class="option on" id="optEmbedded">
+        <input type="radio" name="dbMode" value="embedded" checked style="display:none" />
+        <b>内置本地数据库（推荐 · 零安装）</b>
+        <span>内置轻量 PostgreSQL，数据存在你选的数据目录中，自动初始化表结构与隔离规则。</span>
+      </label>
+      <label class="option" id="optExternal">
+        <input type="radio" name="dbMode" value="external" style="display:none" />
+        <b>连接已安装的本机 PostgreSQL（进阶）</b>
+        <span>适合已在本机装好 PostgreSQL 16 的用户，填写连接地址后自动补齐表结构。</span>
+      </label>
+      <div id="extBox" class="hidden">
+        <label for="extUrl">PostgreSQL 连接地址（DATABASE_URL）</label>
+        <input id="extUrl" type="text" placeholder="postgres://postgres:password@127.0.0.1:5432/xiansuo" />
+      </div>
+      <div id="dbMsg" class="msg"></div>
+      <div class="actions">
+        <button type="button" id="back1">上一步</button>
+        <button type="button" class="primary" id="initDbBtn">初始化并继续</button>
+      </div>
+    </section>
+
+    <section id="s3" class="card hidden">
+      <h2>第 3 步 · 配置你自己的大模型密钥</h2>
+      <p class="hint" id="storageHint">仅保存在本机，测试连接通过后才可保存；也可先跳过看示例，稍后在「设置 → 模型」随时填写。</p>
+      <div class="choice" id="presets">
+        <button type="button" class="chip on" data-p="deepseek">DeepSeek 官方</button>
+        <button type="button" class="chip" data-p="openai_compat">OpenAI 兼容接口</button>
+        <button type="button" class="chip" data-p="custom">自定义端点</button>
+      </div>
+      <div class="grid2">
+        <div>
+          <label for="baseUrl">接口地址（Base URL）</label>
+          <input id="baseUrl" type="text" value="https://api.deepseek.com/v1" />
+        </div>
+        <div>
+          <label for="modelName">模型名称</label>
+          <input id="modelName" type="text" value="deepseek-chat" />
+        </div>
+      </div>
+      <label for="apiKey">API Key</label>
+      <input id="apiKey" type="password" placeholder="sk-..." autocomplete="new-password" />
+      <div id="modelMsg" class="msg"></div>
+      <div class="actions">
+        <button type="button" id="skipModelBtn">暂不配置，先看示例进入首页</button>
+        <button type="button" id="testModelBtn">测试连接</button>
+        <button type="button" class="primary" id="saveModelBtn" disabled>保存并进入工作台</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let state = { dataDir: "", dbMode: "embedded", provider: "deepseek", testToken: "" };
+
+    async function api(path, body) {
+      const res = await fetch(path, {
+        method: body ? "POST" : "GET",
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "操作失败");
+      return data;
+    }
+
+    function showStep(n) {
+      [1, 2, 3].forEach((i) => {
+        $("s" + i).classList.toggle("hidden", i !== n);
+        $("p" + i).className = "pill" + (i === n ? " active" : i < n ? " done" : "");
+      });
+    }
+
+    function setMsg(el, text, ok) {
+      el.textContent = text;
+      el.className = "msg " + (ok ? "ok" : "err");
+    }
+
+    function invalidateModel() {
+      state.testToken = "";
+      $("saveModelBtn").disabled = true;
+    }
+
+    function pickDbMode(mode) {
+      state.dbMode = mode;
+      $("optEmbedded").classList.toggle("on", mode === "embedded");
+      $("optExternal").classList.toggle("on", mode === "external");
+      $("extBox").classList.toggle("hidden", mode !== "external");
+    }
+
+    $("optEmbedded").onclick = () => pickDbMode("embedded");
+    $("optExternal").onclick = () => pickDbMode("external");
+
+    $("pickDirBtn").onclick = async () => {
+      const res = await api("/__setup/pick-dir", {});
+      if (res.dataDir) { state.dataDir = res.dataDir; $("dataDir").value = res.dataDir; }
+    };
+    $("toStep2").onclick = () => showStep(2);
+    $("back1").onclick = () => showStep(1);
+
+    $("initDbBtn").onclick = async () => {
+      const btn = $("initDbBtn");
+      btn.disabled = true;
+      setMsg($("dbMsg"), "正在启动本地数据库并检查表结构，请稍候…", true);
+      try {
+        await api("/__setup/init-db", {
+          dataDir: $("dataDir").value.trim(),
+          dbMode: state.dbMode,
+          externalDatabaseUrl: $("extUrl").value.trim(),
+        });
+        setMsg($("dbMsg"), "本地数据库已就绪。", true);
+        showStep(3);
+      } catch (e) {
+        setMsg($("dbMsg"), e.message || "数据库初始化失败", false);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.querySelectorAll("#presets .chip").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("#presets .chip").forEach((c) => c.classList.remove("on"));
+        btn.classList.add("on");
+        state.provider = btn.dataset.p;
+        if (state.provider === "deepseek") {
+          $("baseUrl").value = "https://api.deepseek.com/v1";
+          $("modelName").value = "deepseek-chat";
+        } else {
+          $("baseUrl").value = "";
+          $("modelName").value = "";
+        }
+        invalidateModel();
+      };
+    });
+    ["baseUrl", "modelName", "apiKey"].forEach((id) => $(id).addEventListener("input", invalidateModel));
+
+    $("testModelBtn").onclick = async () => {
+      const btn = $("testModelBtn");
+      btn.disabled = true;
+      invalidateModel();
+      setMsg($("modelMsg"), "正在发送一次最小连接测试…", true);
+      try {
+        const res = await api("/__setup/test-model", {
+          provider: state.provider,
+          baseUrl: $("baseUrl").value.trim(),
+          model: $("modelName").value.trim(),
+          apiKey: $("apiKey").value.trim(),
+        });
+        if (res.ok) {
+          state.testToken = res.testToken;
+          $("saveModelBtn").disabled = false;
+          setMsg($("modelMsg"), res.message, true);
+        } else {
+          setMsg($("modelMsg"), res.message || "连接测试失败", false);
+        }
+      } catch (e) {
+        setMsg($("modelMsg"), e.message || "连接测试失败", false);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    $("saveModelBtn").onclick = async () => {
+      $("saveModelBtn").disabled = true;
+      try {
+        const res = await api("/__setup/finish", {
+          saveModel: true,
+          provider: state.provider,
+          baseUrl: $("baseUrl").value.trim(),
+          model: $("modelName").value.trim(),
+          apiKey: $("apiKey").value.trim(),
+          testToken: state.testToken,
+        });
+        window.location.replace(res.redirect || "/");
+      } catch (e) {
+        setMsg($("modelMsg"), e.message || "保存失败", false);
+        $("saveModelBtn").disabled = false;
+      }
+    };
+
+    $("skipModelBtn").onclick = async () => {
+      $("skipModelBtn").disabled = true;
+      try {
+        const res = await api("/__setup/finish", { saveModel: false });
+        window.location.replace(res.redirect || "/");
+      } catch (e) {
+        setMsg($("modelMsg"), e.message || "进入首页失败", false);
+        $("skipModelBtn").disabled = false;
+      }
+    };
+
+    (async () => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("error")) setMsg($("bootErr"), params.get("error"), false);
+      const info = await api("/__setup/state");
+      state.dataDir = info.dataDir;
+      $("dataDir").value = info.dataDir;
+      if (info.dbMode === "external") pickDbMode("external");
+      if (info.hasKeychain) $("storageHint").textContent = "密钥将使用当前操作系统钥匙串加密保存，仅留在本机；也可先跳过看示例。";
+    })();
+  </script>
+</body>
+</html>

@@ -1,19 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { ZIP_MAX_BYTES, ZIP_MAX_FILE, checkZipFile, planZip } from '@/lib/zip-import';
+import { ZIP_MAX_BYTES, ZIP_MAX_ENTRIES, ZIP_MAX_FILE, ZIP_MAX_UNPACKED, checkZipFile, planZip } from '@/lib/zip-import';
 
 describe('压缩包导入的大小规定', () => {
-  it('压缩包本身不超过 50 MB', () => {
+  it('压缩包本身不超过 100 MB', () => {
+    expect(ZIP_MAX_BYTES).toBe(100 * 1024 * 1024);
     expect(checkZipFile('资料.zip', ZIP_MAX_BYTES)).toBeNull();
-    expect(checkZipFile('资料.zip', ZIP_MAX_BYTES + 1)).toContain('50 MB');
+    expect(checkZipFile('资料.zip', ZIP_MAX_BYTES + 1)).toContain('100 MB');
     expect(checkZipFile('资料.rar', 10)).toContain('.zip');
   });
-  it('解开后超过 200 MB 整包拒收', () => {
-    const plan = planZip('a.zip', Array.from({ length: 150 }, (_, i) => ({ name: `f${i}.md`, size: 1.5 * 1024 * 1024 })));
-    expect(plan.error).toContain('200 MB'); expect(plan.accept).toHaveLength(0);
+  it('解开后超过 500 MB 整包拒收，500 MB 以内放行', () => {
+    expect(ZIP_MAX_UNPACKED).toBe(500 * 1024 * 1024);
+    const over = planZip('a.zip', Array.from({ length: 300 }, (_, i) => ({ name: `f${i}.md`, size: 1.8 * 1024 * 1024 })));
+    expect(over.error).toContain('500 MB'); expect(over.accept).toHaveLength(0);
+    const ok = planZip('a.zip', Array.from({ length: 250 }, (_, i) => ({ name: `f${i}.md`, size: 2 * 1024 * 1024 })));
+    expect(ok.error).toBeNull(); expect(ok.accept).toHaveLength(250);
   });
-  it('超过 2000 个文件整包拒收', () => {
-    expect(planZip('a.zip', Array.from({ length: 2001 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toContain('2000');
-    expect(planZip('a.zip', Array.from({ length: 2000 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toBeNull();
+  it('超过 5000 个文件整包拒收，5000 个以内放行', () => {
+    expect(ZIP_MAX_ENTRIES).toBe(5000);
+    expect(planZip('a.zip', Array.from({ length: 5001 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toContain('5000');
+    expect(planZip('a.zip', Array.from({ length: 5000 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toBeNull();
   });
   it('单个文字文件超过 2 MB 只跳过这一个', () => {
     const plan = planZip('a.zip', [{ name: 'ok.md', size: ZIP_MAX_FILE }, { name: 'big.md', size: ZIP_MAX_FILE + 1 }]);
