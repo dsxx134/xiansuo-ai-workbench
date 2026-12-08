@@ -3,6 +3,7 @@ import { EyeOff, LogOut, Settings, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { WorkspaceCard } from "@/components/workbench/KnowledgeBase";
+import { KnowledgeBackupCard } from "@/components/workbench/KnowledgeBackupCard";
 import { LocalModelCard } from "@/components/workbench/LocalModelCard";
 import { PageHeader } from "@/components/workbench/bits";
 import { useAuth } from "@/lib/auth-context";
@@ -41,6 +42,7 @@ function SettingsPage() {
             <Button asChild variant="outline" size="sm" className="shrink-0"><Link to="/skills">去 Skill 板块</Link></Button>
           </section>
           <WorkspaceCard />
+          <KnowledgeBackupCard />
           <AgentConnectCard />
           <section className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card p-5" aria-label="演示模式">
             <div className="flex min-w-0 items-center gap-3">

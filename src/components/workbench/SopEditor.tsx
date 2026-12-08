@@ -97,7 +97,7 @@ export function SopEditor({
   };
 
   return (
-    <section className="flex min-h-[calc(100dvh-4rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xs" data-testid="sop-editor-panel">
+    <section className="flex flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xs" data-testid="sop-editor-panel">
       <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-border bg-card/95 px-3 py-2.5 backdrop-blur-xs md:px-4">
         <div className="flex min-w-[180px] flex-1 items-center gap-2">
           <Button type="button" size="sm" variant="ghost" className="h-8 shrink-0 px-2 text-muted-foreground" onClick={onClose}>

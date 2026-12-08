@@ -52,8 +52,8 @@ use the editor.
 - The client receives only the opening text of knowledge files; full text stays server-side and is searched with `searchKnowledge`.
 - Task grouping (project, priority, horizon) lives in columns outside task `state`/`revision`, with pure rules in `task-tree.ts`; reorganising never creates, deletes or edits tasks or results, so it cannot clash with execution progress.
 - Every layout change goes through one server path that snapshots the previous layout first (backups are restorable); the client queues layout saves so rapid changes apply in order.
-- Chat placement is per page, by owner decision: the task page is one flow with a floating dock (steps fold, decision card, chat box); SOP drafting chat lives in the SOP page (`SopChat`); the knowledge page has a right-side panel (`KnowledgeChat`, sheet on narrow screens). Never more than three columns. The assistant route only returns proposals; a proposal takes effect solely through a user-confirmed server function (knowledge proposals stay in `proposed_category`, SOP proposals become a new trial version).
-- Chat history is one owner-scoped thread shared across boards so context carries over; results have no board of their own and are reached through their task.
+- Chat placement is unified across all four working boards (task page, task list, SOP, knowledge base) as a single right-side full-height panel (`ChatSide` + `ChatPanel` portaled into `AppShell`'s `#chat-side-slot`, sheet on narrow screens, never more than three columns). The input bar embeds send/stop inside `SupplementComposer inline` with cascaded stack cards flush above it (steps/SOP, context/materials, remarks→tuning, queued pre-send messages) and a same-width action bubble when human input is needed. Chat supports multi-session switching/new sessions (`settings.kb.chatSessions`, zero schema change), queueing, and abort/interrupt. The assistant and task-chat routes only return proposals (including page actions and cross-board handoffs); every proposal takes effect solely through a user-confirmed action or server function.
+- Chat sessions are stored per scope (board surface or `task:<id>`) in `settings.kb.chatSessions` (`chat-sessions.ts`); legacy messages fall back into「更早的对话」; results have no board of their own and are reached through their task.
 - A real task starts only when it references the owner's own SOP with no unsaved step edits (`sopDirty`); only server `adoptSop` clears it, and it checks `similarSops` before creating — one reusable SOP per kind of work.
 - Step output = `items` (one object, one card, one result row); `content` is derived; confirmed outputs are also filed to the step's `outputPath` in the knowledge base, best-effort.
 - Per-step material picks stay in task state (`stepMaterials`), not the SOP; empty knowledge folders live in `settings.kb.folders`.
@@ -67,6 +67,7 @@ use the editor.
 - `OutputItem.original` = AI draft before human edit.
 - `held` output = gaps awaiting owner.
 - New state/action → `engine-matrix.test.ts`; `regress.sh` gates releases.
+- Release switch logic lives in `switch-lib.ps1` behind `Os-*` functions; change it only with `switch-release.test.ps1` passing (old process gone before start, verified rollback).
 - Production: private-repo commits via deploy scripts tracked in `scripts/deploy/` only (host paths, service names, domains and `VITE_PUBLIC_URL` live in host-local `env/build.env`, never in git).
 - External agents: `/mcp` (`src/lib/mcp/`), `agentCaller`; tools never confirm (`ax-design.md`).
 - **Unified supplement composer**: All user supplement / question-answering / single-card revise inputs reuse `src/components/workbench/SupplementComposer.tsx` so text, knowledge-base citations (`materialIds`), and compressed image attachments (`images`) stay consistent across task confirmation, decision boxes, and card edits.
@@ -76,3 +77,17 @@ use the editor.
 - Understanding picks an existing own SOP as-is (`keepOwn`); it never proposes a new version at that step.
 - Source marks: `Understanding.refs` / `OutputItem.refs` hold only material ids the server actually sent to the model.
 - Owner remarks, question gate, per-step tuning, drafts: see `src/lib/AGENTS.md`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Uses the five default triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.

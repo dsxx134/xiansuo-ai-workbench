@@ -4,6 +4,7 @@ import { Check, ChevronsUpDown, Paperclip, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { KNOWLEDGE_ACCEPT } from '@/lib/knowledge';
 import { searchKnowledge } from '@/lib/workbench.functions';
 import { materialGroup, materialName, useWorkbench } from '@/lib/workbench-store';
 
@@ -73,7 +74,7 @@ export function MaterialPicker({ selected, onAdd, onRemove, disabled = false, la
             </Command>
           </PopoverContent>
         </Popover>
-        {allowUpload && <><input ref={fileRef} type="file" accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*" aria-label="上传资料文件" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; void upload(f); }} />
+        {allowUpload && <><input ref={fileRef} type="file" accept={KNOWLEDGE_ACCEPT} aria-label="上传资料文件或图片" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; void upload(f); }} />
         <Button type="button" variant="outline" size="sm" className="bg-card" disabled={disabled || uploading} onClick={() => fileRef.current?.click()}><Paperclip className="size-3.5" />{uploading ? '正在读取…' : '上传文件'}</Button></>}
       </div>
     </div>

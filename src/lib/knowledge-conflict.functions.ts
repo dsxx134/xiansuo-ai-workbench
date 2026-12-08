@@ -3,7 +3,7 @@ import { createServerFn } from '@tanstack/react-start';
 import { z } from 'zod';
 import { requireUser } from './require-user';
 import { kbShape } from './settings-shape';
-import { settleConflict } from './knowledge-conflict';
+import { addMutedPair, conflictPairKey, removeMutedPair, settleConflict } from './knowledge-conflict';
 import type { Json } from '@/integrations/supabase/types';
 
 const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
@@ -18,14 +18,20 @@ export const scanKnowledgeConflicts = createServerFn({ method: 'POST' }).middlew
   }
 });
 
-// 机主对齐一处冲突：以 a / b 为准，或两句都对（不算冲突），或重新打开。
-export const settleKnowledgeConflict = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().min(1).max(40), verdict: z.enum(['a', 'b', 'both', 'reopen']), note: z.string().max(300).default('') }).parse(d)).handler(async ({ data, context }) => {
+// 机主对齐一处冲突：以 a / b 为准，两句都对，忽略，这两份以后不再提醒，或重新打开。
+export const settleKnowledgeConflict = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().min(1).max(40), verdict: z.enum(['a', 'b', 'both', 'ignore', 'mute_pair', 'reopen']), note: z.string().max(300).default('') }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
   const st = await db.from('workbench_settings').select('kb').maybeSingle();
   if (st.error) throw new Error('没有保存成功，请重试');
   const kb = kbShape.parse(st.data?.kb ?? {});
+  const hit = kb.conflicts.find((c) => c.id === data.id);
   const conflicts = settleConflict(kb.conflicts, data.id, data.verdict, data.note, new Date().toISOString());
-  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, conflicts }) });
+  const conflictMutedPairs = data.verdict === 'mute_pair' && hit
+    ? addMutedPair(kb.conflictMutedPairs, hit)
+    : data.verdict === 'reopen' && hit
+      ? removeMutedPair(kb.conflictMutedPairs, conflictPairKey(hit))
+      : kb.conflictMutedPairs;
+  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, conflicts, conflictMutedPairs }) });
   if (r.error) throw new Error('没有保存成功，请重试');
   return { ok: true };
 });

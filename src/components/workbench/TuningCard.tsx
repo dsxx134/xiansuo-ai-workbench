@@ -20,7 +20,7 @@ import { useWorkbench, type MemoryItem } from '@/lib/workbench-store';
 // 同一张卡用在两处：任务页（这件事的这一轮），和 SOP、知识库、Skill 页（从各件事流转过来、等着处理的）。
 const APPLY_LABEL: Record<TuneTarget, string> = { preference: '记为写作偏好', sop: '写进 SOP（存成新试跑版）', knowledge: '存进知识库', skill: '写进 Skill' };
 
-export function TuningCard({ taskId, target, taskLabel }: { taskId?: string; target?: TuneTarget; taskLabel?: string }) {
+export function TuningCard({ taskId, target, taskLabel, compact = false }: { taskId?: string; target?: TuneTarget; taskLabel?: string; compact?: boolean }) {
   const wb = useWorkbench();
   const [finding, setFinding] = useState('');
   const [note, setNote] = useState('');
@@ -44,7 +44,7 @@ export function TuningCard({ taskId, target, taskLabel }: { taskId?: string; tar
 
   if (!taskId && !items.length) return null;
   return (
-    <section aria-label="调优" data-testid="tuning-card" className="mt-6 rounded-2xl border border-border/70 bg-card/60 px-4 py-3.5">
+    <section aria-label="调优" data-testid="tuning-card" className={compact ? 'rounded-xl border border-border/70 bg-card/70 px-3 py-2.5' : 'mt-6 rounded-2xl border border-border/70 bg-card/60 px-4 py-3.5'}>
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <p className="flex items-center gap-1.5 text-sm font-semibold"><Sparkles className="size-3.5 text-primary" />{taskId ? '这一轮调优' : `从任务里流转过来的调优 · ${TARGET_LABEL[target ?? 'preference']}`}</p>
@@ -54,7 +54,7 @@ export function TuningCard({ taskId, target, taskLabel }: { taskId?: string; tar
       </div>
       <p className="mt-1 text-xs text-muted-foreground">{taskId ? '把这次的修改沉淀成下次能复用的规则，你确认了才生效。' : '确认后写进对应位置，原话和出处都会保留。'}</p>
       {note && <p className="mt-3 border-l-2 border-primary/30 pl-3 text-sm leading-relaxed text-muted-foreground">{wb.mask(note)}</p>}
-      {open.length > 0 && <ul className="mt-2 divide-y divide-border/70">{open.map((m) => <TuneRow key={m.id} m={m} skills={skills.data ?? []} showTask={!taskId} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />)}</ul>}
+      {open.length > 0 && <ul className="mt-2 divide-y divide-border/70">{open.map((m) => <TuneRow key={m.id} m={m} skills={skills.data ?? []} showTask={!taskId} compact={compact} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />)}</ul>}
       {settled.length > 0 && (
         <ul className="mt-2 space-y-1.5 border-t border-border/70 pt-3 text-xs text-muted-foreground" data-testid="tuning-settled">
           {settled.map((m) => { const t = tuneTarget(m.target); return (
@@ -89,7 +89,7 @@ function GoLink({ target, fromTask }: { target: TuneTarget; fromTask?: { id: str
   return <Link to={TARGET_PAGE[target]} onClick={() => { if (fromTask) wb.setReturnTo({ taskId: fromTask.id, label: fromTask.label, confirm: false }); }} className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-primary" data-testid="tuning-go">去{TARGET_LABEL[target]}页继续调<ArrowRight className="size-3" /></Link>;
 }
 
-function TuneRow({ m, skills, showTask, fromTask }: { m: MemoryItem; skills: { id: string; name: string }[]; showTask: boolean; fromTask?: { id: string; label: string } }) {
+function TuneRow({ m, skills, showTask, compact, fromTask }: { m: MemoryItem; skills: { id: string; name: string }[]; showTask: boolean; compact?: boolean; fromTask?: { id: string; label: string } }) {
   const wb = useWorkbench();
   const retarget = useServerFn(retargetTuning); const apply = useServerFn(applyTuning);
   const settle = useServerFn(settleMemory); const toSop = useServerFn(adoptMemoryToSop);
@@ -129,9 +129,9 @@ function TuneRow({ m, skills, showTask, fromTask }: { m: MemoryItem; skills: { i
       {m.remark_id && <RemarkThread remarkId={m.remark_id} />}
       <Textarea aria-label="这一条的内容" rows={2} value={rule} maxLength={600} disabled={!!busy} onChange={(e) => setRule(e.target.value)} className="min-h-14 resize-y rounded-lg border-transparent bg-transparent px-2 py-1.5 text-sm leading-relaxed shadow-none transition-colors hover:bg-muted/50 focus-visible:border-input focus-visible:bg-background focus-visible:ring-1" />
       {m.rationale && <p className="mt-0.5 px-2 text-xs leading-relaxed text-muted-foreground">依据：{wb.mask(m.rationale)}</p>}
-      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <div className={compact ? 'mt-2 flex flex-col gap-2' : 'mt-2 flex flex-wrap items-center gap-x-3 gap-y-2'}>
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-          <span className="ml-2">存到</span>
+          <span className={compact ? 'shrink-0 whitespace-nowrap' : 'ml-2 shrink-0 whitespace-nowrap'}>存到</span>
           <select aria-label="存到哪里" value={target} disabled={!!busy} onChange={(e) => void move(tuneTarget(e.target.value), '')} className={sel}>
             {TUNE_TARGETS.map((t) => <option key={t} value={t} disabled={t === 'sop' && !m.playbook_id}>{TARGET_LABEL[t]}</option>)}
           </select>

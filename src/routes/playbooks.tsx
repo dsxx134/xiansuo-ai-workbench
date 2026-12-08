@@ -1,5 +1,6 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
 import { SopChat } from "@/components/workbench/SopChat";
+import { ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
 import { createFileRoute } from "@tanstack/react-router";
 import { ArrowDownUp, BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, Sparkles, Table2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -57,6 +58,7 @@ function PlaybooksPage() {
   const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
   const [showCreateBox, setShowCreateBox] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState<boolean | null>(null);
+  const [chatOpen, setChatOpen] = useChatOpen(true);
   const states = wb.tasks.map(stateOf);
 
   const openNew = (t: string, s: WorkflowStep[], n: string, why = "") => { setShowCreateBox(false); setEditing("new"); setTitle(t); setPurpose(why); setSteps(s); setNote(n); window.scrollTo({ top: 0 }); };
@@ -152,13 +154,20 @@ function PlaybooksPage() {
           onRollback={rollbackVersion}
           onClose={() => setEditing(null)}
         />
+        {wb.userId && (
+          <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
+            <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} initialPlaybookId={activePlaybook?.id ?? null} />
+          </ChatSide>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-5 pb-12 pt-5 md:px-8">
-      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。" />
+    <div className="mx-auto max-w-5xl px-5 pb-12 pt-5 md:px-8">
+      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。">
+        {wb.userId && !chatOpen && <Button variant="outline" size="sm" data-testid="sop-chat-open" onClick={() => setChatOpen(true)}><Sparkles className="size-4" />和 AI 商量 SOP</Button>}
+      </PageHeader>
       <ol className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" aria-label="一套 SOP 是怎么定下来的">
         {STAGES.map(([name, text, Icon], i) => (
           <li key={name} title={text} className="inline-flex cursor-help items-center gap-1">
@@ -168,7 +177,6 @@ function PlaybooksPage() {
           </li>
         ))}
       </ol>
-      {wb.userId && <SopChat />}
       {wb.userId && <TuningCard target="sop" />}
       {!wb.userId && <p className="mt-4 text-sm"><button type="button" onClick={() => wb.askLogin("登录后可以保存自己的 SOP 和版本")} className="text-primary hover:underline">登录</button>后可以保存自己的 SOP 和版本。</p>}
 
@@ -250,6 +258,11 @@ function PlaybooksPage() {
         </button>
         {showDrafts && <ReferenceDraftGrid drafts={BUILTIN_PLAYBOOKS} onCopy={copyDraft} />}
       </section>
+      {wb.userId && (
+        <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
+          <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} />
+        </ChatSide>
+      )}
     </div>
   );
 }

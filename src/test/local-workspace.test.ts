@@ -10,9 +10,9 @@ function mockFile(name: string, content: string | Uint8Array<ArrayBuffer>, relPa
 }
 
 describe('本地文件夹读取规则与上限', () => {
-  it('文件数量与大小上限与约定一致：5000 份、单份 2 MB、总计 500 MB', () => {
+  it('文件数量与大小上限与约定一致：5000 份、单份 20 MB、总计 500 MB', () => {
     expect(MAX_FILES).toBe(5000);
-    expect(MAX_FILE_BYTES).toBe(2 * 1024 * 1024);
+    expect(MAX_FILE_BYTES).toBe(20 * 1024 * 1024);
     expect(MAX_UNPACKED_BYTES).toBe(500 * 1024 * 1024);
   });
 
@@ -23,7 +23,7 @@ describe('本地文件夹读取规则与上限', () => {
     expect(decodeTextBytes(utf16le)).toBe('Hi');
   });
 
-  it('单份文件读取异常、空文件、超过 2 MB 或隐藏文件只跳过不打断整个文件夹', async () => {
+  it('单份文件读取异常、空文件、超过 20 MB 或隐藏文件只跳过不打断整个文件夹', async () => {
     const broken = mockFile('broken.md', 'ok', '资料库/broken.md');
     Object.defineProperty(broken, 'arrayBuffer', { value: () => Promise.reject(new Error('NotReadableError')), configurable: true });
     const ws = await openFromInput([

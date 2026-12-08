@@ -20,15 +20,25 @@ describe('压缩包导入的大小规定', () => {
     expect(planZip('a.zip', Array.from({ length: 5001 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toContain('5000');
     expect(planZip('a.zip', Array.from({ length: 5000 }, (_, i) => ({ name: `f${i}.md`, size: 10 }))).error).toBeNull();
   });
-  it('单个文字文件超过 2 MB 只跳过这一个', () => {
+  it('单个文档超过 20 MB 只跳过这一个', () => {
+    expect(ZIP_MAX_FILE).toBe(20 * 1024 * 1024);
     const plan = planZip('a.zip', [{ name: 'ok.md', size: ZIP_MAX_FILE }, { name: 'big.md', size: ZIP_MAX_FILE + 1 }]);
     expect(plan.accept.map((a) => a.path)).toEqual(['ok.md']);
-    expect(plan.skipped).toEqual([{ path: 'big.md', reason: expect.stringContaining('2 MB') }]);
+    expect(plan.skipped).toEqual([{ path: 'big.md', reason: expect.stringContaining('20 MB') }]);
   });
-  it('非文字文件列入跳过并说明原因，隐藏文件不打扰', () => {
-    const plan = planZip('a.zip', [{ name: 'a.md', size: 5 }, { name: '报价.docx', size: 5 }, { name: '__MACOSX/._a.md', size: 5 }, { name: '.DS_Store', size: 5 }]);
-    expect(plan.accept).toHaveLength(1);
-    expect(plan.skipped.map((s) => s.path)).toEqual(['报价.docx']);
+  it('现代办公文档（docx/pptx/xlsx/pdf）放行，旧版 2003 与图片/隐藏文件按规则分类处理', () => {
+    const plan = planZip('a.zip', [
+      { name: 'a.md', size: 5 },
+      { name: '报价.docx', size: 5 },
+      { name: '方案.pdf', size: 5 },
+      { name: '旧版.doc', size: 5 },
+      { name: '海报.png', size: 5 },
+      { name: '__MACOSX/._a.md', size: 5 },
+      { name: '.DS_Store', size: 5 },
+    ]);
+    expect(plan.accept.map((a) => a.path).sort()).toEqual(['a.md', '报价.docx', '方案.pdf']);
+    expect(plan.skipped.find((s) => s.path === '旧版.doc')?.reason).toContain('2003');
+    expect(plan.skipped.find((s) => s.path === '海报.png')?.reason).toContain('直接上传图片');
   });
   it('保留文件夹层级；只包着一个文件夹时去掉这一层', () => {
     const plan = planZip('我的资料.zip', [{ name: '我的资料/', size: 0 }, { name: '我的资料/客户/张三.md', size: 5 }, { name: '我的资料/话术.txt', size: 5 }, { name: '__MACOSX/我的资料/._话术.txt', size: 5 }]);

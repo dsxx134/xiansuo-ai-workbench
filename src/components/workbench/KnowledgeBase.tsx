@@ -15,10 +15,12 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ImportButton } from '@/components/workbench/ImportButton';
-import { INDEX_DIR, INDEX_NAME, MAX_FILES, UNSORTED, buildTree, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
+import { INDEX_DIR, INDEX_NAME, KNOWLEDGE_ACCEPT, MAX_FILES, UNSORTED, buildTree, isImageFileName, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
 import { canUseDirectoryPicker, canWriteIndex, isEmbeddedFrame, openFromFiles, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
 import { ZIP_LIMITS_TEXT } from '@/lib/zip-import';
 import { getMaterialRaw, moveKnowledge, settleKnowledge, setWorkspaceName, syncKnowledge } from '@/lib/workbench.functions';
+import { getBackupStatusFn, restoreFromMirrorFn } from '@/lib/kb-backup.functions';
+import { useAuth } from '@/lib/auth-context';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
 import { isFeishuSource } from '@/lib/connectors/connector';
 import { resyncFeishu } from '@/lib/connectors/feishu.functions';
@@ -37,7 +39,7 @@ export function WorkspaceCard() {
   const wb = useWorkbench();
   const sync = useServerFn(syncKnowledge); const rename = useServerFn(setWorkspaceName);
   const [working, setWorking] = useState('');
-  const [opened, setOpened] = useState<{ skipped: number; hadIndex: boolean; writable: boolean; count: number; capped?: string } | null>(null);
+  const [opened, setOpened] = useState<{ skipped: number; hadIndex: boolean; writable: boolean; count: number; capped?: string; overCapPaths?: string[] } | null>(null);
   const [pickerFallback, setPickerFallback] = useState('');
   const dirRef = useRef<HTMLInputElement>(null);
   const filesRef = useRef<HTMLInputElement>(null);
@@ -71,7 +73,7 @@ export function WorkspaceCard() {
     await flush();
     if (rel.kind !== 'parent') await rename({ data: { workspace: ws.name } });
     await wb.refresh();
-    setOpened({ skipped: ws.skipped, hadIndex: ws.hadIndex, writable: ws.writable, count: ws.files.length, ...(ws.capped ? { capped: ws.capped } : {}) });
+    setOpened({ skipped: ws.skipped, hadIndex: ws.hadIndex, writable: ws.writable, count: ws.files.length, ...(ws.capped ? { capped: ws.capped } : {}), ...(ws.overCapPaths?.length ? { overCapPaths: ws.overCapPaths } : {}) });
     toast.success(`已对应 ${ws.files.length} 份文件：新增 ${added}，更新 ${updated}`);
   };
   const run = async (label: string, work: () => Promise<void>) => { if (working) return; setWorking(label); try { await work(); } catch (e) { toast.error(e instanceof Error ? e.message : '没有完成，请重试'); } finally { setWorking(''); } };
@@ -92,7 +94,22 @@ export function WorkspaceCard() {
   };
   const fromFiles = (files: File[]) => {
     if (!files.length) return;
-    void run('正在读取文件…', async () => { await load(await openFromFiles(files, (label) => setWorking(label))); });
+    void run('正在读取文件…', async () => {
+      const imgs = files.filter((f) => isImageFileName(f.name) || f.type.startsWith('image/'));
+      const docs = files.filter((f) => !imgs.includes(f));
+      if (docs.length) {
+        const ws = await openFromFiles(docs, (label) => setWorking(label));
+        if (ws.files.length) await load(ws);
+        else if (!imgs.length) toast.error('这些文件没有读出可存入的文字，请确认格式（支持 HTML/PDF/PPTX/DOCX/XLSX/MD/TXT）');
+        if (ws.overCapPaths?.length) {
+          toast.info(`提示：${ws.overCapPaths.slice(0, 3).join('、')} 等文件超过 4 万字，暂仅存入开头 4 万字；如需整份切分请在知识库用大文件拆分`, { duration: 6000 });
+        }
+      }
+      for (let i = 0; i < imgs.length; i += 1) {
+        setWorking(`正在识别图片 ${i + 1}/${imgs.length}…`);
+        await wb.addFile(imgs[i]!);
+      }
+    });
   };
 
   const fromZip = (file: File | undefined) => { if (file) void run('正在解开压缩包…', async () => { setZipReport(null); const { ws, report } = await openFromZip(file, (label) => setWorking(label)); setZipReport({ ...report, name: file.name }); await load(ws); }); };
@@ -135,7 +152,7 @@ export function WorkspaceCard() {
       )}
       {wb.kb.roots.length > 0 && <p className="mt-2 text-xs text-muted-foreground">想更新某个文件夹里的内容，再连接它一次就会同步。连接已连接文件夹里面的子文件夹不会重复收录；连接它的上一级会合并成一个。浏览器只告诉我们文件夹的名字，看不到它在电脑上的完整位置。</p>}
       <input ref={bindDirInput} type="file" multiple aria-label="选择工作区文件夹" className="sr-only" {...{ webkitdirectory: '' }} onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; fromInput(list); }} />
-      <input ref={filesRef} type="file" multiple accept=".md,.markdown,.txt,.csv,.json,.html,.htm,text/*" aria-label="选择多个文字文件" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; fromFiles(list); }} />
+      <input ref={filesRef} type="file" multiple accept={KNOWLEDGE_ACCEPT} aria-label="选择多个文档或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; fromFiles(list); }} />
       <input ref={zipRef} type="file" accept=".zip,application/zip" aria-label="选择压缩包" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; fromZip(f); }} />
       {zipReport && (
         <div className="mt-3 rounded-xl border border-border p-3 text-sm" aria-label="压缩包导入结果">
@@ -149,8 +166,8 @@ export function WorkspaceCard() {
           )}
         </div>
       )}
-      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文字文件{opened.skipped ? `，另有 ${opened.skipped} 个文件没有读（图片、Word、PDF、表格软件文件、超过 2 MB、空文件或无法读取的文件）` : ''}。{opened.capped ? `${opened.capped}。` : ''}{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹。' : '分类会保存在你的账号里，不需要另外保存文件。'}</p>}
-      <p className="mt-3 text-xs leading-relaxed text-muted-foreground">本地文件夹：最多 {MAX_FILES} 份文字文件，总计不超过 500 MB，单份不超过 2 MB。上传压缩包：{ZIP_LIMITS_TEXT}。压缩包在你的浏览器里解开，只把里面的文字保存到线索 AI 的服务器，压缩包本身不上传。</p>
+      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文档{opened.skipped ? `，另有 ${opened.skipped} 个文件跳过（图片请在「上传多个文件」单选、旧版 .doc/.ppt/.xls 请先另存为新版、超过 20 MB 或空白文件）` : ''}。{opened.capped ? `${opened.capped}。` : ''}{opened.overCapPaths?.length ? `有 ${opened.overCapPaths.length} 份超过 4 万字，已暂时收了开头。` : ''}{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹。' : '分类会保存在你的账号里，不需要另外保存文件。'}</p>}
+      <p className="mt-3 text-xs leading-relaxed text-muted-foreground">支持格式：HTML、PDF、PPTX、DOCX、XLSX、MD、TXT、CSV、JSON，以及产品海报等 PNG/JPG/WebP 图片。本地文件夹最多 {MAX_FILES} 份，单份不超过 20 MB。上传压缩包：{ZIP_LIMITS_TEXT}。</p>
       <p className="mt-1 text-xs leading-relaxed text-muted-foreground">只读取并保存文字，不上传文件本身，也不移动或改动本地文件；接入的是可写的本地文件夹时，确认分类后只会往里写一个索引文件（{INDEX_DIR}/{INDEX_NAME}）。</p>
       {count > 0 && canWriteIndex() && <Button className="mt-3" size="sm" variant="outline" disabled={!!working} onClick={() => void run('正在保存索引…', () => saveIndex(indexRows(wb.materials, false)))}>保存索引到本地</Button>}
     </section>
@@ -164,7 +181,9 @@ const subtreeFiles = (n: TreeNode<Material>): Material[] => [...n.items.filter((
 
 export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void; onAdd: (kind: 'business' | 'client') => void }) {
   const wb = useWorkbench();
+  const { mode } = useAuth();
   const move = useServerFn(moveKnowledge); const settle = useServerFn(settleKnowledge);
+  const fetchBackupStatus = useServerFn(getBackupStatusFn); const restoreMirror = useServerFn(restoreFromMirrorFn);
   const [working, setWorking] = useState('');
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -180,8 +199,14 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
   const findDups = useServerFn(findKnowledgeDuplicates);
   // 知识库里的文件一有增减或改动就重新查一遍重复。
   const dups = useQuery({ queryKey: ['kb-duplicates', wb.userId, files.length, files.reduce((m, f) => (f.updated_at > m ? f.updated_at : m), '')], queryFn: () => findDups({ data: {} }), enabled: !!wb.userId && files.length > 1, staleTime: 60_000 });
+  const backupStatus = useQuery({ queryKey: ['kb-backup-status', wb.userId, wb.materials.length], queryFn: () => fetchBackupStatus(), enabled: mode === 'local' && !!wb.userId && files.length === 0 && !wb.demoMode, staleTime: 15_000 });
   const busy = !!working || wb.assistant.busy;
   const run = async (label: string, work: () => Promise<void>) => { if (busy) return; setWorking(label); try { await work(); } catch (e) { toast.error(e instanceof Error ? e.message : '没有完成，请重试'); } finally { setWorking(''); } };
+  const restoreFromBackup = () => run('正在从仓外备份找回…', async () => {
+    const res = await restoreMirror({ data: { strategy: 'skip_existing' } });
+    await wb.refresh();
+    toast.success(res.added > 0 ? `已从仓外备份找回 ${res.added} 份资料` : '知识库已经是最新的');
+  });
   const accept = () => run('正在固化…', async () => { const rows = indexRows(wb.materials, true); await settle({ data: { accept: true } }); await wb.refresh(); toast.success('分类结构已固化'); await saveIndex(rows).catch(() => { /* 本地写不进去不打扰：分类已存在账号里 */ }); });
   const discard = () => run('正在放弃…', async () => { await settle({ data: { accept: false } }); await wb.refresh(); });
   const moveTo = (id: string, category: string) => run('正在调整…', async () => { await move({ data: { id, category, proposal: reviewing } }); await wb.refresh(); });
@@ -202,6 +227,15 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
           <span>{wb.kb.fixedAt ? `分类于 ${wb.kb.fixedAt.slice(0, 10)} 固化` : `${files.length} 份本地文件还没有整理过分类`}</span>
           <Button size="sm" variant={wb.kb.fixedAt ? 'outline' : 'default'} disabled={busy} onClick={() => void wb.ask('knowledge', '请把全部文件整理成多层分类，优先放进预置分类。')}>{wb.assistant.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}{wb.kb.fixedAt ? '让 AI 重新整理' : '让 AI 整理一遍'}</Button>
+        </div>
+      )}
+      {files.length === 0 && !wb.demoMode && backupStatus.data?.isLocal && backupStatus.data.mirrorDiskCount > 0 && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-primary-soft/50 p-4 text-sm" role="status" data-testid="mirror-restore-banner">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium text-foreground">在电脑仓外备份里找到 {backupStatus.data.mirrorDiskCount} 份历史资料</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">哪怕代码仓库刚重新拉取或清空过库，也能一键去重找回（不改动原本素材文件夹）。</p>
+          </div>
+          <Button size="sm" disabled={busy} onClick={() => void restoreFromBackup()}>一键找回全部资料</Button>
         </div>
       )}
       <KnowledgeConflicts />

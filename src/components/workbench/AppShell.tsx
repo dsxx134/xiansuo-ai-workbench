@@ -90,6 +90,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
         {children}
       </main>
+      {/* 右侧统一 AI 对话栏插槽（宽屏贴顶到底、无对话栏时宽度为 0；全屏最多三列）。 */}
+      <div id="chat-side-slot" className="sticky top-0 hidden h-screen shrink-0 xl:flex" />
     </div>
   );
 }

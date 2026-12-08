@@ -8,6 +8,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { isImageFile, readImageAttachment } from '@/lib/image-upload';
 import type { ImageRef } from '@/lib/workbench-engine';
+import { KNOWLEDGE_ACCEPT } from '@/lib/knowledge';
 import { searchKnowledge } from '@/lib/workbench.functions';
 import { materialGroup, materialName, useWorkbench } from '@/lib/workbench-store';
 
@@ -20,7 +21,7 @@ export interface SupplementDraft {
 // 统一的补充输入区：文字 + 引用知识库文件 + 附文件/图片（支持直接 Ctrl+V 粘贴截图）。
 export function SupplementComposer({
   label, placeholder, value, onChange, materialIds, onMaterialIds, images, onImages,
-  chips, disabled = false, compact = false, maxLength = 2000, roomy = false, inline = false, actions,
+  chips, disabled = false, compact = false, maxLength = 2000, roomy = false, inline = false, attach = true, onSubmit, actions,
 }: {
   label: string; placeholder: string; value: string; onChange: (v: string) => void;
   materialIds: string[]; onMaterialIds: (ids: string[]) => void;
@@ -28,7 +29,7 @@ export function SupplementComposer({
   chips?: readonly string[]; disabled?: boolean; compact?: boolean; maxLength?: number;
   // roomy：首页交代一件事用的大输入区，外框由页面自己画。
   roomy?: boolean;
-  inline?: boolean; actions?: ReactNode;
+  inline?: boolean; attach?: boolean; onSubmit?: () => void; actions?: ReactNode;
 }) {
   const wb = useWorkbench();
   const search = useServerFn(searchKnowledge);
@@ -131,14 +132,14 @@ export function SupplementComposer({
     </>
   );
   const fileInput = (
-          <input ref={fileRef} type="file" multiple accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*,image/png,image/jpeg,image/webp,image/gif" aria-label="附文件或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; void addFiles(list); }} />
+          <input ref={fileRef} type="file" multiple accept={KNOWLEDGE_ACCEPT} aria-label="附文件、办公文档或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; void addFiles(list); }} />
   );
 
-  // inline：卡片里回答用的小输入。一行高、写多了自己长高；引用知识库和附件收进左边一个「+」；按钮跟在同一行。
+  // inline：卡片里回答和侧边对话栏用的输入。一行高、写多了自己长高；引用知识库和附件收进左边一个「+」；按钮嵌在右侧同一行。
   if (inline) return (
     <div className="rounded-xl border border-input bg-card px-1.5 py-1 focus-within:border-primary" data-testid="supplement-composer">
       <div className="flex flex-wrap items-end gap-1">
-        {wb.userId && (
+        {attach && wb.userId && (
           <Popover open={open} onOpenChange={setOpen}>
             <PopoverTrigger asChild>
               <Button type="button" variant="ghost" size="icon" disabled={disabled || reading} aria-label="引用知识库，或附文件、图片" title="引用知识库，或附文件、图片（也可以直接粘贴截图）" className="size-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground" data-testid="cite-kb-btn">
@@ -151,7 +152,7 @@ export function SupplementComposer({
             </PopoverContent>
           </Popover>
         )}
-        {fileInput}
+        {attach && fileInput}
         <Textarea
           ref={areaRef}
           rows={1}
@@ -160,11 +161,12 @@ export function SupplementComposer({
           maxLength={maxLength}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
-          onPaste={onPaste}
+          onPaste={attach ? onPaste : undefined}
+          onKeyDown={onSubmit ? (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSubmit(); } } : undefined}
           placeholder={placeholder}
-          className="max-h-32 min-h-8 min-w-40 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-sm shadow-none focus-visible:ring-0 md:text-sm"
+          className="max-h-32 min-h-8 min-w-28 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-sm shadow-none focus-visible:ring-0 md:text-sm"
         />
-        {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 pb-0.5">{actions}</div>}
+        {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1 pb-0.5">{actions}</div>}
       </div>
       {tags}
     </div>

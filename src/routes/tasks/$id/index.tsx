@@ -17,8 +17,8 @@ import { HUMAN_TEXT, deliverableOf, isHumanKind } from "@/lib/human-step";
 import { TaskConfirm } from "@/components/workbench/TaskConfirm";
 import { ReviewPanel } from "@/components/workbench/ReviewPanel";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
-import { TuningCard } from "@/components/workbench/TuningCard";
-import { TaskDock, useTaskChat } from "@/components/workbench/TaskDock";
+import { AiProgressCard, ScrollToBottomButton, TaskChatPanel } from "@/components/workbench/TaskChatPanel";
+import { useChatOpen, useWide } from "@/components/workbench/ChatPanel";
 import { ATTACHED_ONLY, answerKey, answerRemarks, composeAnswers, prefill, questionCount, type QuestionGroup } from "@/lib/answers";
 import type { RemarkInput } from "@/lib/remark-graph";
 import { draftId } from "@/lib/drafts";
@@ -51,7 +51,10 @@ function TaskPage() {
   const [saved, setSaved] = useState(false);
   const [viewStep, setViewStep] = useState<string | null>(null);
   const [review, setReview] = useState(false);
-  const [stepsOpen, setStepsOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useChatOpen(true);
+  const [openCard, setOpenCard] = useState<string | null>(null);
+  const [bubbleOpen, setBubbleOpen] = useState(true);
+  const wide = useWide();
   const [learned, setLearned] = useState<{ n: number; text: string } | null>(null);
   // 流里出现新东西（新产出、新的待决定、换了一步）时，滚到“现在”这一段的开头，不用自己往下找。
   const flowKey = `${t.status}|${t.steps.find((s) => s.status === "doing")?.id ?? ""}|${t.outputs.length}|${t.decisions.filter((d) => !d.resolved).length}`;
@@ -62,10 +65,9 @@ function TaskPage() {
   const firstKey = useRef(true);
   useEffect(() => {
     if (firstKey.current) { firstKey.current = false; return; }
+    setBubbleOpen(true);
     document.getElementById("flow-now")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [flowKey]);
-
-  const chat = useTaskChat(id, { attach: (text, ids, images) => wb.act({ type: "attach", ids, note: text, ...(images.length ? { images } : {}) }), follow: t.status !== "done" });
 
   if (!wb.hasTask) {
     return (
@@ -93,7 +95,7 @@ function TaskPage() {
   const inline = new Set(withOutput.filter((x) => !past.includes(x)).map((x) => x.step.id));
   const viewAt = past.findIndex((x) => x.step.id === viewStep);
   const viewing = past[viewAt];
-  const goToStep = (stepId: string) => { setStepsOpen(false); if (inline.has(stepId)) document.getElementById(`out-${stepId}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); else setViewStep(stepId); };
+  const goToStep = (stepId: string) => { setOpenCard(null); if (inline.has(stepId)) document.getElementById(`out-${stepId}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); else setViewStep(stepId); };
   const progress = t.status === "done" ? `${t.steps.length} 步都做完了` : `第 ${stepNo} 步，共 ${t.steps.length} 步${doing ? `：${doing.title}` : ""}`;
   const generating = wb.ai.active && !!doing && !t.outputs.some((o) => o.stepId === doing.id);
   const headline = t.status === "done" ? "全部完成，成果已挂在任务清单里这件事下面"
@@ -146,29 +148,54 @@ function TaskPage() {
     );
   };
 
+  // 宽屏且右侧对话栏打开时，要机主填写/确认的卡片作为与对话框同宽的气泡页弹在输入框上方（评论 #2）；收起或窄屏时留在正文流里，保证全局只有一份表单。
+  const dockDecisions = Boolean(wide && chatOpen && pending.length > 0);
   const loose = pending.filter((d) => { const sid = stepOfDecision(d); return !sid || !(inline.has(sid) || d.id === `input-${sid}`); });
 
   const flowCards = (
         <div className="mt-5 space-y-5">
           {t.steps.map((s) => {
             const o = t.outputs.find((x) => x.stepId === s.id);
-            const mine = pending.filter((d) => !loose.includes(d) && stepOfDecision(d) === s.id);
+            const mine = dockDecisions ? [] : pending.filter((d) => !loose.includes(d) && stepOfDecision(d) === s.id);
             if (o && !inline.has(s.id)) return mine.length ? <div key={s.id} className="space-y-5">{mine.map(decisionCard)}</div> : null;
             if (o) return <div key={s.id} id={`out-${s.id}`} className="scroll-mt-16 space-y-5"><OutputCard output={o} stepTitle={s.title} kind={s.output} path={s.outputPath} done={s.status === "done" && !o.held} sample={t.sample} />{mine.map(decisionCard)}</div>;
             if (generating && doing?.id === s.id) return (
-              <div key={s.id} className="rounded-xl border border-primary/40 bg-card p-5" role="status">
-                <p className="flex items-center gap-2 text-sm font-medium text-primary"><Loader2 className="size-4 animate-spin" />{wb.ai.status || `正在${s.title}…`}</p>
-                {wb.ai.text && <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">{wb.mask(wb.ai.text)}</p>}
-              </div>
+              <AiProgressCard key={s.id} status={wb.ai.status || `正在${s.title}…`} text={wb.ai.text} trace={wb.ai.trace} mask={wb.mask} />
             );
             return mine.length ? <div key={s.id} className="space-y-5">{mine.map(decisionCard)}</div> : null;
           })}
-          {loose.map(decisionCard)}
+          {!dockDecisions && loose.map(decisionCard)}
           {!withOutput.length && !generating && !pending.length && t.status !== "done" && <p className="text-sm text-muted-foreground">每一步做完，成果会出现在这里。</p>}
         </div>
   );
 
-  // 步骤清单贴在底部输入框上沿：平时一行进度，点开向上展开。
+  // 弹出在右侧对话框上方的同宽气泡页（轮到人工处理时出现，可收起成一行提示条）
+  const decisionBubble = dockDecisions ? (
+    <div className="overflow-hidden rounded-2xl border border-attention/60 bg-attention-soft shadow-md" data-testid="chat-bubble-action">
+      <button type="button" aria-expanded={bubbleOpen} onClick={() => setBubbleOpen((v) => !v)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-attention-foreground hover:bg-attention/10">
+        <span className="size-1.5 shrink-0 rounded-full bg-attention" />
+        <span className="min-w-0 flex-1 truncate">轮到你处理：{pending[0]?.title}{pending.length > 1 ? `（共 ${pending.length} 项）` : ""}</span>
+        <ChevronDown className={`size-3.5 shrink-0 transition-transform ${bubbleOpen ? "" : "rotate-180"}`} />
+      </button>
+      {bubbleOpen && (
+        <div className="max-h-[46vh] space-y-3 overflow-y-auto border-t border-attention/30 p-3">
+          {pending.map((d) => {
+            const { groups, box } = decisionBox(d);
+            const context = groups.length ? (d.context.split("\n\n").at(-1) ?? "") : d.context;
+            return (
+              <div key={d.id} id={d.id === pending[0]?.id ? "decide-card" : undefined} data-testid="decision-card" className="space-y-1.5">
+                <p className="text-sm font-medium text-foreground">{d.title}</p>
+                {context && <p className="whitespace-pre-wrap text-xs leading-relaxed text-attention-foreground">{wb.mask(context)}</p>}
+                {box}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  // 步骤清单贴在右侧对话栏输入框上沿：平时一行进度，点开向上展开。
   const stepsList = (
         <>
         {!t.sample && (
@@ -182,7 +209,7 @@ function TaskPage() {
           <li className="flex gap-3">
             <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
             <div className="min-w-0">
-              <button type="button" title="点开看当时的理解" onClick={() => { setStepsOpen(false); setReview(true); }} className="text-left text-sm font-medium underline-offset-4 hover:text-primary hover:underline">对齐理解</button>
+              <button type="button" title="点开看当时的理解" onClick={() => { setOpenCard(null); setReview(true); }} className="text-left text-sm font-medium underline-offset-4 hover:text-primary hover:underline">对齐理解</button>
               <p className="text-xs text-muted-foreground">已对齐</p>
             </div>
           </li>
@@ -202,37 +229,44 @@ function TaskPage() {
         </ol>
         </>
   );
-  const extras = (
-    <>
-        {!t.sample && wb.userId && (
-          <div className="mt-8 border-t border-border pt-5">
-            <h2 className="text-sm font-medium">这件事用到的资料</h2>
-            <p className="mb-3 mt-1 text-xs text-muted-foreground">{t.status === "done" ? "这件事已经做完。" : "已挂载到整件事的资料都在这里；上面补充意见时也可以直接引用知识库或附图片。"}</p>
-            <MaterialPicker selected={t.materialIds} disabled={wb.busy || t.status === "done"} onAdd={(ids) => wb.act({ type: "attach", ids, note: "" })} />
-          </div>
-        )}
-        {t.decisions.some((d) => d.resolved) && (
-          <div className="mt-8">
-            <p className="mb-2 text-xs font-medium text-muted-foreground">你已决定</p>
-            <ul className="space-y-1 text-xs text-muted-foreground">
-              {t.decisions.filter((d) => d.resolved).map((d) => <li key={d.id} className="flex gap-1.5"><Check className="size-3.5 shrink-0 text-success" />{d.title}</li>)}
-            </ul>
-          </div>
-        )}
-    </>
+  const resolvedDecisions = t.decisions.filter((d) => d.resolved);
+  // 「这件事用到的资料和你已决定的事」从正文流移到右侧吸附层（评论 #4）
+  const contextCard = (
+    <div className="space-y-4" data-testid="step-notes">
+      {human?.step.detail.trim() && (
+        <div>
+          <p className="text-xs font-medium text-foreground">这一步的说明</p>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{wb.mask(human.step.detail)}</p>
+        </div>
+      )}
+      {!t.sample && wb.userId && (
+        <div>
+          <p className="text-xs font-medium text-foreground">这件事用到的资料（{t.materialIds.length} 份）</p>
+          <p className="mb-2 mt-0.5 text-[11px] text-muted-foreground">{t.status === "done" ? "这件事已经做完。" : "已挂载到整件事的资料都在这里，也可以直接加资料。"}</p>
+          <MaterialPicker selected={t.materialIds} disabled={wb.busy || t.status === "done"} onAdd={(ids) => wb.act({ type: "attach", ids, note: "" })} />
+        </div>
+      )}
+      {resolvedDecisions.length > 0 && (
+        <div className="border-t border-border/70 pt-3">
+          <p className="mb-1.5 text-xs font-medium text-foreground">你已决定（{resolvedDecisions.length} 项）</p>
+          <ul className="space-y-1 text-xs text-muted-foreground">
+            {resolvedDecisions.map((d) => <li key={d.id} className="flex gap-1.5"><Check className="mt-0.5 size-3.5 shrink-0 text-success" /><span>{d.title}</span></li>)}
+          </ul>
+        </div>
+      )}
+      {t.sample && !resolvedDecisions.length && !human?.step.detail.trim() && <p className="text-xs text-muted-foreground">示例演示暂不挂载外部资料。</p>}
+    </div>
   );
+  const contextSummary = `${t.materialIds.length} 份资料 · ${resolvedDecisions.length} 项已决定`;
   // 回到上一步：上一步有成果、AI 没在做时才行；现在这一步已经写了东西的话先问一句。
   const prevStep = t.steps[(at >= 0 ? at : t.steps.length) - 1];
   const canBack = !wb.ai.active && (t.status === "running" || t.status === "waiting") && !!prevStep && t.outputs.some((o) => o.stepId === prevStep.id);
   const lose = !!doing && t.outputs.some((o) => o.stepId === doing.id);
   const slide = stepDir.current < 0 ? "slide-in-from-left-10" : "slide-in-from-right-10";
-  // 到了可以发布（轮到你去发）或已经做完，就是默认通过了：这时把这一轮的调优摆出来。
-  const tuneReady = canChat && (!!human || t.status === "done" || wb.memories.some((m) => m.task_id === id && m.status !== "dismissed"));
 
   return (
     <div className="@container flex min-h-[calc(100vh-2.75rem)] flex-col">
-    {/* 一件事就是一条从上往下的流：做完的步骤一行一行，现在这一步摊开，要你决定的卡紧跟在产出后面；
-        底部固定输入框，步骤清单折在输入框上沿。全屏只有导航和这条流两列。 */}
+    {/* 一件事：中间看产出与进度，右侧统一 AI 对话栏（含吸附层与人工处理气泡页）。全屏最多三列。 */}
       <section data-testid="task-flow" className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 md:px-8">
         <div className="flex flex-wrap items-center gap-2">
           <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
@@ -242,6 +276,9 @@ function TaskPage() {
             <p>会保留：所用的 SOP、知识库里的资料和已归档的产出文件（要一起删请到任务清单里删）。</p>
             {wb.ai.active && <p className="text-attention-foreground">AI 正在做，没做完的那份结果会作废。</p>}
           </ConfirmDelete>
+          {!chatOpen && (
+            <Button variant="outline" size="sm" className="ml-auto rounded-full" data-testid="task-chat-open" onClick={() => setChatOpen(true)}><Sparkles className="size-3.5" />步骤与 AI 对话</Button>
+          )}
         </div>
         <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
         {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
@@ -273,7 +310,7 @@ function TaskPage() {
           <div className="mt-4 flex items-center gap-2 rounded-xl border border-primary/30 bg-primary-soft px-3 py-2 text-sm" data-testid="learned-row" role="status">
             <Sparkles className="size-4 shrink-0 text-primary" />
             <p className="min-w-0 flex-1 truncate" title={learned.text}>上一步你说的话里，AI 建议记下 {learned.n} 条，等你确认{learned.text ? `：${learned.text}` : ""}</p>
-            <button type="button" className="shrink-0 text-xs font-medium text-primary underline-offset-4 hover:underline" onClick={() => document.getElementById("task-tuning")?.scrollIntoView({ behavior: "smooth", block: "start" })}>看一下</button>
+            <button type="button" className="shrink-0 text-xs font-medium text-primary underline-offset-4 hover:underline" onClick={() => { setOpenCard("tuning"); setChatOpen(true); }}>看一下</button>
             <button type="button" aria-label="收起这条提示" className="shrink-0 text-xs text-muted-foreground hover:text-foreground" onClick={() => setLearned(null)}>知道了</button>
           </div>
         )}
@@ -308,22 +345,28 @@ function TaskPage() {
         )}
 
         {human && <HumanStepView kind={human.kind} decisionId={human.decision.id} option={human.decision.options[0]?.id ?? "confirm"} output={human.deliverable?.output ?? null} from={human.deliverable?.step.title ?? ""} />}
-        {human ? (pending.length > 0 && <div className="mt-5 space-y-5">{pending.map(decisionCard)}</div>) : flowCards}
+        {human ? (!dockDecisions && pending.length > 0 && <div className="mt-5 space-y-5">{pending.map(decisionCard)}</div>) : flowCards}
         </div>
-        {tuneReady && <div id="task-tuning" className="scroll-mt-4"><TuningCard taskId={id} taskLabel={title || "这件事"} /></div>}
-        {chat.talkView}
-        <details className="mt-8 rounded-xl border border-border bg-card/60 px-4 py-3" data-testid="step-notes">
-          <summary className="cursor-pointer text-sm text-muted-foreground">{human ? "这一步的说明、用到的资料和记录" : "这件事用到的资料和你已决定的事"}</summary>
-          {human?.step.detail.trim() && <p className="mt-4 text-sm leading-relaxed text-muted-foreground">{wb.mask(human.step.detail)}</p>}
-          {extras}
-        </details>
       </section>
 
-      {/* 底部悬浮只有两样：步骤条紧贴聊天框上沿。要回答的卡片在页面里，滚出屏幕时这里多一行提示。 */}
-      <TaskDock progress={progress} open={stepsOpen} onOpenChange={setStepsOpen} steps={stepsList} watch={flowKey}
-        nudge={pending[0] ? { label: `等你：${pending[0].title}`, target: "decide-card" } : null}>
-        {canChat ? chat.box : null}
-      </TaskDock>
+      <ScrollToBottomButton />
+
+      <TaskChatPanel
+        taskId={id}
+        taskTitle={title}
+        progress={progress}
+        steps={stepsList}
+        contextCard={contextCard}
+        contextSummary={contextSummary}
+        openCard={openCard}
+        onOpenCard={setOpenCard}
+        bubble={decisionBubble}
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+        attach={(text, ids, images) => wb.act({ type: "attach", ids, note: text, ...(images.length ? { images } : {}) })}
+        follow={t.status !== "done"}
+        canChat={canChat}
+      />
 
       <Sheet open={review} onOpenChange={setReview}>
         <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-2xl" data-testid="review-sheet">
@@ -483,8 +526,8 @@ function OutputCard({ output, stepTitle, kind, path, done, sample, narrow = fals
           <p className="mt-1 text-sm text-muted-foreground">{wb.mask(output.summary)}</p>
           {output.calls?.length ? (
             <details className="mt-2 text-xs text-muted-foreground" data-testid="external-calls">
-              <summary className="cursor-pointer">外部调用记录 · {output.calls.length} 次只读</summary>
-              <ul className="mt-1 space-y-0.5">{output.calls.map((c, i) => <li key={i}>读取 Skill「{c.name}」 · {c.ok ? "成功" : "失败"} · {c.chars} 字 · {new Date(c.at).toLocaleString()}</li>)}</ul>
+              <summary className="cursor-pointer">外部调用记录 · {output.calls.length} 次</summary>
+              <ul className="mt-1 space-y-0.5">{output.calls.map((c, i) => <li key={i}>{c.kind === "agent" ? `外部 Agent「${c.name}」产出` : `读取 Skill「${c.name}」`} · {c.ok ? "成功" : "失败"} · {c.chars} 字 · {new Date(c.at).toLocaleString()}</li>)}</ul>
             </details>
           ) : null}
         </div>

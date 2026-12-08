@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { useServerFn } from '@tanstack/react-start';
-import { Check, ChevronDown, GitCompareArrows, Loader2, RotateCcw } from 'lucide-react';
+import { BellOff, Check, ChevronDown, EyeOff, GitCompareArrows, Loader2, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { useConflictWatch } from '@/hooks/use-conflict-watch';
 import { settleKnowledgeConflict } from '@/lib/knowledge-conflict.functions';
-import type { Conflict } from '@/lib/knowledge-conflict';
+import type { Conflict, ConflictVerdict } from '@/lib/knowledge-conflict';
 import { useWorkbench } from '@/lib/workbench-store';
 
 // 知识库里的冲突：两份资料对同一件事说法不一样。AI 只指出来，以哪份为准由你点；点了以后写稿就照这个来。
@@ -20,12 +20,18 @@ export function KnowledgeConflicts() {
   const open = all.filter((c) => c.status === 'open');
   const done = all.filter((c) => c.status !== 'open');
   const waiting = watch.state?.waiting ? watch.state.left : 0;
-  const decide = async (c: Conflict, verdict: 'a' | 'b' | 'both' | 'reopen') => {
+  const decide = async (c: Conflict, verdict: ConflictVerdict) => {
     if (busy) return;
     setBusy(c.id);
     try {
       await settle({ data: { id: c.id, verdict } }); await wb.refresh();
-      toast.success(verdict === 'reopen' ? '已重新打开' : verdict === 'both' ? '记下了：这两句都对，以后不再提' : `记下了：以《${(verdict === 'a' ? c.a : c.b).title}》为准，AI 以后照这个写`);
+      toast.success(
+        verdict === 'reopen' ? '已重新打开（并恢复提醒）'
+          : verdict === 'both' ? '记下了：这两句都对，以后不再提'
+          : verdict === 'ignore' ? '已忽略这条提醒'
+          : verdict === 'mute_pair' ? `已关闭《${c.a.title}》与《${c.b.title}》之间的冲突提醒`
+          : `记下了：以《${(verdict === 'a' ? c.a : c.b).title}》为准，AI 以后照这个写`,
+      );
     } catch (e) { toast.error(e instanceof Error ? e.message : '没有保存成功'); }
     finally { setBusy(''); }
   };
@@ -71,7 +77,9 @@ export function KnowledgeConflicts() {
                   <p className="text-sm font-medium">{wb.mask(c.topic)}</p>
                   {c.why && <p className="mt-0.5 text-xs text-muted-foreground">{wb.mask(c.why)}</p>}
                   <div className="mt-2 grid gap-2 sm:grid-cols-2">{sideCard(c, 'a')}{sideCard(c, 'b')}</div>
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+                    <button type="button" disabled={!!busy} onClick={() => void decide(c, 'ignore')} data-testid="conflict-ignore" className="inline-flex items-center gap-1 hover:text-primary hover:underline"><EyeOff className="size-3" />忽略这一条</button>
+                    <button type="button" disabled={!!busy} onClick={() => void decide(c, 'mute_pair')} data-testid="conflict-mute" className="inline-flex items-center gap-1 hover:text-primary hover:underline"><BellOff className="size-3" />这两份以后别再提醒</button>
                     <button type="button" disabled={!!busy} onClick={() => void decide(c, 'both')} className="hover:text-primary hover:underline">两句都对，不算冲突</button>
                     <span>想彻底消掉：把不对的那份资料改掉，这一条会自动消失。</span>
                   </div>
@@ -89,7 +97,7 @@ export function KnowledgeConflicts() {
               {done.map((c) => (
                 <li key={c.id} className="rounded-xl border border-border bg-card p-3 text-foreground">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="min-w-0 truncate text-sm font-medium">{wb.mask(c.topic)}<span className="ml-2 text-xs font-normal text-muted-foreground">{c.status === 'ignored' ? '你说两句都对' : '已定口径'}</span></p>
+                    <p className="min-w-0 truncate text-sm font-medium">{wb.mask(c.topic)}<span className="ml-2 text-xs font-normal text-muted-foreground">{c.status === 'ignored' ? (c.note || '已忽略 / 不算冲突') : '已定口径'}</span></p>
                     <button type="button" disabled={!!busy} onClick={() => void decide(c, 'reopen')} className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-primary"><RotateCcw className="size-3" />重新定</button>
                   </div>
                   <div className="mt-2 grid gap-2 sm:grid-cols-2">{sideCard(c, 'a')}{sideCard(c, 'b')}</div>

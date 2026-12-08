@@ -11,7 +11,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { PageHeader, StageBadge, StageIcon, StepBar } from "@/components/workbench/bits";
 import { ResultTools, TaskListTools } from "@/components/workbench/PageTools";
 import { TaskListChat } from "@/components/workbench/TaskListChat";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
 import { HORIZON_LABEL, PRIORITIES, PRIORITY_LABEL, TURNS, TURN_LABEL, UNGROUPED, VIEWS, TABLE_COLS, TABLE_COL_LABEL, applyChanges, changedIds, cleanProject, flattenGroups, groupByTurn, groupNested, parseCol, parseDims, parseMode, sortRows, stageOf, type Layout, type Mode, type NestedGroup, type Priority, type TableCol, type Turn, type View } from "@/lib/task-tree";
 import { listLayoutBackups, restoreLayout } from "@/lib/workbench.functions";
 import { layoutOf, stateOf, useWorkbench } from "@/lib/workbench-store";
@@ -65,10 +65,8 @@ function TasksPage() {
   // 平时是清单；点“任务树”或 AI 提了整理方案时，才换成可以分组、拖动、改标签的整理视图。
   const organize = (!!search.by && !mode) || !!proposal;
   const grouped = organize || !!mode;
-  const [chatOpen, setChatOpen] = useState(false);
-  const [chatSheet, setChatSheet] = useState(false);
+  const [chatOpen, setChatOpen] = useChatOpen(false);
   const canChat = !!wb.userId;
-  const side = canChat && chatOpen;
   const plan = wb.taskPlan;
   const [creating, setCreating] = useState("");
   const base = wb.tasks.map(layoutOf);
@@ -98,8 +96,7 @@ function TasksPage() {
   const adopt = async () => { if (!proposal) return; const n = proposal.length; if (await wb.changeLayout(proposal, "AI 整理之前")) { wb.setLayoutProposal(null); toast.success(`已调整 ${n} 件。改动前的结构已备份，可在“还原”里找回`); } };
 
   return (
-    <div className={side ? "mx-auto max-w-4xl px-5 md:px-8 xl:grid xl:max-w-[84rem] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-6" : ""}>
-    <div className={`mx-auto w-full pb-16 pt-6 ${side ? "min-w-0 max-w-none" : `px-5 md:px-8 ${mode === "table" ? "max-w-6xl" : "max-w-4xl"}`}`}>
+    <div className={`mx-auto w-full px-5 pb-16 pt-6 md:px-8 ${mode === "table" ? "max-w-6xl" : "max-w-4xl"}`}>
       <TaskListTools tasks={wb.tasks} /><ResultTools results={wb.results} />
       <ConfirmDelete open={!!doomed} onOpenChange={(o) => { if (!o) setDoomed(null); }} title={doomedTasks.length === 1 ? `删除「${wb.mask(doomedTasks[0]?.title ?? "")}」？` : `删除这 ${doomedTasks.length} 件任务？`}
         onConfirm={async () => { const n = doomedTasks.length; const ok = await wb.removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); if (plan) wb.setTaskPlan({ create: plan.create, remove: [] }); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
@@ -110,7 +107,7 @@ function TasksPage() {
       </ConfirmDelete>
       <Picking.Provider value={{ on: picking, picked, toggle, ask: (ids) => { setWithFiles(false); setDoomed(ids); } }}>
       <PageHeader icon={ListTree} title="任务清单" hint={organize ? "任务树：按项目、优先级、长短期归类。只改归在哪，不动任务和成果。" : mode ? "换个看法：分组和排序照旧，点任何一件直接去处理。" : "先处理等你的事，其余 AI 在做。"}>
-        {canChat && <Button variant="outline" size="sm" data-testid="tasks-chat-open" className={chatOpen ? "xl:hidden" : ""} onClick={() => { if (window.matchMedia("(min-width: 1280px)").matches) setChatOpen(true); else setChatSheet(true); }}><Sparkles className="size-4" />和 AI 说</Button>}
+        {canChat && !chatOpen && <Button variant="outline" size="sm" data-testid="tasks-chat-open" onClick={() => setChatOpen(true)}><Sparkles className="size-4" />和 AI 说</Button>}
         {nodes.length > 0 && (picking
           ? <><Button size="sm" variant="destructive" disabled={!picked.size || locked} onClick={() => { setWithFiles(false); setDoomed([...picked]); }}><Trash2 className="size-4" />删除所选（{picked.size}）</Button><Button size="sm" variant="ghost" onClick={() => { setPicking(false); setPicked(new Set()); }}>取消</Button></>
           : <Button size="sm" variant="ghost" onClick={() => setPicking(true)}>选择</Button>)}
@@ -200,15 +197,10 @@ function TasksPage() {
         </div>
       )}
       </Picking.Provider>
-    </div>
-      {side && <aside className="hidden xl:block"><div className="sticky top-4 mt-6 h-[calc(100dvh-6rem)] overflow-hidden rounded-2xl border border-border bg-card"><TaskListChat onClose={() => setChatOpen(false)} /></div></aside>}
       {canChat && (
-        <Sheet open={chatSheet} onOpenChange={setChatSheet}>
-          <SheetContent side="right" className="w-full p-0 sm:max-w-md">
-            <SheetHeader className="sr-only"><SheetTitle>和 AI 说任务</SheetTitle><SheetDescription>AI 只提方案，你点了才生效</SheetDescription></SheetHeader>
-            {chatSheet && <TaskListChat />}
-          </SheetContent>
-        </Sheet>
+        <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 说任务">
+          <TaskListChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} />
+        </ChatSide>
       )}
     </div>
   );

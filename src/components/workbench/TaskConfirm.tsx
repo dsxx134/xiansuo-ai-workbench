@@ -1,8 +1,9 @@
 import { SourceBadge } from "./SourceBadge";
 import type { LineBasis } from "@/lib/workbench-engine";
 import { Link } from "@tanstack/react-router";
-import { AlertCircle, ArrowLeft, BookOpen, Check, Circle, FileOutput, FolderPlus, Hand, HelpCircle, Loader2, Pencil, ShieldAlert, UserCheck, X } from "lucide-react";
-import { useState } from "react";
+import { AlertCircle, ArrowLeft, BookOpen, Check, ChevronDown, Circle, FileOutput, FolderPlus, Hand, HelpCircle, Loader2, Pencil, Search, ShieldAlert, Sparkles, UserCheck, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -10,7 +11,9 @@ import { CategoryPicker } from "@/components/workbench/CategoryPicker";
 import { MaterialPicker } from "@/components/workbench/MaterialPicker";
 import { SopFlow } from "@/components/workbench/SopFlow";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
-import { TaskDock, useTaskChat } from "@/components/workbench/TaskDock";
+import { AiProgressCard, ScrollToBottomButton, TaskChatPanel } from "@/components/workbench/TaskChatPanel";
+import { useChatOpen, useWide } from "@/components/workbench/ChatPanel";
+import { searchSopsByMeaning } from "@/lib/sop-search.functions";
 import { answerKey, answerRemarks, composeAnswers, type QuestionGroup } from "@/lib/answers";
 import { draftId } from "@/lib/drafts";
 import { useDraft } from "@/hooks/use-draft";
@@ -27,9 +30,10 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
   const extra = draft.extra; const extraMats = draft.mats; const extraImgs = draft.imgs;
   const setExtra = (v: string) => setDraft({ extra: v }); const setExtraMats = (v: string[]) => setDraft({ mats: v }); const setExtraImgs = (v: ImageRef[]) => setDraft({ imgs: v });
   const u = t.understanding;
-  const [stepsOpen, setStepsOpen] = useState(false);
-  // 对齐理解时附的资料或图片：直接按补充重新理解。
-  const chat = useTaskChat(id, { attachOnly: true, attach: (text, ids, images) => wb.act({ type: "supplement", value: text, ...(ids.length ? { materialIds: ids } : {}), ...(images.length ? { images } : {}) }) });
+  const [chatOpen, setChatOpen] = useChatOpen(true);
+  const [openCard, setOpenCard] = useState<string | null>(null);
+  const [bubbleOpen, setBubbleOpen] = useState(true);
+  const wide = useWide();
   const locked = review || t.status !== "confirming";
   const selectedMaterials = wb.materials.filter((m) => t.materialIds.includes(m.id));
   const editable = !locked && !t.sample && !wb.demoMode;
@@ -77,7 +81,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
               </div>
             </>
           ) : wb.ai.active || t.sample ? (
-            <p className="flex items-center gap-2"><Loader2 className="size-4 animate-spin text-primary" />{wb.ai.status || "正在理解你说的话…"}</p>
+            <AiProgressCard status={wb.ai.status || "正在理解你说的话…"} text={wb.ai.text} trace={wb.ai.trace} mask={wb.mask} />
           ) : !wb.userId ? (
             <p className="text-sm text-muted-foreground"><button type="button" onClick={() => wb.askLogin("登录后 AI 才能理解并处理这件事")} className="text-primary hover:underline">登录</button>后 AI 才能理解并处理这件事。</p>
           ) : (
@@ -147,11 +151,95 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
     </ol>
   );
 
-  // 和后面每一步同一个长相：单列一条流，要你决定的卡在页面里（问题分点、就地回答），底部是步骤条贴着聊天框。
+  const canChat = !t.sample && !!wb.userId;
+  const dockConfirm = Boolean(wide && chatOpen && u.ready);
+
+  const confirmPaneBody = (
+    <>
+      <p className="text-xs font-medium text-attention-foreground">需要你决定</p>
+      <p className="mt-1 font-medium">这样理解对吗？</p>
+      {u.question && qs.length === 1 && (
+        <div id="confirm-question" className="mt-3" data-testid="question-list">
+          <p className="text-xs font-medium text-attention-foreground">AI 想问你 1 件事</p>
+          <div className="mt-1.5 rounded-xl border border-attention/30 bg-card/70 px-3 py-2" data-testid="question-row">
+            <p className="flex gap-2 text-sm leading-snug"><span className="mt-px shrink-0 text-xs tabular-nums text-attention-foreground">1</span><span className="min-w-0">{wb.mask(u.question)}</span></p>
+            {u.questionWhy && <p className="mt-1 pl-4 text-xs text-attention-foreground">{wb.mask(u.questionWhy)}</p>}
+            <div className="mt-2 flex flex-wrap gap-2 pl-4">
+              {u.options.map((o) => (
+                <button key={o} disabled={wb.busy} onClick={() => void wb.act({ type: "answer", value: o }, u.question ? [{ kind: "answer", said: o, asked: u.question.slice(0, 600), stepId: "", about: {} }] : [])}
+                  className={`rounded-full border px-3 py-1 text-sm transition-colors ${t.answer === o ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card hover:border-primary"}`}>
+                  {t.answer === o && <Check className="mr-1 inline size-3.5" />}{wb.mask(o)}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+      {qs.length > 1 && (
+        <div id="confirm-question" className="mt-3" data-testid="question-list">
+          <p className="text-xs font-medium text-attention-foreground">AI 想问你 {qs.length} 件事{t.answer ? "（已回答，可以改了再提交）" : ""}</p>
+          <ol className="mt-1.5 space-y-2">
+            {qs.map((q, i) => { const k = answerKey(0, i); return (
+              <li key={k} className="rounded-xl border border-attention/30 bg-card/70 px-3 py-2" data-testid="question-row">
+                <p className="flex gap-2 text-sm leading-snug"><span className="mt-px shrink-0 text-xs tabular-nums text-attention-foreground">{i + 1}</span><span className="min-w-0">{wb.mask(q)}</span></p>
+                {i === 0 && u.questionWhy && <p className="mt-1 pl-4 text-xs text-attention-foreground">{wb.mask(u.questionWhy)}</p>}
+                {i === 0 && u.options.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2 pl-4">
+                    {u.options.map((o) => (
+                      <button key={o} type="button" disabled={wb.busy} aria-pressed={ans[k] === o} onClick={() => setAns(k, ans[k] === o ? "" : o)}
+                        className={`rounded-full border px-3 py-1 text-sm transition-colors ${ans[k] === o ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card hover:border-primary"}`}>
+                        {ans[k] === o && <Check className="mr-1 inline size-3.5" />}{wb.mask(o)}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <Textarea aria-label={`回答第 ${i + 1} 个问题`} rows={1} value={ans[k] ?? ""} maxLength={1000} disabled={wb.busy} placeholder={i === 0 && u.options.length ? "都不合适就自己写…" : "写你的回答（不知道可以先空着）…"} onChange={(e) => setAns(k, e.target.value)} className="ml-4 mt-2 min-h-9 w-[calc(100%-1rem)] resize-y bg-card py-1.5 text-sm" />
+              </li>
+            ); })}
+          </ol>
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <span className="text-xs text-attention-foreground">已答 {answered} / {qs.length}</span>
+            <Button size="sm" variant="outline" className="bg-card" disabled={wb.busy || !answered || !(ans[answerKey(0, 0)] ?? "").trim()} title="第 1 个问题必须回答，其余可以先空着" onClick={() => void submitAnswers()} data-testid="answers-submit">提交回答</Button>
+          </div>
+        </div>
+      )}
+      <div className="mt-2.5">
+        {t.sample ? <div className="flex justify-end">{startBtn}</div> : (
+          <SupplementComposer
+            inline
+            label="补充或纠正"
+            placeholder={u.question ? "都不合适就自己写，或补充、纠正…" : "补充或纠正（可不填）…"}
+            value={extra} onChange={setExtra}
+            materialIds={extraMats} onMaterialIds={setExtraMats}
+            images={extraImgs} onImages={setExtraImgs}
+            disabled={wb.busy} maxLength={5000}
+            actions={<><Button size="sm" variant="outline" className="bg-card" title="按你写的重新理解一遍（会再用一次 AI 额度）" disabled={!hasExtra || wb.busy} onClick={() => void supplement()}>重新理解</Button>{startBtn}</>}
+          />
+        )}
+      </div>
+      <p className="mt-2 text-xs text-attention-foreground" data-testid="confirm-hint">{hint}</p>
+    </>
+  );
+
+  const confirmBubble = dockConfirm ? (
+    <div className="overflow-hidden rounded-2xl border border-attention/60 bg-attention-soft shadow-md" data-testid="chat-bubble-action">
+      <button type="button" aria-expanded={bubbleOpen} onClick={() => setBubbleOpen((v) => !v)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-attention-foreground hover:bg-attention/10">
+        <span className="size-1.5 shrink-0 rounded-full bg-attention" />
+        <span className="min-w-0 flex-1 truncate">{needAnswer ? `等你回答 ${qs.length} 个问题后开始` : !sopReady ? "先在左侧定好 SOP，再点开始" : "确认理解，准备开始"}</span>
+        <ChevronDown className={`size-3.5 shrink-0 transition-transform ${bubbleOpen ? "" : "rotate-180"}`} />
+      </button>
+      {bubbleOpen && <div id="decide-card" data-testid="decide-pane" className="max-h-[46vh] overflow-y-auto border-t border-attention/30 p-3">{confirmPaneBody}</div>}
+    </div>
+  ) : null;
+
+  // 对齐理解与后面每一步统一：中间看理解与 SOP，右侧是统一 AI 对话栏（含步骤吸附层与确认气泡页）。
   return (
     <div className="@container flex min-h-[calc(100vh-2.75rem)] flex-col">
       <section data-testid="task-flow" className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 md:px-8">
-        <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
+          {!chatOpen && <Button variant="outline" size="sm" className="ml-auto rounded-full" onClick={() => setChatOpen(true)}><Sparkles className="size-3.5" />步骤与 AI 对话</Button>}
+        </div>
         <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
         {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
         <div className="animate-in fade-in slide-in-from-right-10 duration-300">
@@ -161,79 +249,28 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
             {t.steps[0] && u.ready && <p className="mt-1 text-sm text-muted-foreground">下一步：{t.steps[0].title}</p>}
           </div>
           {content}
-          {u.ready && (
+          {u.ready && !dockConfirm && (
             <div id="decide-card" data-testid="decide-pane" className="mt-6 scroll-mt-4 rounded-2xl border border-attention/50 bg-attention-soft p-4">
-              <p className="text-xs font-medium text-attention-foreground">需要你决定</p>
-              <p className="mt-1 font-medium">这样理解对吗？</p>
-              {u.question && qs.length === 1 && (
-                <div id="confirm-question" className="mt-3" data-testid="question-list">
-                  <p className="text-xs font-medium text-attention-foreground">AI 想问你 1 件事</p>
-                  <div className="mt-1.5 rounded-xl border border-attention/30 bg-card/70 px-3 py-2" data-testid="question-row">
-                    <p className="flex gap-2 text-sm leading-snug"><span className="mt-px shrink-0 text-xs tabular-nums text-attention-foreground">1</span><span className="min-w-0">{wb.mask(u.question)}</span></p>
-                    {u.questionWhy && <p className="mt-1 pl-4 text-xs text-attention-foreground">{wb.mask(u.questionWhy)}</p>}
-                    <div className="mt-2 flex flex-wrap gap-2 pl-4">
-                      {u.options.map((o) => (
-                        <button key={o} disabled={wb.busy} onClick={() => void wb.act({ type: "answer", value: o }, u.question ? [{ kind: "answer", said: o, asked: u.question.slice(0, 600), stepId: "", about: {} }] : [])}
-                          className={`rounded-full border px-3 py-1 text-sm transition-colors ${t.answer === o ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card hover:border-primary"}`}>
-                          {t.answer === o && <Check className="mr-1 inline size-3.5" />}{wb.mask(o)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-              {qs.length > 1 && (
-                <div id="confirm-question" className="mt-3" data-testid="question-list">
-                  <p className="text-xs font-medium text-attention-foreground">AI 想问你 {qs.length} 件事{t.answer ? "（已回答，可以改了再提交）" : ""}</p>
-                  <ol className="mt-1.5 space-y-2">
-                    {qs.map((q, i) => { const k = answerKey(0, i); return (
-                      <li key={k} className="rounded-xl border border-attention/30 bg-card/70 px-3 py-2" data-testid="question-row">
-                        <p className="flex gap-2 text-sm leading-snug"><span className="mt-px shrink-0 text-xs tabular-nums text-attention-foreground">{i + 1}</span><span className="min-w-0">{wb.mask(q)}</span></p>
-                        {i === 0 && u.questionWhy && <p className="mt-1 pl-4 text-xs text-attention-foreground">{wb.mask(u.questionWhy)}</p>}
-                        {i === 0 && u.options.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-2 pl-4">
-                            {u.options.map((o) => (
-                              <button key={o} type="button" disabled={wb.busy} aria-pressed={ans[k] === o} onClick={() => setAns(k, ans[k] === o ? "" : o)}
-                                className={`rounded-full border px-3 py-1 text-sm transition-colors ${ans[k] === o ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card hover:border-primary"}`}>
-                                {ans[k] === o && <Check className="mr-1 inline size-3.5" />}{wb.mask(o)}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        <Textarea aria-label={`回答第 ${i + 1} 个问题`} rows={1} value={ans[k] ?? ""} maxLength={1000} disabled={wb.busy} placeholder={i === 0 && u.options.length ? "都不合适就自己写…" : "写你的回答（不知道可以先空着）…"} onChange={(e) => setAns(k, e.target.value)} className="ml-4 mt-2 min-h-9 w-[calc(100%-1rem)] resize-y bg-card py-1.5 text-sm" />
-                      </li>
-                    ); })}
-                  </ol>
-                  <div className="mt-2 flex items-center justify-end gap-2">
-                    <span className="text-xs text-attention-foreground">已答 {answered} / {qs.length}</span>
-                    <Button size="sm" variant="outline" className="bg-card" disabled={wb.busy || !answered || !(ans[answerKey(0, 0)] ?? "").trim()} title="第 1 个问题必须回答，其余可以先空着" onClick={() => void submitAnswers()} data-testid="answers-submit">提交回答</Button>
-                  </div>
-                </div>
-              )}
-              <div className="mt-2.5">
-                {t.sample ? <div className="flex justify-end">{startBtn}</div> : (
-                  <SupplementComposer
-                    inline
-                    label="补充或纠正"
-                    placeholder={u.question ? "都不合适就自己写，或补充、纠正…" : "补充或纠正（可不填）…"}
-                    value={extra} onChange={setExtra}
-                    materialIds={extraMats} onMaterialIds={setExtraMats}
-                    images={extraImgs} onImages={setExtraImgs}
-                    disabled={wb.busy} maxLength={5000}
-                    actions={<><Button size="sm" variant="outline" className="bg-card" title="按你写的重新理解一遍（会再用一次 AI 额度）" disabled={!hasExtra || wb.busy} onClick={() => void supplement()}>重新理解</Button>{startBtn}</>}
-                  />
-                )}
-              </div>
-              <p className="mt-2 text-xs text-attention-foreground" data-testid="confirm-hint">{hint}</p>
+              {confirmPaneBody}
             </div>
           )}
         </div>
-        {chat.talkView}
       </section>
-      <TaskDock progress={progress} open={stepsOpen} onOpenChange={setStepsOpen} steps={stepsList} watch={`${u.ready}|${t.answer}`}
-        nudge={u.ready ? { label: needAnswer ? `等你：先回答 AI 的 ${qs.length} 个问题` : "等你：确认理解后开始做", target: "decide-card" } : null}>
-        {!t.sample && wb.userId ? chat.box : null}
-      </TaskDock>
+      <ScrollToBottomButton />
+      <TaskChatPanel
+        taskId={id}
+        taskTitle={title}
+        progress={progress}
+        steps={stepsList}
+        openCard={openCard}
+        onOpenCard={setOpenCard}
+        bubble={confirmBubble}
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+        attachOnly
+        attach={(text, ids, images) => wb.act({ type: "supplement", value: text, ...(ids.length ? { materialIds: ids } : {}), ...(images.length ? { images } : {}) })}
+        canChat={canChat}
+      />
     </div>
   );
 }
@@ -287,21 +324,36 @@ function EditableList({ label, items, locked, edited = false, onSave, refs }: { 
 const NEED: Record<string, string> = { business: "我的业务", client: "客户资料", knowledge: "知识库文件" };
 const RISK: Record<string, string> = { publish: "对外发布", contact: "联系客户", spend: "花钱" };
 
-// 引用的是哪套 SOP；没有就在这里把新拟的步骤定成一套，定好才能开始产出。
+// 引用的是哪套 SOP；没有就在这里把新拟的步骤定成一套，定好才能开始产出。同时支持 AI 语义检索换用已有的自有 SOP（评论 #12）。
 function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean }) {
   const wb = useWorkbench();
   const own = wb.playbooks.find((p) => p.id === t.playbookId);
   const [name, setName] = useState(t.playbookTitle || wb.tasks.find((x) => x.id === id)?.title || "");
   const [similar, setSimilar] = useState<{ id: string; title: string }[]>([]);
   const [saving, setSaving] = useState(false);
-  const run = async (o: Parameters<typeof wb.adoptSop>[0]) => { setSaving(true); const r = await wb.adoptSop(o); setSaving(false); setSimilar(r.similar); return r.ok; };
+  const [picking, setPicking] = useState(false);
+  const run = async (o: Parameters<typeof wb.adoptSop>[0]) => { setSaving(true); const r = await wb.adoptSop(o); setSaving(false); setSimilar(r.similar); if (r.ok) setPicking(false); return r.ok; };
   const off = saving || wb.busy || wb.demoMode;
+  const switcher = !locked && wb.playbooks.length > 0 ? (
+    <div className="mt-2.5 w-full border-t border-border/60 pt-2.5">
+      {!picking ? (
+        <button type="button" onClick={() => setPicking(true)} data-testid="sop-search-toggle" className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline">
+          <Search className="size-3.5" />换一套我的 SOP（支持 AI 按意思检索）
+        </button>
+      ) : (
+        <SmartSopPicker taskInput={t.input} currentId={t.playbookId} disabled={off} onPick={(targetId) => void run({ mode: "original", targetId })} onClose={() => setPicking(false)} />
+      )}
+    </div>
+  ) : null;
 
   if (t.playbookId && !t.sopDirty) return (
-    <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-success/40 bg-success-soft px-4 py-3 text-sm" data-testid="sop-card">
-      <Check className="size-4 shrink-0 text-success" />
-      <span className="min-w-0 flex-1"><span className="font-medium">引用你的 SOP「{t.playbookTitle}」</span> · 第 {t.playbookVersion} 版 · {own?.status === "fixed" ? "已固化" : "试跑中"}{t.sopWhy && <span className="block text-xs text-muted-foreground">{wb.mask(t.sopWhy)}</span>}</span>
-      <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: wb.tasks.find((x) => x.id === id)?.title ?? "这件事", confirm: !locked })} className="shrink-0 text-xs text-primary">去业务 SOP 里微调</Link>
+    <div className="mb-3 rounded-xl border border-success/40 bg-success-soft px-4 py-3 text-sm" data-testid="sop-card">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <Check className="size-4 shrink-0 text-success" />
+        <span className="min-w-0 flex-1"><span className="font-medium">引用你的 SOP「{t.playbookTitle}」</span> · 第 {t.playbookVersion} 版 · {own?.status === "fixed" ? "已固化" : "试跑中"}{t.sopWhy && <span className="block text-xs text-muted-foreground">{wb.mask(t.sopWhy)}</span>}</span>
+        <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: wb.tasks.find((x) => x.id === id)?.title ?? "这件事", confirm: !locked })} className="shrink-0 text-xs text-primary">去业务 SOP 里微调</Link>
+      </div>
+      {switcher}
     </div>
   );
   if (locked) return <p className="mb-3 text-xs text-muted-foreground">{t.understanding.basis}</p>;
@@ -313,6 +365,7 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
         <Button size="sm" disabled={off} onClick={() => void run({ mode: "version" })}>{saving ? "正在保存…" : `存为「${t.playbookTitle}」的新一版`}</Button>
         <Button size="sm" variant="outline" className="bg-card" disabled={off} onClick={() => void run({ mode: "original" })}>还是按原来的步骤</Button>
       </div>
+      {switcher}
     </div>
   );
   return (
@@ -334,6 +387,68 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
           <Button size="sm" disabled={off || !name.trim()} onClick={() => void run({ mode: "new", title: name.trim() })}>{saving ? "正在保存…" : "核对无误，存为我的 SOP"}</Button>
         </div>
       )}
+      {switcher}
+    </div>
+  );
+}
+
+// AI 智能语义检索 SOP：输入停顿后调 AI 按意思匹配机主自己的 SOP，失败自动退回字面过滤；只原样选用已有 SOP（keepOwn）。
+function SmartSopPicker({ taskInput, currentId, disabled, onPick, onClose }: { taskInput: string; currentId: string | null; disabled: boolean; onPick: (id: string) => void; onClose: () => void }) {
+  const wb = useWorkbench();
+  const semantic = useServerFn(searchSopsByMeaning);
+  const [q, setQ] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [aiHits, setAiHits] = useState<{ id: string; reason: string }[] | null>(null);
+
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2 || !wb.userId) { setAiHits(null); setLoading(false); return; }
+    let live = true;
+    const timer = setTimeout(() => {
+      setLoading(true);
+      void semantic({ data: { query: term, taskInput: taskInput.slice(0, 600) } })
+        .then((r) => { if (live) setAiHits(r.matches); })
+        .catch(() => { if (live) setAiHits(null); })
+        .finally(() => { if (live) setLoading(false); });
+    }, 450);
+    return () => { live = false; clearTimeout(timer); };
+  }, [q, wb.userId, taskInput]);
+
+  const kw = q.trim().toLowerCase();
+  const literal = wb.playbooks.filter((p) => !kw || p.title.toLowerCase().includes(kw) || p.purpose.toLowerCase().includes(kw));
+  const aiList = (aiHits ?? []).flatMap((h) => {
+    const p = wb.playbooks.find((x) => x.id === h.id);
+    return p ? [{ p, reason: h.reason }] : [];
+  });
+  const shown = aiHits !== null
+    ? [...aiList, ...literal.filter((p) => !aiList.some((x) => x.p.id === p.id)).map((p) => ({ p, reason: "" }))]
+    : literal.map((p) => ({ p, reason: "" }));
+
+  return (
+    <div className="rounded-xl border border-border bg-card p-3 text-foreground" data-testid="smart-sop-picker">
+      <div className="flex items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+          <Input aria-label="按意思搜索我的 SOP" value={q} onChange={(e) => setQ(e.target.value)} placeholder="说说想用哪类流程（例如：发圈、获客、写案例）…" className="h-8 pl-8 pr-20 text-xs" />
+          {loading && <span className="absolute right-2.5 top-2 inline-flex items-center gap-1 text-[11px] text-primary"><Loader2 className="size-3 animate-spin" />AI 检索中</span>}
+          {!loading && aiHits !== null && <span className="absolute right-2.5 top-2 inline-flex items-center gap-1 text-[11px] text-primary"><Sparkles className="size-3" />AI 匹配</span>}
+        </div>
+        <button type="button" aria-label="收起搜索" onClick={onClose} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-4" /></button>
+      </div>
+      <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
+        {shown.map(({ p, reason }) => (
+          <li key={p.id}>
+            <button type="button" disabled={disabled || p.id === currentId} onClick={() => onPick(p.id)} className="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-muted disabled:opacity-60">
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium text-foreground">{p.title}{p.id === currentId ? "（当前已选）" : ""}</span>
+                {reason ? <span className="mt-0.5 block text-[11px] text-primary">{reason}</span> : p.purpose ? <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{p.purpose}</span> : null}
+              </span>
+              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">{p.status === "fixed" ? "已固化" : "试跑中"}</span>
+            </button>
+          </li>
+        ))}
+        {!shown.length && <li className="px-2 py-3 text-center text-xs text-muted-foreground">没找到贴合的 SOP，可以在上面直接新建一套。</li>}
+      </ul>
     </div>
   );
 }
