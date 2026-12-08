@@ -36,6 +36,10 @@ function SettingsPage() {
       ) : (
         <div className="mt-6 space-y-4">
           <LocalModelCard />
+          <section className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card p-5" aria-label="Skill">
+            <div className="min-w-0"><h2 className="font-semibold">Skill</h2><p className="text-sm text-muted-foreground">Skill 的添加、查看和电脑文件夹接入，已搬到左侧的「Skill」板块。</p></div>
+            <Button asChild variant="outline" size="sm" className="shrink-0"><Link to="/skills">去 Skill 板块</Link></Button>
+          </section>
           <WorkspaceCard />
           <AgentConnectCard />
           <section className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card p-5" aria-label="演示模式">

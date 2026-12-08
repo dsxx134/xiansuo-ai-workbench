@@ -1,4 +1,4 @@
--- 自己服务器 / 本机上的 PostgreSQL 先执行这一份，再按顺序执行 drizzle/migrations 里的文件（scripts/selfhost-migrate.mjs 会一次做完）。
+-- 自己服务器 / 本机上的 PostgreSQL 先执行这一份，再按顺序执行 electron/sql 里的文件（scripts/selfhost-migrate.mjs 会一次做完）。
 -- 作用：补上云端自带、而普通 PostgreSQL 没有的几样东西，让同一套表结构和“只能看到自己的数据”的规则原样生效。
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;

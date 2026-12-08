@@ -1,7 +1,9 @@
 import { createServerFn } from '@tanstack/react-start';
 import { requireUser } from './require-user';
 import { z } from 'zod';
-import { applyAction, cleanRuns, dropResultItem, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
+import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
+import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
+import { kbShape } from './settings-shape';
 import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
 import { MEMORY_CATEGORIES, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
@@ -16,7 +18,6 @@ export type MaterialRow = {
   alias: string; real_name: string; source: string; path: string; proposed_category: string | null;
   task_id: string | null; created_at: string; updated_at: string; deleted_at: string | null;
 };
-const kbShape = z.object({ roots: z.array(z.string().max(200)).max(30).default([]), folders: z.array(z.string().max(130)).max(200).default([]), workspace: z.string().max(200).default(''), chat: z.array(z.object({ role: z.enum(['user', 'ai']), text: z.string() })).default([]), fixedAt: z.string().nullable().default(null) }).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null });
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ offset: z.number().int().nonnegative().default(0) }).parse(d)).handler(async ({ context, data }) => {
   const db = context.supabase;
@@ -27,7 +28,7 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
     db.from('workbench_versions').select('*').order('version', { ascending: false }).limit(200),
     db.from('workbench_settings').select('*').maybeSingle(),
     db.from('workbench_materials').select(MATERIAL_COLUMNS).is('deleted_at' as never, null).order('created_at', { ascending: true }).limit(MAX_MATERIAL_ROWS),
-    db.from('workbench_chat_messages').select('id,surface,role,content,suggestions,created_at').order('created_at', { ascending: false }).limit(60),
+    db.from('workbench_chat_messages').select('id,surface,role,content,suggestions,created_at').is('task_id', null).order('created_at', { ascending: false }).limit(60),
     db.from('workbench_memories').select('*').order('updated_at', { ascending: false }).limit(200),
     db.from('workbench_materials').select(MATERIAL_COLUMNS).not('deleted_at' as never, 'is', null).order('deleted_at' as never, { ascending: false }).limit(MAX_MATERIAL_ROWS),
   ]);
@@ -45,7 +46,7 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
   };
 });
 
-export const createTask = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ input: z.string().min(1).max(20000), playbookId: z.string().max(80).nullable().default(null), sample: z.boolean().default(false) }).parse(d)).handler(async ({ data, context }) => {
+export const createTask = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ input: z.string().min(1).max(20000), playbookId: z.string().max(80).nullable().default(null), sample: z.boolean().default(false), materialIds: z.array(z.string().uuid()).max(20).default([]), images: z.array(imageRefSchema).max(3).default([]) }).parse(d)).handler(async ({ data, context }) => {
   let state = initialTask(data.input, { sample: data.sample });
   const builtin = data.sample ? undefined : findBuiltin(data.playbookId);
   if (builtin) state = initialTask(data.input, { steps: builtin.steps, playbookTitle: builtin.title });
@@ -57,12 +58,14 @@ export const createTask = createServerFn({ method: 'POST' }).middleware([require
     if (v.error) throw new Error(v.error.message);
     state = initialTask(data.input, { steps: z.array(stepSchema).parse(v.data.steps), playbookId: p.data.id, playbookVersion: v.data.version, playbookTitle: p.data.title });
   }
+  // 交代这件事时就附上的资料和图片，直接算进这件事。
+  if (!data.sample) state = { ...state, materialIds: data.materialIds, images: data.images };
   const r = await context.supabase.from('workbench_tasks').insert({ owner_id: context.userId, title: data.input.slice(0, 40), state: json(state) }).select('*').single();
   if (r.error) throw new Error(r.error.message);
   return r.data;
 });
 
-export const mutateTask = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), revision: z.number().int().nonnegative(), action: userActionSchema }).parse(d)).handler(async ({ data, context }) => {
+export const mutateTask = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), revision: z.number().int().nonnegative(), action: userActionSchema, remarks: z.array(remarkInputSchema).max(REMARK_LIMIT).default([]) }).parse(d)).handler(async ({ data, context }) => {
   const r = await context.supabase.from('workbench_tasks').select('*').eq('id', data.id).single();
   if (r.error) throw new Error('没找到这件事');
   if (r.data.revision !== data.revision) throw new Error('这件事已在其他页面变化，请刷新后重试');
@@ -75,6 +78,8 @@ export const mutateTask = createServerFn({ method: 'POST' }).middleware([require
   const applied = await context.supabase.rpc('apply_workbench_task', { p_id: data.id, p_revision: data.revision, p_state: json(state), p_action: data.action.type, p_results: json(results) });
   if (applied.error) throw new Error(applied.error.message);
   await fileOutputs(context.supabase, made, data.id);
+  // 机主这次说的话原样记下（旁路，不影响任务）：示例任务不记。
+  if (data.remarks.length && !state.sample) { const { saveRemarks } = await import('./remarks.server'); await saveRemarks(context.supabase, context.userId, data.id, state, data.remarks); }
   return { ...r.data, state: json(state), revision: applied.data };
 });
 

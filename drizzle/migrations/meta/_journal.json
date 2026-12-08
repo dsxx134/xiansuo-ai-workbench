@@ -5,50 +5,64 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1796556133541,
-      "tag": "0000_workbench_private_data",
+      "when": 1796638430317,
+      "tag": "0000_workbench_base",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "7",
-      "when": 1796556549996,
-      "tag": "0001_workbench_relation_indexes",
+      "when": 1796638454964,
+      "tag": "0001_workbench_materials_and_sop_status",
       "breakpoints": true
     },
     {
       "idx": 2,
       "version": "7",
-      "when": 1796560667546,
-      "tag": "0002_workbench_materials_base",
+      "when": 1796638490812,
+      "tag": "0002_workbench_tasks_chat_delete_memories_trash",
       "breakpoints": true
     },
     {
       "idx": 3,
       "version": "7",
-      "when": 1796560774241,
-      "tag": "0003_results_material_index",
+      "when": 1796653247512,
+      "tag": "0003_workbench_skills",
       "breakpoints": true
     },
     {
       "idx": 4,
       "version": "7",
-      "when": 1796562386519,
-      "tag": "0004_knowledge_base_and_sop_status",
+      "when": 1796698718642,
+      "tag": "0004_memories_tuning_target",
       "breakpoints": true
     },
     {
       "idx": 5,
       "version": "7",
-      "when": 1796564150417,
-      "tag": "0005_task_list_layout_chat",
+      "when": 1796703419654,
+      "tag": "0005_workbench_remarks",
       "breakpoints": true
     },
     {
       "idx": 6,
       "version": "7",
-      "when": 1796575511507,
-      "tag": "0006_owner_delete",
+      "when": 1796704445432,
+      "tag": "0006_memories_used_in",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796704564731,
+      "tag": "0007_results_step_dedupe",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796704616156,
+      "tag": "0008_chat_task_id",
       "breakpoints": true
     }
   ]

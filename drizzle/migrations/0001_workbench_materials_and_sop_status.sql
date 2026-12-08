@@ -1,3 +1,5 @@
+CREATE INDEX events_task_owner ON public.workbench_events(task_id,owner_id);
+CREATE INDEX versions_playbook_owner ON public.workbench_versions(playbook_id,owner_id);
 CREATE TABLE public.workbench_materials(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
  owner_id uuid NOT NULL DEFAULT auth.uid(),
@@ -21,7 +23,7 @@ CREATE INDEX materials_owner ON public.workbench_materials(owner_id,created_at d
 
 ALTER TABLE public.workbench_results ADD COLUMN material_id uuid;
 ALTER TABLE public.workbench_results ADD CONSTRAINT workbench_results_material_fkey FOREIGN KEY(material_id,owner_id) REFERENCES public.workbench_materials(id,owner_id) ON DELETE SET NULL (material_id);
-CREATE INDEX results_material ON public.workbench_results(material_id);
+CREATE INDEX results_material_owner ON public.workbench_results(material_id,owner_id);
 
 ALTER TABLE public.workbench_settings ADD COLUMN demo_mode boolean NOT NULL DEFAULT false;
 
@@ -38,3 +40,23 @@ BEGIN
  END LOOP;
  RETURN next_revision;
 END $$;
+
+ALTER TABLE public.workbench_materials DROP CONSTRAINT workbench_materials_kind_check;
+ALTER TABLE public.workbench_materials ADD CONSTRAINT workbench_materials_kind_check CHECK (kind = ANY (ARRAY['business'::text, 'client'::text, 'knowledge'::text]));
+ALTER TABLE public.workbench_materials ADD COLUMN path text NOT NULL DEFAULT '', ADD COLUMN proposed_category text;
+ALTER TABLE public.workbench_playbooks ADD COLUMN status text NOT NULL DEFAULT 'trial' CHECK (status IN ('trial','fixed')), ADD COLUMN purpose text NOT NULL DEFAULT '';
+ALTER TABLE public.workbench_settings ADD COLUMN kb jsonb NOT NULL DEFAULT '{}'::jsonb;
+CREATE OR REPLACE FUNCTION public.publish_workbench_version(p_id uuid, p_revision integer, p_steps jsonb, p_note text)
+ RETURNS integer
+ LANGUAGE plpgsql
+ SET search_path TO 'public'
+AS $function$
+DECLARE v integer;
+BEGIN
+ PERFORM 1 FROM public.workbench_playbooks WHERE id=p_id AND owner_id=(select auth.uid()) AND revision=p_revision FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'SOP 已变化，请刷新后重试'; END IF;
+ SELECT coalesce(max(version),0)+1 INTO v FROM public.workbench_versions WHERE playbook_id=p_id;
+ INSERT INTO public.workbench_versions(playbook_id,version,steps,change_note) VALUES(p_id,v,p_steps,p_note);
+ UPDATE public.workbench_playbooks SET current_version=v,revision=revision+1,status='trial' WHERE id=p_id;
+ RETURN v;
+END $function$;

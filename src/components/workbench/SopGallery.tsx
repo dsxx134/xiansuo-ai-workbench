@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router';
-import { ArrowRight, Brain, Copy, Hand, Lock, Play, ShieldAlert, Trash2 } from 'lucide-react';
+import { ArrowRight, Brain, Copy, Hand, Lock, Play, ShieldAlert, Trash2, GitCompare } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ConfirmDelete } from './ConfirmDelete';
@@ -78,6 +78,9 @@ export function SopGalleryGrid({ playbooks, states, stepsOf, onOpen, onFix, onDe
               )}
               <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground" title="记忆与台账建议" asChild>
                 <Link to="/materials" search={{ tab: 'memory', sop: p.id }}><Brain className="size-3.5 text-primary" /></Link>
+              </Button>
+              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground" title="对比和切换版本" asChild>
+                <Link to="/playbooks/$id/versions" params={{ id: p.id }}><GitCompare className="size-3.5 text-primary" />版本</Link>
               </Button>
               <div className="ml-auto">
                 <ConfirmDelete

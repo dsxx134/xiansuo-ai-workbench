@@ -2,29 +2,33 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { ConfirmDelete } from './ConfirmDelete';
 import { DocArea } from './DocArea';
 import { KnowledgeToolbar, KnowledgeTrash } from './KnowledgeActions';
+import { KnowledgeConflicts } from './KnowledgeConflicts';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { getMaterialText, saveMaterialText } from '@/lib/workbench.functions';
 import { useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
-import { Building2, Check, ChevronRight, ExternalLink, FileArchive, FilePlus2, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Pencil, Plus, Sparkles, Trash2, Upload, UserRound, X } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { askDuplicates } from '@/lib/duplicate-ask';
+import { findKnowledgeDuplicates } from '@/lib/knowledge-dedupe.functions';
+import { Building2, Check, ChevronRight, Copy, ExternalLink, FileArchive, FilePlus2, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Pencil, Plus, Sparkles, Trash2, Upload, UserRound, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ImportButton } from '@/components/workbench/ImportButton';
 import { INDEX_DIR, INDEX_NAME, MAX_FILES, UNSORTED, buildTree, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
-import { canUseDirectoryPicker, canWriteIndex, downloadIndex, isEmbeddedFrame, openFromFiles, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
+import { canUseDirectoryPicker, canWriteIndex, isEmbeddedFrame, openFromFiles, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
 import { ZIP_LIMITS_TEXT } from '@/lib/zip-import';
 import { getMaterialRaw, moveKnowledge, settleKnowledge, setWorkspaceName, syncKnowledge } from '@/lib/workbench.functions';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
+import { isFeishuSource } from '@/lib/connectors/connector';
+import { resyncFeishu } from '@/lib/connectors/feishu.functions';
 
 const BUSINESS = '我的业务'; const CLIENTS = '客户资料';
 type IndexRow = { path: string; title: string; category: string };
+// 索引只写回已授权的本地文件夹；写不了就不写，不再塞给人一个下载文件（分类本身已经存在账号里）。
 async function saveIndex(rows: IndexRow[]) {
-  if (canWriteIndex()) {
-    try { await writeIndex(rows); toast.success(`索引已写进工作区的 ${INDEX_DIR}/${INDEX_NAME}`); return; }
-    catch { /* 未授予写入权限或目录只读，退回下载方式 */ }
-  }
-  downloadIndex(rows); toast.info(`当前窗口没有写入权限，索引已下载；请放进工作区的 ${INDEX_DIR} 文件夹里`);
+  if (!canWriteIndex()) return;
+  await writeIndex(rows); toast.success(`索引已写进工作区的 ${INDEX_DIR}/${INDEX_NAME}`);
 }
 const indexRows = (files: Material[], useProposal: boolean): IndexRow[] => files.filter((f) => f.kind === 'knowledge').map((f) => ({ path: f.path, title: f.title, category: (useProposal ? f.proposed_category ?? f.category : f.category) || UNSORTED }));
 
@@ -145,10 +149,10 @@ export function WorkspaceCard() {
           )}
         </div>
       )}
-      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文字文件{opened.skipped ? `，另有 ${opened.skipped} 个文件没有读（图片、Word、PDF、表格软件文件、超过 2 MB、空文件或无法读取的文件）` : ''}。{opened.capped ? `${opened.capped}。` : ''}{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹（若无写入权限则自动改为下载）。' : '当前窗口不能直接写本地文件，固化后索引会以下载的方式给你。'}</p>}
+      {opened && <p className="mt-3 rounded-xl bg-muted p-3 text-xs text-muted-foreground">这次读到 {opened.count} 份文字文件{opened.skipped ? `，另有 ${opened.skipped} 个文件没有读（图片、Word、PDF、表格软件文件、超过 2 MB、空文件或无法读取的文件）` : ''}。{opened.capped ? `${opened.capped}。` : ''}{opened.hadIndex ? '已沿用工作区里的索引。' : '工作区里还没有索引文件。'}{opened.writable ? '固化后会把索引写回这个文件夹。' : '分类会保存在你的账号里，不需要另外保存文件。'}</p>}
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">本地文件夹：最多 {MAX_FILES} 份文字文件，总计不超过 500 MB，单份不超过 2 MB。上传压缩包：{ZIP_LIMITS_TEXT}。压缩包在你的浏览器里解开，只把里面的文字保存到线索 AI 的服务器，压缩包本身不上传。</p>
-      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">只读取并保存文字，不上传文件本身，也不移动或改动本地文件；只会在你确认分类后写入一个索引文件（{INDEX_DIR}/{INDEX_NAME}）。</p>
-      {count > 0 && <Button className="mt-3" size="sm" variant="outline" disabled={!!working} onClick={() => void run('正在保存索引…', () => saveIndex(indexRows(wb.materials, false)))}>保存索引到本地</Button>}
+      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">只读取并保存文字，不上传文件本身，也不移动或改动本地文件；接入的是可写的本地文件夹时，确认分类后只会往里写一个索引文件（{INDEX_DIR}/{INDEX_NAME}）。</p>
+      {count > 0 && canWriteIndex() && <Button className="mt-3" size="sm" variant="outline" disabled={!!working} onClick={() => void run('正在保存索引…', () => saveIndex(indexRows(wb.materials, false)))}>保存索引到本地</Button>}
     </section>
   );
 }
@@ -173,9 +177,12 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
   const tree = withPresets(withFolders(buildTree(wb.materials, categoryOf), wb.kb.folders));
   const categories = [...new Set(files.map(categoryOf))].sort((a, b) => a.localeCompare(b, 'zh'));
   const changed = files.filter((f) => f.proposed_category !== null && f.proposed_category !== (f.category || UNSORTED)).length;
+  const findDups = useServerFn(findKnowledgeDuplicates);
+  // 知识库里的文件一有增减或改动就重新查一遍重复。
+  const dups = useQuery({ queryKey: ['kb-duplicates', wb.userId, files.length, files.reduce((m, f) => (f.updated_at > m ? f.updated_at : m), '')], queryFn: () => findDups({ data: {} }), enabled: !!wb.userId && files.length > 1, staleTime: 60_000 });
   const busy = !!working || wb.assistant.busy;
   const run = async (label: string, work: () => Promise<void>) => { if (busy) return; setWorking(label); try { await work(); } catch (e) { toast.error(e instanceof Error ? e.message : '没有完成，请重试'); } finally { setWorking(''); } };
-  const accept = () => run('正在固化…', async () => { const rows = indexRows(wb.materials, true); await settle({ data: { accept: true } }); await wb.refresh(); toast.success('分类结构已固化'); await saveIndex(rows).catch(() => toast.error('结构已固化，但索引没有写进本地，可以到设置里点“保存索引到本地”')); });
+  const accept = () => run('正在固化…', async () => { const rows = indexRows(wb.materials, true); await settle({ data: { accept: true } }); await wb.refresh(); toast.success('分类结构已固化'); await saveIndex(rows).catch(() => { /* 本地写不进去不打扰：分类已存在账号里 */ }); });
   const discard = () => run('正在放弃…', async () => { await settle({ data: { accept: false } }); await wb.refresh(); });
   const moveTo = (id: string, category: string) => run('正在调整…', async () => { await move({ data: { id, category, proposal: reviewing } }); await wb.refresh(); });
   const actions = (name: string): ReactNode => name === BUSINESS
@@ -188,13 +195,20 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
       {openTrash && !wb.demoMode && <KnowledgeTrash items={wb.trashedMaterials} disabled={busy} />}
       {reviewing ? (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm text-attention-foreground" role="status">
-          <span><span className="font-medium">这是 AI 提的分类方案，还没有生效。</span>{changed ? ` ${changed} 份文件的位置会变。` : ''}不合适的，在右边继续说，或点文件旁的“移到”。</span>
+          <span><span className="font-medium">这是 AI 提的分类方案，还没有生效。</span>{changed ? ` ${changed} 份文件的位置会变。` : ''}不合适的，点文件旁的“移到”自己改。</span>
           <span className="flex gap-2"><Button size="sm" disabled={busy} onClick={() => void accept()}><Check className="size-3.5" />就这么定</Button><Button size="sm" variant="outline" className="bg-card" disabled={busy} onClick={() => void discard()}><X className="size-3.5" />不采用</Button></span>
         </div>
       ) : files.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
           <span>{wb.kb.fixedAt ? `分类于 ${wb.kb.fixedAt.slice(0, 10)} 固化` : `${files.length} 份本地文件还没有整理过分类`}</span>
           <Button size="sm" variant={wb.kb.fixedAt ? 'outline' : 'default'} disabled={busy} onClick={() => void wb.ask('knowledge', '请把全部文件整理成多层分类，优先放进预置分类。')}>{wb.assistant.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}{wb.kb.fixedAt ? '让 AI 重新整理' : '让 AI 整理一遍'}</Button>
+        </div>
+      )}
+      <KnowledgeConflicts />
+      {!!dups.data?.length && !wb.demoMode && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm text-attention-foreground" role="status" data-testid="duplicate-banner">
+          <span><span className="font-medium">发现 {dups.data.length} 组重复的资料。</span>每组已经帮你挑了建议留下的那份，你看一眼再定。</span>
+          <Button size="sm" disabled={busy} onClick={() => void askDuplicates(dups.data ?? []).then(() => dups.refetch())}><Copy className="size-3.5" />看看留哪个</Button>
         </div>
       )}
       <datalist id="kb-categories">{categories.map((c) => <option key={c} value={c} />)}</datalist>
@@ -277,6 +291,15 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
   };
   const [moving, setMoving] = useState(false);
   const [target, setTarget] = useState('');
+  const resync = useServerFn(resyncFeishu); const [syncing, setSyncing] = useState(false);
+  const fromFeishu = isFeishuSource(file.source);
+  const doResync = async () => {
+    setSyncing(true);
+    try {
+      const r = await resync({ data: { id: file.id } });
+      if (r.ok) { await wb.refresh(); toast.success('已更新为飞书里的最新内容'); } else toast.error(`${r.problem.message}，工作台里这一份没有动`);
+    } catch (e) { toast.error(e instanceof Error ? e.message : '没有同步成功'); } finally { setSyncing(false); }
+  };
   const was = file.category || UNSORTED;
   const moved = reviewing && file.proposed_category !== null && file.proposed_category !== was;
   return (
@@ -289,7 +312,7 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
             <DialogContent className="flex max-h-[88vh] max-w-3xl flex-col">
               <DialogHeader>
                 <DialogTitle>{doc.editing ? '编辑知识库文件' : wb.mask(doc.title)}</DialogTitle>
-                <DialogDescription>{file.path ? `${file.source} / ${file.path}。在这里改的只是工作台里的这一份，不会写回你电脑上的文件；重新读取这个文件夹时，以电脑上的为准。` : (file.source || '手动新建')}</DialogDescription>
+                <DialogDescription>{fromFeishu ? '从飞书读来的。在这里改的只是工作台里的这一份，不会写回飞书；点「重新同步」时以飞书里的为准。' : file.path ? `${file.source} / ${file.path}。在这里改的只是工作台里的这一份，不会写回你电脑上的文件；重新读取这个文件夹时，以电脑上的为准。` : (file.source || '手动新建')}</DialogDescription>
               </DialogHeader>
               {doc.editing && (
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -304,11 +327,12 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
               </div>
             </DialogContent>
           </Dialog>}
-          <p className="truncate text-xs text-muted-foreground">{file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
+          <p className="truncate text-xs text-muted-foreground">{fromFeishu ? <><span className="mr-1 rounded bg-primary-soft px-1 text-primary">飞书</span>更新于 {file.updated_at.slice(0, 10)}</> : file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
         </div>
         {!moving && (
           <span className="flex shrink-0 gap-2 text-xs text-muted-foreground">
             {!wb.demoMode && <button type="button" disabled={disabled} aria-label={`编辑 ${file.title}`} className="hover:text-primary" onClick={() => void openDoc(true)}>编辑</button>}
+            {fromFeishu && !wb.demoMode && <button type="button" disabled={disabled || syncing} className="hover:text-primary" onClick={() => void doResync()}>{syncing ? '同步中…' : '重新同步'}</button>}
             <button type="button" disabled={disabled} className="hover:text-primary" onClick={() => { setTarget(''); setMoving(true); }}>移到</button>
             {!reviewing && (
               <ConfirmDelete title={`把「${wb.mask(file.title)}」移入回收站？`} action="移入回收站" trigger={<button type="button" disabled={disabled} className="hover:text-destructive">移除</button>}

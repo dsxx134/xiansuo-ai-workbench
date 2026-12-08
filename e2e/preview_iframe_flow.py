@@ -97,7 +97,7 @@ async def main():
             img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
             (OUT / "quote.txt").write_text("测试报价：客单价 399 元", encoding="utf-8")
             (OUT / "shot.png").write_bytes(base64.b64decode(img_b64))
-            await dec.locator('input[type="file"]').set_input_files([str(OUT / "quote.txt"), str(OUT / "shot.png")])
+            await dec.locator('input[type="file"]').last.set_input_files([str(OUT / "quote.txt"), str(OUT / "shot.png")])
             await expect(dec.get_by_test_id("cited-material")).to_have_count(1)
             await expect(dec.get_by_test_id("attached-image")).to_have_count(1)
             await dec.get_by_role("button", name="按补充重做这一步").click()

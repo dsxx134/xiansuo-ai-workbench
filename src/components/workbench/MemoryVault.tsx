@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { Brain, Inbox, Loader2, Plus, RotateCcw, Search, Sparkles } from "lucide-react";
+import { Brain, FileDiff, Inbox, Loader2, Plus, RotateCcw, Search, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ActiveMemoryCard, DismissedRow, PendingSuggestionCard } from "./MemoryCard";
+import { PairLearner } from "./PairLearner";
 import { aiStream } from "@/lib/ai-stream";
 import { MEMORY_CATEGORIES, type MemoryCategory } from "@/lib/memory-preferences";
 import { PREVIEW_EXTRA_SUGGESTION, PREVIEW_MEMORIES, PREVIEW_SOPS, PREVIEW_WEEKLY_SUMMARY } from "@/lib/mock/memory-preview";
@@ -24,7 +25,7 @@ function loadPreviewMemories(): MemoryItem[] {
   }
 }
 
-export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSopId?: string; onPendingChange?: (count: number) => void }) {
+export function MemoryVault({ initialSopId = "", onPendingChange, conflicts = 0, onConflicts }: { initialSopId?: string; onPendingChange?: (count: number) => void; conflicts?: number; onConflicts?: () => void }) {
   const wb = useWorkbench();
   const previewMode = !wb.userId;
   const [previewItems, setPreviewItems] = useState<MemoryItem[]>(PREVIEW_MEMORIES);
@@ -38,6 +39,7 @@ export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSop
   const [trendSummary, setTrendSummary] = useState<string>(previewMode ? PREVIEW_WEEKLY_SUMMARY : "");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [learning, setLearning] = useState(false);
   const [newCategory, setNewCategory] = useState<MemoryCategory>("表达语气");
   const [newScope, setNewScope] = useState<string>(initialSopId || "global");
   const [newRule, setNewRule] = useState("");
@@ -185,6 +187,7 @@ export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSop
         const entry: MemoryItem = {
           id: `mem-m-${Date.now()}`,
           owner_id: "preview",
+          target: "preference", target_ref: "", task_id: null, remark_id: null, used_in: [], said: "",
           playbook_id: sop?.id ?? null,
           playbook_title: sop?.title ?? "",
           step_id: "",
@@ -239,6 +242,7 @@ export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSop
             <div className="px-3.5"><dt className="text-[11px] text-muted-foreground">生效中</dt><dd className="mt-0.5 text-lg font-semibold text-foreground">{enabledCount}</dd></div>
             <div className="px-3.5"><dt className="text-[11px] text-muted-foreground">待确认</dt><dd className="mt-0.5 text-lg font-semibold text-attention-foreground">{pending.length}</dd></div>
             <div className="px-3.5"><dt className="text-[11px] text-muted-foreground">已写 SOP</dt><dd className="mt-0.5 text-lg font-semibold text-primary">{adoptedCount}</dd></div>
+            <div className="px-3.5"><dt className="text-[11px] text-muted-foreground">资料冲突</dt><dd className="mt-0.5 text-lg font-semibold">{conflicts > 0 && onConflicts ? <button type="button" data-testid="conflict-count" onClick={onConflicts} title="去看哪些资料说法对不上" className="text-attention-foreground underline decoration-dotted underline-offset-4 hover:text-primary">{conflicts}</button> : <span className="text-foreground">{conflicts}</span>}</dd></div>
           </dl>
         </div>
 
@@ -257,13 +261,25 @@ export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSop
             <Button size="sm" disabled={!!summarizing} onClick={() => void runSummary()}>
               {summarizing ? <><Loader2 className="size-3.5 animate-spin" />正在汇总…</> : <><Sparkles className="size-3.5" />汇总本周改稿偏好</>}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setAdding((v) => !v)}>
+            <Button size="sm" variant="outline" onClick={() => { if (previewMode) { wb.askLogin("登录后才能提交原稿和修改稿"); return; } setAdding(false); setLearning((v) => !v); }}>
+              <FileDiff className="size-3.5" />提交原稿和修改稿
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => { setLearning(false); setAdding((v) => !v); }}>
               <Plus className="size-3.5" />手动记一条
             </Button>
           </div>
         </div>
         {summarizing && <p className="mt-2.5 text-xs text-primary" role="status">{summarizing}</p>}
       </section>
+
+      {learning && !previewMode && (
+        <PairLearner
+          sops={sops.map((p) => ({ id: p.id, title: p.title }))}
+          defaultScope={scopeSop !== "all" && scopeSop !== "global" ? scopeSop : "global"}
+          onDone={async (summary) => { if (summary) setTrendSummary(summary); await wb.refresh(); }}
+          onClose={() => setLearning(false)}
+        />
+      )}
 
       {/* 手动记录偏好抽屉 */}
       {adding && (
@@ -309,7 +325,7 @@ export function MemoryVault({ initialSopId = "", onPendingChange }: { initialSop
 
         {trendSummary && (
           <p className="mt-3 rounded-xl border border-attention/25 bg-card/85 px-3.5 py-2.5 text-xs leading-relaxed text-foreground">
-            <span className="mr-1.5 font-semibold text-attention-foreground">本周趋势</span>{trendSummary}
+            <span className="mr-1.5 font-semibold text-attention-foreground">改稿趋势</span>{trendSummary}
           </p>
         )}
 

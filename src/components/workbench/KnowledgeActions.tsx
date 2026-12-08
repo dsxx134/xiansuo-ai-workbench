@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { FilePlus2, FolderPlus, Loader2, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, FilePlus2, FolderPlus, Loader2, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { ConfirmDelete } from './ConfirmDelete';
+import { FeishuImport, useFeishuState } from './FeishuImport';
 import { UNSORTED, cleanCategory } from '@/lib/knowledge';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
 
@@ -21,6 +22,8 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
   const [suggesting, setSuggesting] = useState(false);
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   const [saving, setSaving] = useState(false);
+  const [feishuOpen, setFeishuOpen] = useState(false);
+  const feishu = useFeishuState(!!wb.userId);
 
   useEffect(() => {
     if (prefillCategory === undefined || prefillCategory === null) return;
@@ -67,6 +70,8 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
         <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
           <FolderPlus className="size-3.5" />新建文件夹
         </Button>
+        {feishu.data?.available && <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setFeishuOpen(true)} data-testid="feishu-open"><BookOpen className="size-3.5" />从飞书读取</Button>}
+        {feishuOpen && <FeishuImport open onOpenChange={setFeishuOpen} />}
         <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled} onClick={onToggleTrash} className="ml-auto">
           <Trash2 className="size-3.5" />回收站{wb.trashedMaterials.length > 0 ? `（${wb.trashedMaterials.length}）` : ''}
         </Button>

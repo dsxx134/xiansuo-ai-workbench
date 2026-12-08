@@ -3,13 +3,15 @@ import { BookCheck, Check, ChevronDown, ChevronUp, FileDiff, Pause, PenLine, Pla
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { ConfirmDelete } from "./ConfirmDelete";
-import { MEMORY_CATEGORIES, parseEvidence, type MemoryCategory, type MemoryEvidenceItem } from "@/lib/memory-preferences";
+import { UsedIn } from "./TuningCard";
+import { MEMORY_CATEGORIES, fromPastedPair, parseEvidence, type MemoryCategory, type MemoryEvidenceItem } from "@/lib/memory-preferences";
 import type { MemoryItem } from "@/lib/workbench-store";
 
 const SOURCE_LABEL: Record<MemoryEvidenceItem["sourceType"], string> = {
   result_edit: "成果卡改稿",
   decision_note: "补充意见",
   ledger_file: "改稿台账",
+  pasted_pair: "你提交的改稿",
 };
 
 export const CATEGORY_STYLE: Record<string, string> = {
@@ -43,7 +45,7 @@ function EvidenceTrail({ items, defaultOpen = false }: { items: MemoryEvidenceIt
               {ev.before && ev.after ? (
                 <div className="mt-2 grid gap-2 sm:grid-cols-2">
                   <div className="rounded-lg border border-border/70 bg-muted/60 p-2.5">
-                    <span className="block text-[11px] font-medium text-muted-foreground">AI 原稿</span>
+                    <span className="block text-[11px] font-medium text-muted-foreground">{ev.sourceType === "pasted_pair" ? "原稿" : "AI 原稿"}</span>
                     <p className="mt-1 whitespace-pre-wrap leading-relaxed text-muted-foreground">{ev.before}</p>
                   </div>
                   <div className="rounded-lg border border-success/35 bg-success-soft/60 p-2.5">
@@ -92,7 +94,7 @@ export function PendingSuggestionCard({
             {item.playbook_title ? `${item.playbook_title}${item.step_title ? ` · ${item.step_title}` : ""}` : "通用偏好"}
           </span>
           <span className={`rounded-full px-2.5 py-0.5 font-medium ${repeated ? "bg-attention-soft text-attention-foreground" : "bg-muted text-muted-foreground"}`}>
-            {repeated ? `本周重复 ${item.evidence_count} 次` : "出现 1 次 · 仅供参考"}
+            {fromPastedPair(evidence) ? `来自你提交的改稿 · ${item.evidence_count} 组` : repeated ? `本周重复 ${item.evidence_count} 次` : "出现 1 次 · 仅供参考"}
           </span>
         </div>
         {!editing && (
@@ -201,6 +203,7 @@ export function ActiveMemoryCard({
       ) : (
         <>
           <p className="mt-3 flex-1 text-sm font-medium leading-relaxed text-foreground">{item.rule}</p>
+          <p className="mt-1 text-xs text-muted-foreground"><UsedIn m={item} /></p>
           {item.rationale && <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{item.rationale}</p>}
         </>
       )}
@@ -210,7 +213,7 @@ export function ActiveMemoryCard({
       <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1">
           {item.source === "ai_weekly" && <Sparkles className="size-3 text-primary" />}
-          {item.source === "ai_weekly" ? `AI 周汇总 · ${item.evidence_count} 次` : "手动记录"}
+          {item.source !== "ai_weekly" ? "手动记录" : fromPastedPair(evidence) ? `从你提交的改稿提炼 · ${item.evidence_count} 组` : `AI 周汇总 · ${item.evidence_count} 次`}
           {date && ` · ${date}`}
         </span>
         <div className="flex items-center gap-1">

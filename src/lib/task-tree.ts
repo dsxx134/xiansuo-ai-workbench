@@ -79,3 +79,50 @@ export function groupNested<T extends TreeTask>(tasks: T[], dims: View[], desc: 
   if (!dim) return [];
   return groupOrdered(tasks, dim, desc.includes(dim)).map((g) => ({ ...g, dim, children: groupNested(g.tasks, rest, desc) }));
 }
+
+// 任务清单默认只回答一个问题：现在轮到谁。等我确认、等我决定、停住的都算“等我处理”。
+export type Turn = 'mine' | 'ai' | 'done';
+export const TURNS: Turn[] = ['mine', 'ai', 'done'];
+export const TURN_LABEL: Record<Turn, string> = { mine: '等我处理', ai: 'AI 在做', done: '已完成' };
+export const turnOf = (stage: Stage): Turn => (stage === 'done' ? 'done' : stage === 'running' ? 'ai' : 'mine');
+// 每一段里最近变动的排前面；一件任务只出现在一段里。
+export function groupByTurn<T extends { stage: Stage; updatedAt: string }>(tasks: T[]): Record<Turn, T[]> {
+  const out: Record<Turn, T[]> = { mine: [], ai: [], done: [] };
+  for (const t of [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) out[turnOf(t.stage)].push(t);
+  return out;
+}
+
+// 任务清单的几种看法：list = 默认清单（现在轮到谁）；tree = 任务树（可整理）；gallery = 画册；table = 表格。
+// 分组和每层的正倒序对后三种都生效；表格另外可以点列头排序（只在各组内部排）。
+export const MODES = ['gallery', 'table'] as const;
+export type Mode = (typeof MODES)[number];
+export const parseMode = (v: unknown): Mode | undefined => MODES.find((m) => m === v);
+// 把一层套一层的分组摊平成“最里面一层”的小组，带上一路的组名，画册和表格按它一段一段排。
+export function flattenGroups<T>(groups: NestedGroup<T>[], path: string[] = []): { key: string; path: string[]; tasks: T[] }[] {
+  return groups.flatMap((g) => { const here = [...path, g.label]; return g.children.length ? flattenGroups(g.children, here) : [{ key: here.join(' / '), path: here, tasks: g.tasks }]; });
+}
+export const TABLE_COLS = ['title', 'project', 'stage', 'priority', 'horizon', 'updated'] as const;
+export type TableCol = (typeof TABLE_COLS)[number];
+export const TABLE_COL_LABEL: Record<TableCol, string> = { title: '名称', project: '项目', stage: '状态', priority: '优先级', horizon: '长短期', updated: '更新时间' };
+export const parseCol = (v: unknown): TableCol | undefined => TABLE_COLS.find((c) => c === v);
+// 点列头排序：正序是“名称/项目按字、状态按轮到谁在前、优先级高在前、短期在前、更新时间旧在前”；未归类的项目永远排最后。
+export function sortRows<T extends TreeTask & { title: string }>(tasks: T[], col: TableCol, desc: boolean): T[] {
+  const cmp: Record<TableCol, (a: T, b: T) => number> = {
+    title: (a, b) => a.title.localeCompare(b.title, 'zh'),
+    project: (a, b) => a.project.localeCompare(b.project, 'zh'),
+    stage: (a, b) => RANK[a.stage] - RANK[b.stage],
+    priority: (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority),
+    horizon: (a, b) => HORIZONS.indexOf(a.horizon) - HORIZONS.indexOf(b.horizon),
+    updated: (a, b) => a.updatedAt.localeCompare(b.updatedAt),
+  };
+  const sorted = [...tasks].sort((a, b) => (desc ? -1 : 1) * cmp[col](a, b) || b.updatedAt.localeCompare(a.updatedAt));
+  return col === 'project' ? [...sorted.filter((t) => t.project), ...sorted.filter((t) => !t.project)] : sorted;
+}
+
+// AI 在任务清单里提的“新建 / 删除”方案：只是清单，机主逐项点了才做。删除只认清单里真有的任务，同一件不重复。
+export const TASK_NEW_LIMIT = 3; export const TASK_DELETE_LIMIT = 20;
+export function settleTaskProposal(out: { task_new: string[]; task_delete: number[] }, ids: string[]): { create: string[]; remove: string[] } {
+  const create = [...new Set(out.task_new.map((x) => x.trim().slice(0, 2000)).filter((x) => x.length >= 4))].slice(0, TASK_NEW_LIMIT);
+  const remove = [...new Set(out.task_delete.flatMap((n) => { const id = Number.isInteger(n) ? ids[n - 1] : undefined; return id ? [id] : []; }))].slice(0, TASK_DELETE_LIMIT);
+  return { create, remove };
+}

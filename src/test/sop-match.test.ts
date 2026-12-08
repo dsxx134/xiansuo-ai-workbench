@@ -43,6 +43,15 @@ describe('AI 说要增改步骤，就必须真的写进步骤', () => {
     expect(r.why).toContain('实际改动：新加「梳理卖点」');
     expect(r.why).not.toContain('改了');
   });
+  it('能匹配机主自己的 SOP 就原样用：这一步不改出新版，也不展示提增改的说法', () => {
+    const pick = { playbook: own.id, adapt: true, sop_why: '要在最前面补一步梳理卖点', steps: [step('梳理卖点'), ...shown] };
+    expect(checkPick(pick, all, { keepOwn: true })).toEqual({});
+    expect(checkPick({ ...pick, steps: [] }, all, { keepOwn: true })).toEqual({});
+    expect(settleSop(pick, all, { keepOwn: true })).toMatchObject({ adapted: false, steps: [], why: '', mismatch: false });
+    expect(settleSop({ playbook: own.id, adapt: false, sop_why: '完全贴合每天写朋友圈这件事', steps: [] }, all, { keepOwn: true }).why).toBe('完全贴合每天写朋友圈这件事');
+    // 参考草稿不是机主自己的，仍然可以在上面增改
+    expect(settleSop({ ...pick, playbook: ref.id }, all, { keepOwn: true }).adapted).toBe(true);
+  });
   it('参考草稿上的增改同样生效', () => {
     const r = settleSop({ playbook: ref.id, adapt: true, sop_why: '补一步梳理卖点', steps: [step('梳理卖点'), ...shown] }, all);
     expect(r.adapted).toBe(true); expect(r.chosen?.uuid).toBeNull(); expect(r.steps).toHaveLength(4);

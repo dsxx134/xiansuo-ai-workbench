@@ -10,6 +10,14 @@
 @import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
+/* 任务页：只有旁边没开 AI 对话栏、而且这块区域够宽时，“需要你决定”才并排成一列（全屏最多三列）。 */
+@custom-variant split {
+  [data-assistant="closed"] & {
+    @container (min-width: 860px) {
+      @slot;
+    }
+  }
+}
 
 /*
  * Design system definition.

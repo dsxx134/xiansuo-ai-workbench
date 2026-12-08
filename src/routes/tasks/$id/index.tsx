@@ -1,16 +1,28 @@
+import { SourceBadge } from "@/components/workbench/SourceBadge";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { DocArea, PlaceholderText } from "@/components/workbench/DocArea";
 import { plainText } from "@/lib/doc-text";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
-import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, Circle, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MaterialPicker } from "@/components/workbench/MaterialPicker";
+import { HumanStepView } from "@/components/workbench/HumanStepView";
+import { ItemImages } from "@/components/workbench/ItemImages";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { HUMAN_TEXT, deliverableOf, isHumanKind } from "@/lib/human-step";
+import { TaskConfirm } from "@/components/workbench/TaskConfirm";
 import { ReviewPanel } from "@/components/workbench/ReviewPanel";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
+import { TuningCard } from "@/components/workbench/TuningCard";
+import { TaskDock, useTaskChat } from "@/components/workbench/TaskDock";
+import { ATTACHED_ONLY, answerKey, answerRemarks, composeAnswers, prefill, questionCount, type QuestionGroup } from "@/lib/answers";
+import type { RemarkInput } from "@/lib/remark-graph";
+import { draftId } from "@/lib/drafts";
+import { useDraft } from "@/hooks/use-draft";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { aiStream } from "@/lib/ai-stream";
 import { placeholders, type ImageRef, type OutputItem, type StepOutput } from "@/lib/workbench-engine";
@@ -37,25 +49,60 @@ function TaskPage() {
   const t = wb.task;
   const savePlaybook = useServerFn(changePlaybook);
   const [saved, setSaved] = useState(false);
+  const [viewStep, setViewStep] = useState<string | null>(null);
+  const [review, setReview] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
+  const [learned, setLearned] = useState<{ n: number; text: string } | null>(null);
+  // 流里出现新东西（新产出、新的待决定、换了一步）时，滚到“现在”这一段的开头，不用自己往下找。
+  const flowKey = `${t.status}|${t.steps.find((s) => s.status === "doing")?.id ?? ""}|${t.outputs.length}|${t.decisions.filter((d) => !d.resolved).length}`;
+  // 记住上一次停在第几步，用来决定切换动画的方向。
+  const nowAt = t.steps.findIndex((x) => x.status !== "done");
+  const lastAt = useRef(nowAt); const stepDir = useRef(1);
+  if (lastAt.current !== nowAt) { stepDir.current = nowAt >= 0 && lastAt.current >= 0 && nowAt < lastAt.current ? -1 : 1; lastAt.current = nowAt; }
+  const firstKey = useRef(true);
+  useEffect(() => {
+    if (firstKey.current) { firstKey.current = false; return; }
+    document.getElementById("flow-now")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [flowKey]);
 
-  if (!wb.hasTask || t.status === "confirming") {
+  const chat = useTaskChat(id, { attach: (text, ids, images) => wb.act({ type: "attach", ids, note: text, ...(images.length ? { images } : {}) }), follow: t.status !== "done" });
+
+  if (!wb.hasTask) {
     return (
       <div className="mx-auto max-w-xl px-8 py-24 text-center">
-        <p className="text-muted-foreground">{wb.hasTask ? "这件事还在等你确认 AI 的理解。" : "没找到这件事。"}</p>
-        <Button asChild className="mt-4">{wb.hasTask ? <Link to="/tasks/$id/confirm" params={{ id }}>去确认</Link> : <Link to="/">回首页</Link>}</Button>
+        <p className="text-muted-foreground">没找到这件事。</p>
+        <Button asChild className="mt-4"><Link to="/">回首页</Link></Button>
       </div>
     );
   }
+  // 第 0 步：对齐理解。和后面每一步同一个页面、同一个长相。
+  if (t.status === "confirming") return <TaskConfirm id={id} />;
 
   const doing = t.steps.find((s) => s.status === "doing");
   const next = t.steps.find((s) => s.status === "todo");
-  const pending = t.decisions.filter((d) => !d.resolved);
+  const open = t.decisions.filter((d) => !d.resolved);
+  // 轮到机主本人去做的步骤（发布、联系、花钱）：页面只给成品和一个说清楚的按钮。
+  const humanDecision = t.status === "waiting" && doing && isHumanKind(doing.kind) ? open.find((d) => d.id === `confirm-${doing.id}`) : undefined;
+  const human = humanDecision && doing && isHumanKind(doing.kind) ? { step: doing, kind: doing.kind, decision: humanDecision, deliverable: deliverableOf(t.steps, t.outputs, doing.id) } : null;
+  const pending = human ? open.filter((d) => d.id !== human.decision.id) : open;
+  const at = t.steps.findIndex((s) => s.status === "doing");
+  const stepNo = at >= 0 ? at + 1 : Math.min(t.steps.length, t.steps.filter((s) => s.status === "done").length + 1);
+  // 流里只摊开“现在要看的”产出（正在等你看的这一步、先占位还没确认的）；已经确认过的前面几步收成一行一行，点开在右边单独看。
+  const withOutput = t.steps.flatMap((step) => { const output = t.outputs.find((o) => o.stepId === step.id); return output ? [{ step, output }] : []; });
+  const past = withOutput.filter(({ step, output }) => !!human || (step.status === "done" && !output.held));
+  const inline = new Set(withOutput.filter((x) => !past.includes(x)).map((x) => x.step.id));
+  const viewAt = past.findIndex((x) => x.step.id === viewStep);
+  const viewing = past[viewAt];
+  const goToStep = (stepId: string) => { setStepsOpen(false); if (inline.has(stepId)) document.getElementById(`out-${stepId}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); else setViewStep(stepId); };
+  const progress = t.status === "done" ? `${t.steps.length} 步都做完了` : `第 ${stepNo} 步，共 ${t.steps.length} 步${doing ? `：${doing.title}` : ""}`;
   const generating = wb.ai.active && !!doing && !t.outputs.some((o) => o.stepId === doing.id);
   const headline = t.status === "done" ? "全部完成，成果已挂在任务清单里这件事下面"
-    : t.status === "waiting" ? "AI 停下来了，等你做一个决定"
+    : human ? `轮到你了：${human.step.title}`
+    : t.status === "waiting" ? (pending[0]?.title ?? "等你看一眼再继续")
     : t.error ? "这一步没有完成，已停住"
     : t.paused ? "已暂停" : `正在${doing?.title ?? "准备下一步"}`;
   const title = wb.tasks.find((x) => x.id === id)?.title ?? "";
+  const sopLive = !!t.playbookId && wb.playbooks.some((p) => p.id === t.playbookId);
   const keepAsPlaybook = async () => {
     try {
       await savePlaybook({ data: { title: (t.playbookTitle || wb.tasks.find((x) => x.id === id)?.title || "新的SOP").slice(0, 120), steps: t.steps.map(({ status: _status, ...s }) => s), note: "从一件做完的事存下来，待审定" } });
@@ -63,59 +110,183 @@ function TaskPage() {
     } catch (e) { toast.error(e instanceof Error ? e.message : "没有保存成功"); }
   };
 
-  return (
-    <div className="grid min-h-[calc(100vh-3rem)] grid-cols-1 content-start xl:grid-cols-[230px_minmax(0,1fr)] min-[1700px]:grid-cols-[230px_minmax(0,1fr)_300px]">
-      {/* 窄的时候“需要你决定”排在成果上面：每屏最显眼的永远是下一步。 */}
-      <aside className="order-1 border-border px-6 py-6 xl:row-span-2 xl:border-r xl:py-8 min-[1700px]:row-span-1">
-        <Link to="/tasks" className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
-        <ConfirmDelete title={`删除「${wb.mask(title)}」？`} trigger={<button type="button" title="删除这件任务" aria-label="删除这件任务" className="mb-4 ml-2 inline-flex items-center rounded-full border border-border bg-card p-1.5 text-muted-foreground transition-colors hover:border-destructive hover:text-destructive"><Trash2 className="size-3.5" /></button>}
-          onConfirm={async () => { const ok = await wb.removeTasks([id], false); if (ok) { toast.success("已删除这件任务"); void navigate({ to: "/tasks" }); } return ok; }}>
-          <p>会一起删掉：这件任务的步骤进度、过程记录和名下的 {wb.results.filter((r) => r.taskId === id).length} 份成果。删除后不能恢复。</p>
-          <p>会保留：所用的 SOP、知识库里的资料和已归档的产出文件（要一起删请到任务清单里删）。</p>
-          {wb.ai.active && <p className="text-attention-foreground">AI 正在做，没做完的那份结果会作废。</p>}
-        </ConfirmDelete>
-        <h1 className="text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
-        {t.sample ? <p className="mt-2 text-xs text-muted-foreground">示例演示 · 不调用 AI</p> : (
-          <div className="mt-3 rounded-xl border border-border bg-card p-3 text-xs" data-testid="task-sop">
-            <p className="flex items-center gap-1.5 text-muted-foreground"><BookOpen className="size-3.5 text-primary" />按这套 SOP 在做</p>
-            <p className="mt-1 text-sm font-medium text-foreground">{t.playbookTitle || "还没有定成 SOP"}</p>
-            {t.playbookId && <p className="mt-0.5 text-muted-foreground">第 {t.playbookVersion} 版 · {!wb.playbooks.some((p) => p.id === t.playbookId) ? "这套 SOP 已删除" : wb.playbooks.find((p) => p.id === t.playbookId)?.status === "fixed" ? "已固化" : "试跑中"}</p>}
-            {t.playbookId && wb.playbooks.some((p) => p.id === t.playbookId) && <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: title || "这件事", confirm: false })} className="mt-2 inline-flex items-center gap-1 font-medium text-primary"><Pencil className="size-3" />调整这套 SOP</Link>}
-          </div>
+  const stepOfDecision = (d: (typeof pending)[number]) => t.steps.find((s) => d.id === `confirm-${s.id}` || d.id === `input-${s.id}`)?.id;
+  const canChat = !t.sample && !!wb.userId;
+  // 每一步确认后，AI 主动过一遍你在这一步里说的话，看有没有值得沉淀的；有就多一行提示，不打断流程。失败不重试，原话照留。
+  const afterConfirm = (stepId: string) => {
+    void aiStream("/api/tune", { mode: "step", taskId: id, stepId }, {}).then(async (r) => {
+      const n = (r as { created?: unknown[] }).created?.length ?? 0;
+      if (n) { await wb.refresh(); setLearned({ n, text: (r as { reply?: string }).reply ?? "" }); }
+    }).catch(() => undefined);
+  };
+  // 回答就在卡片上：AI 的问题分点列出（这一步的 + 前面几步先占位留下的），各有一个回答框。
+  const decisionBox = (d: (typeof pending)[number]) => {
+    const step = t.steps.find((s) => `confirm-${s.id}` === d.id);
+    const out = step ? t.outputs.find((o) => o.stepId === step.id) : undefined;
+    const gapCount = (out ? placeholders(out.content) : 0) + t.outputs.filter((o) => o.held && o.stepId !== step?.id).reduce((n, o) => n + placeholders(o.content), 0);
+    const hasGaps = gapCount > 0 || (!!out && out.questions.length > 0);
+    const groups: QuestionGroup[] = step ? [
+      ...(out?.questions.length ? [{ from: "", questions: out.questions, settled: out.settled, stepId: step.id }] : []),
+      ...t.outputs.filter((o) => o.held && o.stepId !== step.id && o.questions.length).map((o) => ({ from: t.steps.find((x) => x.id === o.stepId)?.title ?? o.title, questions: o.questions, settled: o.settled, stepId: o.stepId })),
+    ] : [];
+    const sid = stepOfDecision(d) ?? "";
+    return { groups, box: d.kind === "input" ? <InputBox taskId={id} decisionId={d.id} stepId={sid} asked={d.context} /> : <DecideBox taskId={id} decisionId={d.id} stepId={sid} label={d.options[0]?.label ?? "确认"} option={d.options[0]?.id ?? "confirm"} redoStep={step && !t.sample && out ? step.id : null} hasGaps={hasGaps} gapCount={gapCount} groups={groups} {...(canChat ? { onConfirmed: afterConfirm } : {})} /> };
+  };
+  // 决定卡排在它对应的产出后面，输入和按钮都在卡片里。问题已经分点列出时，说明只留最后一句怎么做。
+  const decisionCard = (d: (typeof pending)[number]) => {
+    const { groups, box } = decisionBox(d);
+    const context = groups.length ? (d.context.split("\n\n").at(-1) ?? "") : d.context;
+    return (
+      <div key={d.id} id={d.id === pending[0]?.id ? "decide-card" : undefined} className="scroll-mt-4 rounded-2xl border border-attention/50 bg-attention-soft p-4" data-testid="decision-card">
+        <p className="text-xs font-medium text-attention-foreground">需要你决定</p>
+        <p className="mt-1 font-medium">{d.title}</p>
+        {context && <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-attention-foreground">{wb.mask(context)}</p>}
+        {box}
+      </div>
+    );
+  };
+
+  const loose = pending.filter((d) => { const sid = stepOfDecision(d); return !sid || !(inline.has(sid) || d.id === `input-${sid}`); });
+
+  const flowCards = (
+        <div className="mt-5 space-y-5">
+          {t.steps.map((s) => {
+            const o = t.outputs.find((x) => x.stepId === s.id);
+            const mine = pending.filter((d) => !loose.includes(d) && stepOfDecision(d) === s.id);
+            if (o && !inline.has(s.id)) return mine.length ? <div key={s.id} className="space-y-5">{mine.map(decisionCard)}</div> : null;
+            if (o) return <div key={s.id} id={`out-${s.id}`} className="scroll-mt-16 space-y-5"><OutputCard output={o} stepTitle={s.title} kind={s.output} path={s.outputPath} done={s.status === "done" && !o.held} sample={t.sample} />{mine.map(decisionCard)}</div>;
+            if (generating && doing?.id === s.id) return (
+              <div key={s.id} className="rounded-xl border border-primary/40 bg-card p-5" role="status">
+                <p className="flex items-center gap-2 text-sm font-medium text-primary"><Loader2 className="size-4 animate-spin" />{wb.ai.status || `正在${s.title}…`}</p>
+                {wb.ai.text && <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">{wb.mask(wb.ai.text)}</p>}
+              </div>
+            );
+            return mine.length ? <div key={s.id} className="space-y-5">{mine.map(decisionCard)}</div> : null;
+          })}
+          {loose.map(decisionCard)}
+          {!withOutput.length && !generating && !pending.length && t.status !== "done" && <p className="text-sm text-muted-foreground">每一步做完，成果会出现在这里。</p>}
+        </div>
+  );
+
+  // 步骤清单贴在底部输入框上沿：平时一行进度，点开向上展开。
+  const stepsList = (
+        <>
+        {!t.sample && (
+          <p className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" data-testid="task-sop">
+            <BookOpen className="size-3.5 text-primary" />
+            <span>按「{t.playbookTitle || "还没有定成 SOP"}」在做{t.playbookId ? ` · 第 ${t.playbookVersion} 版 · ${!sopLive ? "这套 SOP 已删除" : wb.playbooks.find((p) => p.id === t.playbookId)?.status === "fixed" ? "已固化" : "试跑中"}` : ""}</span>
+            {sopLive && <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: title || "这件事", confirm: false })} className="inline-flex items-center gap-1 font-medium text-primary"><Pencil className="size-3" />调整这套 SOP</Link>}
+          </p>
         )}
-        <ol className="mt-8 space-y-5">
+        <ol className="space-y-3" aria-label={progress} data-testid="steps-list">
+          <li className="flex gap-3">
+            <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+            <div className="min-w-0">
+              <button type="button" title="点开看当时的理解" onClick={() => { setStepsOpen(false); setReview(true); }} className="text-left text-sm font-medium underline-offset-4 hover:text-primary hover:underline">对齐理解</button>
+              <p className="text-xs text-muted-foreground">已对齐</p>
+            </div>
+          </li>
           {t.steps.map((s) => (
             <li key={s.id} className="flex gap-3">
               {s.status === "done" ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
                 : s.status === "doing" ? (t.status === "waiting" || t.error ? <AlertCircle className="mt-0.5 size-4 shrink-0 text-attention" /> : <Loader2 className={`mt-0.5 size-4 shrink-0 text-primary ${t.paused ? "" : "animate-spin"}`} />)
                 : <Circle className="mt-0.5 size-4 shrink-0 text-border" />}
               <div className="min-w-0">
-                <p className={`text-sm ${s.status === "todo" ? "text-muted-foreground" : "font-medium"}`}>{s.title}</p>
+                {t.outputs.some((o) => o.stepId === s.id)
+                  ? <button type="button" title="看这一步的产出" onClick={() => goToStep(s.id)} className="text-left text-sm font-medium underline-offset-4 hover:text-primary hover:underline">{s.title}</button>
+                  : <p className={`text-sm ${s.status === "todo" ? "text-muted-foreground" : "font-medium"}`}>{s.title}</p>}
                 <p className="text-xs text-muted-foreground">{s.status === "done" ? (t.outputs.some((o) => o.stepId === s.id && o.held) ? "已做，有待补充" : "已完成") : s.status === "doing" ? (t.status === "waiting" ? "等你确认" : "正在做") : "接下来"}</p>
               </div>
             </li>
           ))}
         </ol>
-        <div className="mt-8 border-t border-border pt-4">
-          <button type="button" onClick={() => wb.showPanel("process")} className="flex w-full items-start gap-2 rounded-xl p-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted">
-            <Activity className="mt-0.5 size-3.5 shrink-0 text-primary" />
-            <span className="min-w-0"><span className="block font-medium text-foreground">看 AI 的工作过程</span><span className="line-clamp-2">{t.activity[0]?.text ?? "还没有开始"}</span></span>
-          </button>
-        </div>
-      </aside>
+        </>
+  );
+  const extras = (
+    <>
+        {!t.sample && wb.userId && (
+          <div className="mt-8 border-t border-border pt-5">
+            <h2 className="text-sm font-medium">这件事用到的资料</h2>
+            <p className="mb-3 mt-1 text-xs text-muted-foreground">{t.status === "done" ? "这件事已经做完。" : "已挂载到整件事的资料都在这里；上面补充意见时也可以直接引用知识库或附图片。"}</p>
+            <MaterialPicker selected={t.materialIds} disabled={wb.busy || t.status === "done"} onAdd={(ids) => wb.act({ type: "attach", ids, note: "" })} />
+          </div>
+        )}
+        {t.decisions.some((d) => d.resolved) && (
+          <div className="mt-8">
+            <p className="mb-2 text-xs font-medium text-muted-foreground">你已决定</p>
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {t.decisions.filter((d) => d.resolved).map((d) => <li key={d.id} className="flex gap-1.5"><Check className="size-3.5 shrink-0 text-success" />{d.title}</li>)}
+            </ul>
+          </div>
+        )}
+    </>
+  );
+  // 回到上一步：上一步有成果、AI 没在做时才行；现在这一步已经写了东西的话先问一句。
+  const prevStep = t.steps[(at >= 0 ? at : t.steps.length) - 1];
+  const canBack = !wb.ai.active && (t.status === "running" || t.status === "waiting") && !!prevStep && t.outputs.some((o) => o.stepId === prevStep.id);
+  const lose = !!doing && t.outputs.some((o) => o.stepId === doing.id);
+  const slide = stepDir.current < 0 ? "slide-in-from-left-10" : "slide-in-from-right-10";
+  // 到了可以发布（轮到你去发）或已经做完，就是默认通过了：这时把这一轮的调优摆出来。
+  const tuneReady = canChat && (!!human || t.status === "done" || wb.memories.some((m) => m.task_id === id && m.status !== "dismissed"));
 
-      <section className="order-3 min-w-0 px-6 py-6 md:px-10 min-[1700px]:order-2 min-[1700px]:py-8">
-        <div className="flex items-center justify-between gap-4">
+  return (
+    <div className="@container flex min-h-[calc(100vh-2.75rem)] flex-col">
+    {/* 一件事就是一条从上往下的流：做完的步骤一行一行，现在这一步摊开，要你决定的卡紧跟在产出后面；
+        底部固定输入框，步骤清单折在输入框上沿。全屏只有导航和这条流两列。 */}
+      <section data-testid="task-flow" className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 md:px-8">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
+          <ConfirmDelete title={`删除「${wb.mask(title)}」？`} trigger={<button type="button" title="删除这件任务" aria-label="删除这件任务" className="inline-flex items-center rounded-full border border-border bg-card p-1.5 text-muted-foreground transition-colors hover:border-destructive hover:text-destructive"><Trash2 className="size-3.5" /></button>}
+            onConfirm={async () => { const ok = await wb.removeTasks([id], false); if (ok) { toast.success("已删除这件任务"); void navigate({ to: "/tasks" }); } return ok; }}>
+            <p>会一起删掉：这件任务的步骤进度、过程记录和名下的 {wb.results.filter((r) => r.taskId === id).length} 份成果。删除后不能恢复。</p>
+            <p>会保留：所用的 SOP、知识库里的资料和已归档的产出文件（要一起删请到任务清单里删）。</p>
+            {wb.ai.active && <p className="text-attention-foreground">AI 正在做，没做完的那份结果会作废。</p>}
+          </ConfirmDelete>
+        </div>
+        <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
+        {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
+
+        {/* 换步骤像切卡片：往前从右边滑进来，回到上一步从左边滑进来。 */}
+        <div key={doing?.id ?? t.status} className={`animate-in fade-in duration-300 ${slide}`}>
+        <div id="flow-now" className="mt-6 flex scroll-mt-4 items-start justify-between gap-4">
           <div className="min-w-0">
             <p className="text-xs text-muted-foreground">现在</p>
-            <h2 className="truncate text-2xl font-semibold tracking-tight" aria-live="polite">{headline}</h2>
-            {next && t.status !== "done" && <p className="mt-1 text-sm text-muted-foreground">下一步：{next.title}</p>}
+            <h2 className="text-xl font-semibold tracking-tight" aria-live="polite">{headline}</h2>
+            {human ? <p className="mt-1 text-sm text-muted-foreground">{HUMAN_TEXT[human.kind].lead}</p> : null}
+            {next && t.status !== "done" && <p className="mt-1 text-sm text-muted-foreground">{human ? "之后" : "下一步"}：{next.title}</p>}
           </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {canBack && (lose
+            ? <ConfirmDelete title={`回到上一步「${prevStep?.title ?? ""}」？`} action="回到上一步" trigger={<Button variant="outline" size="sm" disabled={wb.busy} data-testid="step-back"><ChevronLeft className="size-4" />回到上一步</Button>} onConfirm={async () => wb.act({ type: "back" })}>
+                <p>会作废：现在这一步「{doing?.title}」已经写出来的内容，之后会重新做。</p>
+                <p>会保留：上一步的成果（重新摆出来给你改、重做或再确认）、更前面的步骤、你补充过的意见和资料。</p>
+              </ConfirmDelete>
+            : <Button variant="outline" size="sm" disabled={wb.busy} data-testid="step-back" onClick={() => void wb.act({ type: "back" })}><ChevronLeft className="size-4" />回到上一步</Button>)}
           {t.status === "running" && !wb.ai.active && (
             <Button variant="outline" size="sm" disabled={wb.busy} onClick={() => void wb.act({ type: t.paused ? "resume" : "pause" })}>{t.paused ? <><Play className="size-4" />继续</> : <><Pause className="size-4" />暂停</>}</Button>
           )}
           {t.status === "done" && <Button asChild><Link to="/tasks">回任务清单看成果</Link></Button>}
+          </div>
         </div>
+
+        {learned && (
+          <div className="mt-4 flex items-center gap-2 rounded-xl border border-primary/30 bg-primary-soft px-3 py-2 text-sm" data-testid="learned-row" role="status">
+            <Sparkles className="size-4 shrink-0 text-primary" />
+            <p className="min-w-0 flex-1 truncate" title={learned.text}>上一步你说的话里，AI 建议记下 {learned.n} 条，等你确认{learned.text ? `：${learned.text}` : ""}</p>
+            <button type="button" className="shrink-0 text-xs font-medium text-primary underline-offset-4 hover:underline" onClick={() => document.getElementById("task-tuning")?.scrollIntoView({ behavior: "smooth", block: "start" })}>看一下</button>
+            <button type="button" aria-label="收起这条提示" className="shrink-0 text-xs text-muted-foreground hover:text-foreground" onClick={() => setLearned(null)}>知道了</button>
+          </div>
+        )}
+
+        {/* AI 的处理细节收在这里：点开看它一步步做了什么。 */}
+        {t.activity.length > 0 && t.status !== "done" && (
+          <details className="mt-4 rounded-xl border border-border bg-card/60 px-4 py-2.5" data-testid="process-fold">
+            <summary className="cursor-pointer text-sm text-muted-foreground"><Activity className="mr-1.5 inline size-3.5 text-primary" />AI 的处理细节 · {wb.mask(t.activity[0]?.text ?? "")}</summary>
+            <ol className="mt-3 max-h-56 space-y-1.5 overflow-y-auto text-xs text-muted-foreground">
+              {t.activity.slice(0, 30).map((a) => <li key={a.id} className="flex gap-2"><span className="mt-1.5 size-1 shrink-0 rounded-full bg-border" />{wb.mask(a.text)}</li>)}
+            </ol>
+          </details>
+        )}
 
         {t.error && (
           <div className="mt-6 rounded-xl border border-attention/50 bg-attention-soft p-4 text-sm">
@@ -136,103 +307,99 @@ function TaskPage() {
           </div>
         )}
 
-        <div className="mt-8 space-y-6">
-          {t.steps.map((s) => {
-            const o = t.outputs.find((x) => x.stepId === s.id);
-            if (o) return <OutputCard key={s.id} output={o} stepTitle={s.title} kind={s.output} path={s.outputPath} done={s.status === "done" && !o.held} sample={t.sample} />;
-            if (generating && doing?.id === s.id) return (
-              <div key={s.id} className="rounded-xl border border-primary/40 bg-card p-5" role="status">
-                <p className="flex items-center gap-2 text-sm font-medium text-primary"><Loader2 className="size-4 animate-spin" />{wb.ai.status || `正在${s.title}…`}</p>
-                {wb.ai.text && <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">{wb.mask(wb.ai.text)}</p>}
-              </div>
-            );
-            return null;
-          })}
-          {!t.outputs.length && !generating && t.status !== "done" && <p className="text-sm text-muted-foreground">每一步做完，成果会出现在这里。</p>}
+        {human && <HumanStepView kind={human.kind} decisionId={human.decision.id} option={human.decision.options[0]?.id ?? "confirm"} output={human.deliverable?.output ?? null} from={human.deliverable?.step.title ?? ""} />}
+        {human ? (pending.length > 0 && <div className="mt-5 space-y-5">{pending.map(decisionCard)}</div>) : flowCards}
         </div>
+        {tuneReady && <div id="task-tuning" className="scroll-mt-4"><TuningCard taskId={id} taskLabel={title || "这件事"} /></div>}
+        {chat.talkView}
+        <details className="mt-8 rounded-xl border border-border bg-card/60 px-4 py-3" data-testid="step-notes">
+          <summary className="cursor-pointer text-sm text-muted-foreground">{human ? "这一步的说明、用到的资料和记录" : "这件事用到的资料和你已决定的事"}</summary>
+          {human?.step.detail.trim() && <p className="mt-4 text-sm leading-relaxed text-muted-foreground">{wb.mask(human.step.detail)}</p>}
+          {extras}
+        </details>
       </section>
 
-      <aside className="order-2 border-border bg-sidebar px-6 py-6 min-[1700px]:order-3 min-[1700px]:border-l min-[1700px]:py-8">
-        <h2 className="flex items-center gap-2 text-sm font-medium">需要你决定
-          {pending.length > 0 && <span className="rounded-full bg-attention px-1.5 text-xs text-primary-foreground">{pending.length}</span>}
-        </h2>
-        {pending.length === 0 && <p className="mt-3 text-sm text-muted-foreground">{t.status === "done" ? "都处理完了。" : "暂时没有。需要你拍板时，这里会提醒你，AI 会先停下来等。"}</p>}
-        <div className={pending.length > 1 ? "mt-4 grid items-start gap-4 lg:grid-cols-2 min-[1700px]:grid-cols-1" : "mt-4 space-y-4"}>
-          {pending.map((d) => {
-            const step = t.steps.find((s) => `confirm-${s.id}` === d.id);
-            const out = step ? t.outputs.find((o) => o.stepId === step.id) : undefined;
-            const gapCount = (out ? placeholders(out.content) : 0) + t.outputs.filter((o) => o.held && o.stepId !== step?.id).reduce((n, o) => n + placeholders(o.content), 0);
-            const hasGaps = gapCount > 0 || (!!out && out.questions.length > 0);
-            return (
-              <div key={d.id} className="rounded-xl border-2 border-attention/50 bg-attention-soft p-4" data-testid="decision-card">
-                <p className="font-medium">{d.title}</p>
-                <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-attention-foreground">{wb.mask(d.context)}</p>
-                {d.kind === "input" ? <InputBox decisionId={d.id} /> : <DecideBox decisionId={d.id} label={d.options[0]?.label ?? "确认"} option={d.options[0]?.id ?? "confirm"} redoStep={step && !t.sample && out ? step.id : null} hasGaps={hasGaps} gapCount={gapCount} />}
-              </div>
-            );
-          })}
-        </div>
-        {!t.sample && wb.userId && (
-          <div className="mt-8 border-t border-border pt-5">
-            <h2 className="text-sm font-medium">这件事用到的资料</h2>
-            <p className="mb-3 mt-1 text-xs text-muted-foreground">{t.status === "done" ? "这件事已经做完。" : "已挂载到整件事的资料都在这里；上面补充意见时也可以直接引用知识库或附图片。"}</p>
-            <MaterialPicker selected={t.materialIds} disabled={wb.busy || t.status === "done"} onAdd={(ids) => wb.act({ type: "attach", ids, note: "" })} />
-          </div>
-        )}
-        {t.decisions.some((d) => d.resolved) && (
-          <div className="mt-8">
-            <p className="mb-2 text-xs font-medium text-muted-foreground">你已决定</p>
-            <ul className="space-y-1 text-xs text-muted-foreground">
-              {t.decisions.filter((d) => d.resolved).map((d) => <li key={d.id} className="flex gap-1.5"><Check className="size-3.5 shrink-0 text-success" />{d.title}</li>)}
-            </ul>
-          </div>
-        )}
-      </aside>
+      {/* 底部悬浮只有两样：步骤条紧贴聊天框上沿。要回答的卡片在页面里，滚出屏幕时这里多一行提示。 */}
+      <TaskDock progress={progress} open={stepsOpen} onOpenChange={setStepsOpen} steps={stepsList} watch={flowKey}
+        nudge={pending[0] ? { label: `等你：${pending[0].title}`, target: "decide-card" } : null}>
+        {canChat ? chat.box : null}
+      </TaskDock>
+
+      <Sheet open={review} onOpenChange={setReview}>
+        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-2xl" data-testid="review-sheet">
+          <SheetHeader><SheetTitle>对齐理解</SheetTitle><SheetDescription>开始之前你确认过的理解和步骤。看完关掉，就回到刚才的地方。</SheetDescription></SheetHeader>
+          <div className="px-4 pb-6">{review && <TaskConfirm id={id} review />}</div>
+        </SheetContent>
+      </Sheet>
+      <Sheet open={!!viewing} onOpenChange={(v) => { if (!v) setViewStep(null); }}>
+        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-2xl" data-testid="step-sheet">
+          {viewing && (
+            <>
+              <SheetHeader>
+                <SheetTitle>{viewing.step.title}</SheetTitle>
+                <SheetDescription>第 {t.steps.indexOf(viewing.step) + 1} 步的产出。看完关掉，就回到刚才的地方。</SheetDescription>
+              </SheetHeader>
+              <div className="mt-4"><OutputCard output={viewing.output} stepTitle={viewing.step.title} kind={viewing.step.output} path={viewing.step.outputPath} done={viewing.step.status === "done" && !viewing.output.held} sample={t.sample} narrow /></div>
+              {past.length > 1 && (
+                <div className="mt-4 flex items-center justify-between gap-2">
+                  <Button variant="outline" size="sm" disabled={viewAt <= 0} onClick={() => setViewStep(past[viewAt - 1]?.step.id ?? null)}><ChevronLeft className="size-4" />上一步</Button>
+                  <span className="text-xs text-muted-foreground">{viewAt + 1} / {past.length}</span>
+                  <Button variant="outline" size="sm" disabled={viewAt >= past.length - 1} onClick={() => setViewStep(past[viewAt + 1]?.step.id ?? null)}>下一步<ChevronRight className="size-4" /></Button>
+                </div>
+              )}
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }
 
-// SOP 里写明“开始前要你补充”的步骤：可直接写说明、引用知识库文件或附图片/文件，再让 AI 开始。
-function InputBox({ decisionId }: { decisionId: string }) {
+// SOP 里写明“开始前要你补充”的步骤：在这张卡上直接写说明、引用知识库文件或附图片/文件，再让 AI 开始。填到一半会自动存着。
+function InputBox({ taskId, decisionId, stepId, asked }: { taskId: string; decisionId: string; stepId: string; asked: string }) {
   const wb = useWorkbench();
-  const [note, setNote] = useState("");
-  const [materialIds, setMaterialIds] = useState<string[]>([]);
-  const [images, setImages] = useState<ImageRef[]>([]);
+  const [d, setD, clear] = useDraft(draftId(taskId, decisionId), { note: "", materialIds: [] as string[], images: [] as ImageRef[] });
   const go = async () => {
+    const note = d.note.trim();
     const ok = await wb.act({
       type: "resolve", id: decisionId, option: "provided",
-      ...(note.trim() ? { note: note.trim() } : {}),
-      ...(materialIds.length ? { materialIds } : {}),
-      ...(images.length ? { images } : {}),
-    });
-    if (ok) { setNote(""); setMaterialIds([]); setImages([]); }
+      ...(note ? { note } : {}),
+      ...(d.materialIds.length ? { materialIds: d.materialIds } : {}),
+      ...(d.images.length ? { images: d.images } : {}),
+    }, note || d.materialIds.length || d.images.length ? [{ kind: "input", said: note || ATTACHED_ONLY, asked: asked.slice(0, 600), stepId, about: { ...(d.materialIds.length ? { materialIds: d.materialIds } : {}), ...(d.images.length ? { images: d.images.length } : {}) } }] : []);
+    if (ok) clear();
   };
   return (
     <div className="mt-3">
-      <SupplementComposer label="你的补充" placeholder="写下补充说明，或直接引用知识库文件、附文件/截图…" value={note} onChange={setNote} materialIds={materialIds} onMaterialIds={setMaterialIds} images={images} onImages={setImages} disabled={wb.busy} />
-      <Button className="mt-2.5 w-full" size="sm" disabled={wb.busy} onClick={() => void go()}>补充好了，开始做</Button>
+      <SupplementComposer inline label="你的补充" placeholder="写下补充说明…" value={d.note} onChange={(note) => setD({ note })} materialIds={d.materialIds} onMaterialIds={(materialIds) => setD({ materialIds })} images={d.images} onImages={(images) => setD({ images })} disabled={wb.busy}
+        actions={<Button size="sm" disabled={wb.busy} onClick={() => void go()}>补充好了，开始做</Button>} />
     </div>
   );
 }
 
-// 每个要你表态的地方：支持写意见、引用知识库、附文件/图片；有待补充且已填内容时，优先引导重做避免误跳过。
-const NOTE_CHIPS = ["语气再口语一点", "缩短一半", "多举一个具体例子"];
-function DecideBox({ decisionId, label, option, redoStep, hasGaps, gapCount }: { decisionId: string; label: string; option: string; redoStep: string | null; hasGaps: boolean; gapCount: number }) {
+// 每个要你表态的地方都在卡片上回答：AI 的问题分点列出、逐条可答（每条都能引用知识库、附文件）；资料里已有答案的先填好等你看一眼；
+// 另有一行补充；填到一半自动存着；有待补充且写了内容时，优先引导重做避免误跳过。
+function DecideBox({ taskId, decisionId, stepId, label, option, redoStep, hasGaps, gapCount, groups, onConfirmed }: { taskId: string; decisionId: string; stepId: string; label: string; option: string; redoStep: string | null; hasGaps: boolean; gapCount: number; groups: QuestionGroup[]; onConfirmed?: (stepId: string) => void }) {
   const wb = useWorkbench();
-  const [note, setNote] = useState("");
-  const [materialIds, setMaterialIds] = useState<string[]>([]);
-  const [images, setImages] = useState<ImageRef[]>([]);
-  const text = note.trim();
+  const [d, setD, clearDraft] = useDraft(draftId(taskId, decisionId), { note: "", answers: {} as Record<string, string>, materialIds: [] as string[], images: [] as ImageRef[], qMats: {} as Record<string, string[]>, qImgs: {} as Record<string, ImageRef[]> });
+  // 回答框里的内容：你写的优先；没动过的，用提问关卡按资料或你上次的回答填好的。
+  const answers = { ...prefill(groups), ...d.answers };
+  const attached = Object.fromEntries([...Object.keys(d.qMats), ...Object.keys(d.qImgs)].map((k) => [k, (d.qMats[k]?.length ?? 0) + (d.qImgs[k]?.length ?? 0) > 0]));
+  const text = composeAnswers(groups, answers, d.note, undefined, attached);
+  const total = questionCount(groups);
+  const filled = groups.reduce((n, g) => n + Object.keys(g.settled ?? {}).length, 0);
+  const materialIds = [...new Set([...d.materialIds, ...Object.values(d.qMats).flat()])].slice(0, 20);
+  const images = [...d.images, ...Object.values(d.qImgs).flat()].slice(0, 3);
   const hasExtra = Boolean(text || materialIds.length || images.length);
   const preferRedo = Boolean(redoStep && hasGaps && hasExtra);
-  const clear = () => { setNote(""); setMaterialIds([]); setImages([]); };
+  const remarks = (extraKind: "redo" | "supplement") => answerRemarks(groups, answers, d.note, { stepId, extraKind, mats: d.qMats, imgs: Object.fromEntries(Object.entries(d.qImgs).map(([k, v]) => [k, v.length])) });
   const doResolve = async () => {
     if (await wb.act({
       type: "resolve", id: decisionId, option,
       ...(text ? { note: text } : {}),
       ...(materialIds.length ? { materialIds } : {}),
       ...(images.length ? { images } : {}),
-    })) clear();
+    }, remarks("supplement"))) { clearDraft(); onConfirmed?.(stepId); }
   };
   const doRedo = async () => {
     if (!redoStep) return;
@@ -240,40 +407,67 @@ function DecideBox({ decisionId, label, option, redoStep, hasGaps, gapCount }: {
       type: "redo", stepId: redoStep, note: text,
       ...(materialIds.length ? { materialIds } : {}),
       ...(images.length ? { images } : {}),
-    })) clear();
+    }, remarks("redo"))) clearDraft();
   };
+  const redoTip = "重做会再用一次 AI 额度；只改某一张卡可以直接点卡片上的“补上”或铅笔。";
+  let n = 0;
   return (
-    <div className="mt-3">
-      {gapCount > 0 && <p className="mb-2 rounded-lg border border-attention/40 bg-card/80 px-2.5 py-1.5 text-xs text-attention-foreground" data-testid="gap-warning">正文里还有 {gapCount} 处【待补充】未填，建议在下方补充后重做或点卡片上的“补上”；直接确认不会自动补齐。</p>}
+    <div className="mt-3 space-y-2.5">
+      {total > 0 && (
+        <div data-testid="question-list">
+          <p className="text-xs font-medium text-attention-foreground">AI 想问你 {total} 件事，答几条带几条{filled > 0 ? ` · 其中 ${filled} 件已按资料或你上次的回答填好，你看一眼` : ""}</p>
+          {groups.map((g, gi) => g.questions.length > 0 && (
+            <div key={gi} className="mt-1.5">
+              {g.from && <p className="mb-1 text-xs text-attention-foreground">前面「{g.from}」留下的</p>}
+              <ol className="divide-y divide-attention/20 rounded-xl border border-attention/30 bg-card/70">
+                {g.questions.map((q, qi) => { n += 1; const k = answerKey(gi, qi); const st = g.settled?.[String(qi)]; return (
+                  <li key={k} className="grid gap-1.5 px-3 py-2 sm:grid-cols-2 sm:items-start sm:gap-3" data-testid="question-row">
+                    <div className="min-w-0">
+                      <p className="flex min-w-0 gap-2 text-sm leading-snug"><span className="mt-px shrink-0 text-xs tabular-nums text-attention-foreground">{n}</span><span className="min-w-0">{wb.mask(q)}</span></p>
+                      {st && (answers[k] ?? "") === st.answer && (
+                        <p className="mt-1 pl-4 text-xs text-muted-foreground" title={wb.mask(st.quote)} data-testid="settled-note">
+                          {st.from === "material" ? <>已按资料{st.materialId ? <Link to="/materials" search={{ tab: "files" }} className="mx-0.5 text-primary underline-offset-4 hover:underline">《{st.title}》</Link> : null}填好：“{wb.mask(st.quote.slice(0, 60))}{st.quote.length > 60 ? "…" : ""}”</> : <>沿用你上次的回答（当时问的是：“{wb.mask(st.quote.slice(0, 40))}{st.quote.length > 40 ? "…" : ""}”）</>}
+                        </p>
+                      )}
+                    </div>
+                    <SupplementComposer inline label={`回答第 ${n} 个问题`} placeholder="你的回答…" maxLength={300} disabled={wb.busy}
+                      value={answers[k] ?? ""} onChange={(v) => setD({ answers: { ...d.answers, [k]: v } })}
+                      materialIds={d.qMats[k] ?? []} onMaterialIds={(ids) => setD({ qMats: { ...d.qMats, [k]: ids } })}
+                      images={d.qImgs[k] ?? []} onImages={(imgs) => setD({ qImgs: { ...d.qImgs, [k]: imgs } })} />
+                  </li>
+                ); })}
+              </ol>
+            </div>
+          ))}
+        </div>
+      )}
       <SupplementComposer
+        inline
         label="补充意见"
-        placeholder={hasGaps ? "直接回答上面的疑问，或引用知识库 / 附图片后重做这一步…" : "补充意见（可不填），也可引用知识库或附图片…"}
-        value={note} onChange={setNote}
-        materialIds={materialIds} onMaterialIds={setMaterialIds}
-        images={images} onImages={setImages}
-        {...(redoStep ? { chips: NOTE_CHIPS } : {})}
+        placeholder={total ? "还想补充的…（可不填）" : hasGaps ? "直接回答疑问，或补充要求…" : "补充意见（可不填）…"}
+        value={d.note} onChange={(note) => setD({ note })}
+        materialIds={d.materialIds} onMaterialIds={(ids) => setD({ materialIds: ids })}
+        images={d.images} onImages={(imgs) => setD({ images: imgs })}
         disabled={wb.busy}
-      />
-      <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
-        {preferRedo ? (
+        actions={preferRedo ? (
           <>
-            <Button className="flex-1" size="sm" disabled={wb.busy || !hasExtra} onClick={() => void doRedo()}>按补充重做这一步</Button>
-            <Button className="flex-1 bg-card" size="sm" variant="outline" disabled={wb.busy} onClick={() => void doResolve()}><Check className="size-3.5" />{label}（不重做）</Button>
+            <Button size="sm" variant="outline" className="bg-card" disabled={wb.busy} onClick={() => void doResolve()}>{label}（不重做）</Button>
+            <Button size="sm" title={redoTip} disabled={wb.busy || !hasExtra} onClick={() => void doRedo()}>按回答重做</Button>
           </>
         ) : (
           <>
-            <Button className="flex-1" size="sm" disabled={wb.busy} onClick={() => void doResolve()}><Check className="size-3.5" />{label}{hasExtra ? "，带上补充" : ""}</Button>
-            {redoStep && <Button className="flex-1 bg-card" size="sm" variant="outline" disabled={wb.busy || !hasExtra} onClick={() => void doRedo()}>按补充重做这一步</Button>}
+            {redoStep && <Button size="sm" variant="outline" className="bg-card" title={redoTip} disabled={wb.busy || !hasExtra} onClick={() => void doRedo()}>按补充重做</Button>}
+            <Button size="sm" disabled={wb.busy} onClick={() => void doResolve()}><Check className="size-3.5" />{label}</Button>
           </>
         )}
-      </div>
-      {redoStep && <p className="mt-1.5 text-xs text-attention-foreground">重做会再用一次 AI 额度；只改某一张卡可直接点卡片上的“补上”或铅笔图标。</p>}
+      />
+      {gapCount > 0 && <p className="text-xs text-attention-foreground" title="在上面回答后重做，或点卡片上的“补上”；直接确认不会自动补齐。" data-testid="gap-warning">正文里还有 {gapCount} 处【待补充】，直接确认不会自动补齐</p>}
     </div>
   );
 }
 
 // 一份成果：里面有几个对象就是几张卡，每张可以单独改、单独让 AI 改、单独确认。
-function OutputCard({ output, stepTitle, kind, path, done, sample }: { output: StepOutput; stepTitle: string; kind: string; path: string; done: boolean; sample: boolean }) {
+function OutputCard({ output, stepTitle, kind, path, done, sample, narrow = false }: { output: StepOutput; stepTitle: string; kind: string; path: string; done: boolean; sample: boolean; narrow?: boolean }) {
   const wb = useWorkbench();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(output.content);
@@ -287,6 +481,12 @@ function OutputCard({ output, stepTitle, kind, path, done, sample }: { output: S
           <p className="text-xs text-muted-foreground">{stepTitle} · {kind}{sample ? " · 示例内容" : ""}{path ? ` · 存到 知识库 / ${path}` : ""}</p>
           <h3 className="mt-0.5 font-semibold">{wb.mask(output.title)}</h3>
           <p className="mt-1 text-sm text-muted-foreground">{wb.mask(output.summary)}</p>
+          {output.calls?.length ? (
+            <details className="mt-2 text-xs text-muted-foreground" data-testid="external-calls">
+              <summary className="cursor-pointer">外部调用记录 · {output.calls.length} 次只读</summary>
+              <ul className="mt-1 space-y-0.5">{output.calls.map((c, i) => <li key={i}>读取 Skill「{c.name}」 · {c.ok ? "成功" : "失败"} · {c.chars} 字 · {new Date(c.at).toLocaleString()}</li>)}</ul>
+            </details>
+          ) : null}
         </div>
         {done ? <span className="inline-flex shrink-0 items-center gap-1 text-xs text-success"><Check className="size-3.5" />已确认</span>
           : output.held ? <span className="shrink-0 rounded-full bg-attention-soft px-2 py-0.5 text-xs text-attention-foreground" data-testid="held-badge">{placeholders(output.content) ? `有 ${placeholders(output.content)} 处待补充` : "先占位做的"} · 等你一起看</span>
@@ -294,8 +494,8 @@ function OutputCard({ output, stepTitle, kind, path, done, sample }: { output: S
           : canEdit && !editing && !output.items.length && <Button size="sm" variant="outline" className="shrink-0" onClick={() => { setDraft(output.content); setEditing(true); }}>修改</Button>}
       </div>
       {output.items.length ? (
-        <ul className={`mt-4 grid gap-3 ${kind === "内容" && many ? "lg:grid-cols-2" : ""}`} aria-label="成果卡片">
-          {output.items.map((it, i) => <ItemCard key={it.id} item={it} index={i} stepId={output.stepId} canEdit={canEdit} done={done} single={!many} />)}
+        <ul className={`mt-4 grid gap-3 ${kind === "内容" && many && !narrow ? "lg:grid-cols-2" : ""}`} aria-label="成果卡片">
+          {output.items.map((it, i) => <ItemCard key={it.id} item={it} index={i} stepId={output.stepId} canEdit={canEdit} done={done} single={!many} pics={kind === "内容"} />)}
         </ul>
       ) : editing ? (
         <div className="mt-4">
@@ -311,7 +511,7 @@ function OutputCard({ output, stepTitle, kind, path, done, sample }: { output: S
 }
 
 const ITEM_CHIPS = ["语气再口语一点", "缩短一半", "开头更抓人"];
-function ItemCard({ item, index, stepId, canEdit, done, single }: { item: OutputItem; index: number; stepId: string; canEdit: boolean; done: boolean; single: boolean }) {
+function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: OutputItem; index: number; stepId: string; canEdit: boolean; done: boolean; single: boolean; pics: boolean }) {
   const wb = useWorkbench();
   const [mode, setMode] = useState<"view" | "edit" | "ai">("view");
   const [open, setOpen] = useState(single);
@@ -338,12 +538,16 @@ function ItemCard({ item, index, stepId, canEdit, done, single }: { item: Output
       setAi({ busy: false, status: "", proposal: out.content });
     } catch (e) { toast.error(e instanceof Error ? e.message : "AI 这次没有改成"); setAi({ busy: false, status: "", proposal: null }); }
   };
-  const save = async (body: string, title?: string) => { if (await wb.act({ type: "editItem", stepId, itemId: item.id, body, ...(title ? { title } : {}) })) { setMode("view"); setAi({ busy: false, status: "", proposal: null }); setAsk(""); setRefIds([]); setRefImages([]); } };
+  // 让 AI 改 / 补上时写的那句话，采用时一起原样记下：针对哪张卡、当时的原文开头、附了什么。
+  const said = (): RemarkInput[] => (mode === "ai" && (ask.trim() || refIds.length || refImages.length)
+    ? [{ kind: fill ? "supplement" : "edit", said: (ask.trim() || ATTACHED_ONLY).slice(0, 2000), asked: fill ? "正文里的【待补充】" : "", stepId, about: { itemId: item.id, excerpt: `${item.title}：${plainText(item.body)}`.slice(0, 400), ...(refIds.length ? { materialIds: refIds.slice(0, 20) } : {}), ...(refImages.length ? { images: Math.min(refImages.length, 9) } : {}) } }]
+    : []);
+  const save = async (body: string, title?: string) => { if (await wb.act({ type: "editItem", stepId, itemId: item.id, body, ...(title ? { title } : {}) }, said())) { setMode("view"); setAi({ busy: false, status: "", proposal: null }); setAsk(""); setRefIds([]); setRefImages([]); } };
   return (
     <li className="rounded-xl border border-border bg-background p-4 text-sm" data-testid="item-card">
       <div className="flex items-start gap-2">
         <span className={`mt-1.5 size-2 shrink-0 rounded-full ${dot}`} aria-hidden />
-        <p className="min-w-0 flex-1 font-medium">{!single && <span className="mr-1.5 text-xs font-normal text-muted-foreground">{index + 1}</span>}{wb.mask(item.title)}{item.edited && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">你改的</span>}{gaps > 0 && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">{gaps} 处待补充</span>}</p>
+        <p className="min-w-0 flex-1 font-medium">{!single && <span className="mr-1.5 text-xs font-normal text-muted-foreground">{index + 1}</span>}{wb.mask(item.title)}{item.edited && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">你改的</span>}{gaps > 0 && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">{gaps} 处待补充</span>}{item.refs && <SourceBadge subject="这一条" none={{ label: "未引用资料", text: "这一条没有引用知识库里的资料：依据的是你说的话、前面确认过的成果，或者 AI 自己的推断，请你核对。" }} basis={{ from: item.refs.length ? "material" : "guess", sources: item.refs }} />}</p>
         {canEdit && mode === "view" && (
           <span className="flex shrink-0 items-center gap-1">
             {gaps > 0 && wb.userId && <button type="button" aria-label={`补上 ${item.title} 的待补充`} onClick={() => { setFill(true); setMode("ai"); }} className="rounded-full border border-attention/40 bg-card px-2 py-0.5 text-xs hover:border-primary hover:text-primary">补上</button>}
@@ -364,6 +568,9 @@ function ItemCard({ item, index, stepId, canEdit, done, single }: { item: Output
           {open || !long || single ? <DocArea compact value={wb.mask(item.body)} className="mt-1 pl-1" label={item.title} /> : <p className="mt-2 line-clamp-4 whitespace-pre-wrap pl-4 leading-relaxed"><PlaceholderText text={plainText(wb.mask(item.body))} /></p>}
           {long && !single && <button type="button" onClick={() => setOpen(!open)} className="ml-4 mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary"><ChevronDown className={`size-3 transition-transform ${open ? "rotate-180" : ""}`} />{open ? "收起" : "展开全文"}</button>}
         </>
+      )}
+      {(pics || !!item.images?.length) && mode !== "edit" && (wb.task.status === "running" || wb.task.status === "waiting" || !!item.images?.length) && (
+        <div className="pl-4"><ItemImages stepId={stepId} itemId={item.id} title={wb.mask(item.title)} images={item.images ?? []} ask={!!item.imagesAsk} small locked={wb.task.status !== "running" && wb.task.status !== "waiting"} /></div>
       )}
       {mode === "ai" && (
         <div className="mt-3 rounded-lg bg-primary-soft p-3">

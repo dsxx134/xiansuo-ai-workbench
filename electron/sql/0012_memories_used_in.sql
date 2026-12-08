@@ -1,0 +1,1 @@
+ALTER TABLE public.workbench_memories ADD COLUMN IF NOT EXISTS used_in jsonb NOT NULL DEFAULT '[]'::jsonb;

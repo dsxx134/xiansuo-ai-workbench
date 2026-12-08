@@ -12,7 +12,7 @@ export const PREVIEW_WEEKLY_SUMMARY =
 export const PREVIEW_MEMORIES: MemoryItem[] = [
   {
     id: 'mem-p-1',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-3',
@@ -57,7 +57,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-p-2',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-2',
@@ -94,7 +94,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-p-3',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-3',
@@ -123,7 +123,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-c-1',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-3',
@@ -152,7 +152,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-c-2',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: null,
     playbook_title: '',
     step_id: '',
@@ -172,7 +172,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-c-3',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-2',
@@ -201,7 +201,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-c-4',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-interview',
     playbook_title: '客户访谈复盘',
     step_id: '',
@@ -221,7 +221,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-c-5',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-3',
@@ -241,7 +241,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
   },
   {
     id: 'mem-d-1',
-    owner_id: 'preview',
+    owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
     playbook_id: 'preview-sop-moments',
     playbook_title: '朋友圈日更',
     step_id: 'step-2',
@@ -263,7 +263,7 @@ export const PREVIEW_MEMORIES: MemoryItem[] = [
 
 export const PREVIEW_EXTRA_SUGGESTION: MemoryItem = {
   id: 'mem-p-extra',
-  owner_id: 'preview',
+  owner_id: 'preview', target: 'preference', target_ref: '', task_id: null, remark_id: null, used_in: [], said: '',
   playbook_id: 'preview-sop-moments',
   playbook_title: '朋友圈日更',
   step_id: 'step-2',

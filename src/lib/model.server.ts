@@ -20,7 +20,10 @@ async function resolveModel(): Promise<{ base: string; key: string; model: strin
     return { base: local.base, key: local.key, model: local.model };
   }
   const base = process.env['LLM_BASE_URL']; const key = process.env['LLM_API_KEY']; const model = process.env['LLM_MODEL'];
-  return base && key && model ? { base: base.replace(/\/$/, ''), key, model } : null;
+  if (base && key && model) return { base: base.replace(/\/$/, ''), key, model };
+  // 公众号登录方式只用机主自己的模型：配置不全就停住，不悄悄换成别的模型。只有云端账号方式才走平台网关。
+  if (serverAuthMode() !== 'cloud') { log('error', 'model.unconfigured', {}); throw new ModelError('自己的模型还没配置好（接口地址、密钥、模型名要三项齐全），这一步先停住，没有改用别的模型。', 400, false); }
+  return null;
 }
 
 type ChatMessage = { role: string; content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[] };

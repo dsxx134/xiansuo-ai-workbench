@@ -1,33 +1,30 @@
+import { useConflictWatch } from "@/hooks/use-conflict-watch";
 import { Link, useLocation, useParams } from "@tanstack/react-router";
-import { BookOpen, CornerUpLeft, Home, Library, ListTree, Menu, Settings, Sparkles, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { BookOpen, CornerUpLeft, Home, Library, ListTree, Menu, ScrollText, Settings, X } from "lucide-react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { AssistantPanel, surfaceOf } from "@/components/workbench/AssistantPanel";
 import { useAuth } from "@/lib/auth-context";
 import { useWorkbench } from "@/lib/workbench-store";
 
+// 两组：上面是每天做事的地方，下面是方法和资料（平时不用进）。
 const NAV = [
   { to: "/", label: "首页", icon: Home, exact: true },
   { to: "/tasks", label: "任务清单", icon: ListTree, badge: true },
-  { to: "/playbooks", label: "业务 SOP", icon: BookOpen },
+  { to: "/playbooks", label: "业务 SOP", icon: BookOpen, group: "方法和资料" },
   { to: "/materials", label: "知识库", icon: Library },
+  { to: "/skills", label: "Skill", icon: ScrollText },
 ] as const;
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { pendingCount, saveStatus, userId, demoMode, returnTo, setReturnTo, panel } = useWorkbench();
+  const { pendingCount, saveStatus, userId, demoMode, returnTo, setReturnTo } = useWorkbench();
+  // 全站都在看：知识库资料有新增或改动时查一次冲突，查到了弹通知指到知识库。
+  useConflictWatch();
   const { user, ready, mode, askLogin } = useAuth();
   const location = useLocation();
   const params = useParams({ strict: false });
-  const surface = surfaceOf(location.pathname);
   const taskId = location.pathname.startsWith("/tasks/") && "id" in params && typeof params.id === "string" ? params.id : null;
-  // 对话栏默认展开；窗口太窄时默认收起，记住你上次的选择。
-  const [open, setOpen] = useState(true);
   const [mobileNav, setMobileNav] = useState(false);
-  useEffect(() => { const saved = window.localStorage.getItem("assistant-open"); setOpen(saved ? saved === "1" : window.innerWidth >= 1000); }, []);
   useEffect(() => { setMobileNav(false); }, [location.pathname]);
-  const toggle = (next: boolean) => { setOpen(next); window.localStorage.setItem("assistant-open", next ? "1" : "0"); };
-  // 页面上点“看 AI 的工作过程”时，把右侧栏打开。
-  useEffect(() => { if (panel.tick) setOpen(true); }, [panel.tick]);
   const active = "bg-card font-medium text-foreground shadow-xs ring-1 ring-border";
   const item = "flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-muted-foreground transition-colors hover:bg-card hover:text-foreground";
   const navBody = (onPick?: () => void) => (
@@ -38,11 +35,14 @@ export function AppShell({ children }: { children: ReactNode }) {
       </Link>
       <nav className="flex flex-col gap-1" aria-label="板块">
         {NAV.map((n) => (
-          <Link key={n.to} to={n.to} onClick={onPick} activeOptions={{ exact: "exact" in n }} className={item} activeProps={{ className: active }}>
+          <Fragment key={n.to}>
+          {"group" in n && <p className="mt-4 px-3 pb-1 text-[11px] font-medium text-muted-foreground" data-testid="nav-group">{n.group}</p>}
+          <Link to={n.to} onClick={onPick} activeOptions={{ exact: "exact" in n }} className={item} activeProps={{ className: active }}>
             <n.icon className="size-4.5" />
             <span className="flex-1">{n.label}</span>
             {"badge" in n && pendingCount > 0 && <span className="rounded-full bg-attention px-1.5 text-xs font-medium text-primary-foreground" aria-label={`${pendingCount} 件事等你`}>{pendingCount}</span>}
           </Link>
+          </Fragment>
         ))}
       </nav>
       <div className="mt-auto space-y-2">
@@ -54,7 +54,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     </>
   );
   return (
-    <div className="flex min-h-screen bg-background font-sans text-foreground">
+    <div data-assistant="closed" className="flex min-h-screen bg-background font-sans text-foreground">
       <aside className="sticky top-0 hidden h-screen w-44 shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-5 md:flex lg:w-52">
         {navBody()}
       </aside>
@@ -78,22 +78,18 @@ export function AppShell({ children }: { children: ReactNode }) {
             {!userId && (mode === "wechat"
               ? <button type="button" onClick={() => askLogin("登录后保存你的任务、SOP 和成果")} className="font-medium text-primary hover:underline">登录并保存</button>
               : <Link to="/auth" className="font-medium text-primary">登录并保存</Link>)}
-            {surface && !open && <button type="button" onClick={() => toggle(true)} className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 font-medium text-primary-foreground shadow-soft"><Sparkles className="size-3.5" />和 AI 说</button>}
           </span>
         </div>
         {returnTo && returnTo.taskId !== taskId && (
           <div className="mx-4 mb-2 flex items-center gap-2 rounded-xl border border-primary/30 bg-primary-soft px-3 py-2 text-sm md:mx-8" role="status">
             <CornerUpLeft className="size-4 shrink-0 text-primary" />
             <span className="min-w-0 flex-1 truncate">你是从「{returnTo.label}」过来的，办完可以直接回去。</span>
-            {returnTo.confirm
-              ? <Link to="/tasks/$id/confirm" params={{ id: returnTo.taskId }} onClick={() => setReturnTo(null)} className="shrink-0 rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground">回到刚才那件事</Link>
-              : <Link to="/tasks/$id" params={{ id: returnTo.taskId }} onClick={() => setReturnTo(null)} className="shrink-0 rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground">回到刚才那件事</Link>}
+            <Link to="/tasks/$id" params={{ id: returnTo.taskId }} onClick={() => setReturnTo(null)} className="shrink-0 rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground">回到刚才那件事</Link>
             <button type="button" aria-label="不用回去了" onClick={() => setReturnTo(null)} className="shrink-0 rounded-md p-1 text-muted-foreground hover:text-foreground"><X className="size-3.5" /></button>
           </div>
         )}
         {children}
       </main>
-      {surface && open && <AssistantPanel surface={surface} taskId={taskId} onClose={() => toggle(false)} />}
     </div>
   );
 }

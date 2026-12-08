@@ -11,13 +11,32 @@ export type MemorySource = (typeof MEMORY_SOURCES)[number];
 
 export const memoryEvidenceSchema = z.object({
   date: z.string().max(30).default(''),
-  sourceType: z.enum(['result_edit', 'decision_note', 'ledger_file']).default('result_edit'),
+  sourceType: z.enum(['result_edit', 'decision_note', 'ledger_file', 'pasted_pair']).default('result_edit'),
   title: z.string().max(160).default(''),
   before: z.string().max(800).default(''),
   after: z.string().max(800).default(''),
   snippet: z.string().max(800).default(''),
 });
 export type MemoryEvidenceItem = z.infer<typeof memoryEvidenceSchema>;
+
+// 机主自己贴进来的「原稿 / 修改稿」：每次最多几组、每段最多多少字。
+export const PAIR_LIMIT = 5;
+export const PAIR_TEXT_LIMIT = 4000;
+export const editPairSchema = z.object({ before: z.string().max(PAIR_TEXT_LIMIT), after: z.string().max(PAIR_TEXT_LIMIT) });
+export type EditPair = z.infer<typeof editPairSchema>;
+
+// 只留下真的改过的组：两边都有字、且不完全一样。没改动的不送模型，不花额度。
+export function usablePairs(pairs: EditPair[]): EditPair[] {
+  return pairs
+    .map((p) => ({ before: p.before.trim(), after: p.after.trim() }))
+    .filter((p) => p.before && p.after && p.before !== p.after)
+    .slice(0, PAIR_LIMIT);
+}
+
+// 是不是从机主提交的改稿对比里提炼出来的（区别于每周自动汇总）。
+export function fromPastedPair(evidence: MemoryEvidenceItem[]): boolean {
+  return evidence.length > 0 && evidence.every((e) => e.sourceType === 'pasted_pair');
+}
 
 export interface MemoryRecord {
   id: string;

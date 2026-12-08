@@ -17,13 +17,16 @@ import { Route as PlaybooksRouteImport } from './routes/playbooks'
 import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as RewritesRouteImport } from './routes/rewrites'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as SkillsRouteImport } from './routes/skills'
 import { Route as Char91DotwellKnownChar93OauthAuthorizationServerRouteImport } from './routes/[.well-known]/oauth-authorization-server'
 import { Route as Char91DotwellKnownChar93OauthProtectedResourceRouteImport } from './routes/[.well-known]/oauth-protected-resource'
 import { Route as ApiAssistantRouteImport } from './routes/api/assistant'
 import { Route as ApiDraftPlaybookRouteImport } from './routes/api/draft-playbook'
+import { Route as ApiLearnPreferencesRouteImport } from './routes/api/learn-preferences'
 import { Route as ApiReviseRouteImport } from './routes/api/revise'
 import { Route as ApiRunStepRouteImport } from './routes/api/run-step'
 import { Route as ApiSummarizePreferencesRouteImport } from './routes/api/summarize-preferences'
+import { Route as ApiTuneRouteImport } from './routes/api/tune'
 import { Route as ApiUnderstandRouteImport } from './routes/api/understand'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthJwksRouteImport } from './routes/oauth/jwks'
@@ -34,6 +37,7 @@ import { Route as ResultsIdRouteImport } from './routes/results/$id'
 import { Route as TasksIndexRouteImport } from './routes/tasks/index'
 import { Route as DotlovableOauthConsentRouteImport } from './routes/[.]lovable.oauth.consent'
 import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
+import { Route as PlaybooksIdVersionsRouteImport } from './routes/playbooks_.$id.versions'
 import { Route as TasksIdIndexRouteImport } from './routes/tasks/$id/index'
 import { Route as TasksIdConfirmRouteImport } from './routes/tasks/$id/confirm'
 
@@ -77,6 +81,11 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SkillsRoute = SkillsRouteImport.update({
+  id: '/skills',
+  path: '/skills',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const Char91DotwellKnownChar93OauthAuthorizationServerRoute =
   Char91DotwellKnownChar93OauthAuthorizationServerRouteImport.update({
     id: '/.well-known/oauth-authorization-server',
@@ -99,6 +108,11 @@ const ApiDraftPlaybookRoute = ApiDraftPlaybookRouteImport.update({
   path: '/api/draft-playbook',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiLearnPreferencesRoute = ApiLearnPreferencesRouteImport.update({
+  id: '/api/learn-preferences',
+  path: '/api/learn-preferences',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiReviseRoute = ApiReviseRouteImport.update({
   id: '/api/revise',
   path: '/api/revise',
@@ -112,6 +126,11 @@ const ApiRunStepRoute = ApiRunStepRouteImport.update({
 const ApiSummarizePreferencesRoute = ApiSummarizePreferencesRouteImport.update({
   id: '/api/summarize-preferences',
   path: '/api/summarize-preferences',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiTuneRoute = ApiTuneRouteImport.update({
+  id: '/api/tune',
+  path: '/api/tune',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiUnderstandRoute = ApiUnderstandRouteImport.update({
@@ -164,6 +183,11 @@ const ApiPublicHealthRoute = ApiPublicHealthRouteImport.update({
   path: '/api/public/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PlaybooksIdVersionsRoute = PlaybooksIdVersionsRouteImport.update({
+  id: '/playbooks_/$id/versions',
+  path: '/playbooks/$id/versions',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TasksIdIndexRoute = TasksIdIndexRouteImport.update({
   id: '/tasks/$id/',
   path: '/tasks/$id/',
@@ -184,13 +208,16 @@ export interface FileRoutesByFullPath {
   '/reset-password': typeof ResetPasswordRoute
   '/rewrites': typeof RewritesRoute
   '/settings': typeof SettingsRoute
+  '/skills': typeof SkillsRoute
   '/.well-known/oauth-authorization-server': typeof Char91DotwellKnownChar93OauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof Char91DotwellKnownChar93OauthProtectedResourceRoute
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
+  '/api/learn-preferences': typeof ApiLearnPreferencesRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
+  '/api/tune': typeof ApiTuneRoute
   '/api/understand': typeof ApiUnderstandRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/jwks': typeof OauthJwksRoute
@@ -201,6 +228,7 @@ export interface FileRoutesByFullPath {
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
 }
@@ -213,13 +241,16 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/rewrites': typeof RewritesRoute
   '/settings': typeof SettingsRoute
+  '/skills': typeof SkillsRoute
   '/.well-known/oauth-authorization-server': typeof Char91DotwellKnownChar93OauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof Char91DotwellKnownChar93OauthProtectedResourceRoute
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
+  '/api/learn-preferences': typeof ApiLearnPreferencesRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
+  '/api/tune': typeof ApiTuneRoute
   '/api/understand': typeof ApiUnderstandRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/jwks': typeof OauthJwksRoute
@@ -230,6 +261,7 @@ export interface FileRoutesByTo {
   '/tasks': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id': typeof TasksIdIndexRoute
 }
@@ -243,13 +275,16 @@ export interface FileRoutesById {
   '/reset-password': typeof ResetPasswordRoute
   '/rewrites': typeof RewritesRoute
   '/settings': typeof SettingsRoute
+  '/skills': typeof SkillsRoute
   '/.well-known/oauth-authorization-server': typeof Char91DotwellKnownChar93OauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof Char91DotwellKnownChar93OauthProtectedResourceRoute
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
+  '/api/learn-preferences': typeof ApiLearnPreferencesRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
+  '/api/tune': typeof ApiTuneRoute
   '/api/understand': typeof ApiUnderstandRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/jwks': typeof OauthJwksRoute
@@ -260,6 +295,7 @@ export interface FileRoutesById {
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/playbooks_/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
 }
@@ -274,13 +310,16 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/rewrites'
     | '/settings'
+    | '/skills'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
     | '/api/assistant'
     | '/api/draft-playbook'
+    | '/api/learn-preferences'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
+    | '/api/tune'
     | '/api/understand'
     | '/oauth/authorize'
     | '/oauth/jwks'
@@ -291,6 +330,7 @@ export interface FileRouteTypes {
     | '/tasks/'
     | '/.lovable/oauth/consent'
     | '/api/public/health'
+    | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
   fileRoutesByTo: FileRoutesByTo
@@ -303,13 +343,16 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/rewrites'
     | '/settings'
+    | '/skills'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
     | '/api/assistant'
     | '/api/draft-playbook'
+    | '/api/learn-preferences'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
+    | '/api/tune'
     | '/api/understand'
     | '/oauth/authorize'
     | '/oauth/jwks'
@@ -320,6 +363,7 @@ export interface FileRouteTypes {
     | '/tasks'
     | '/.lovable/oauth/consent'
     | '/api/public/health'
+    | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id'
   id:
@@ -332,13 +376,16 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/rewrites'
     | '/settings'
+    | '/skills'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
     | '/api/assistant'
     | '/api/draft-playbook'
+    | '/api/learn-preferences'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
+    | '/api/tune'
     | '/api/understand'
     | '/oauth/authorize'
     | '/oauth/jwks'
@@ -349,6 +396,7 @@ export interface FileRouteTypes {
     | '/tasks/'
     | '/.lovable/oauth/consent'
     | '/api/public/health'
+    | '/playbooks_/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
   fileRoutesById: FileRoutesById
@@ -362,13 +410,16 @@ export interface RootRouteChildren {
   ResetPasswordRoute: typeof ResetPasswordRoute
   RewritesRoute: typeof RewritesRoute
   SettingsRoute: typeof SettingsRoute
+  SkillsRoute: typeof SkillsRoute
   Char91DotwellKnownChar93OauthAuthorizationServerRoute: typeof Char91DotwellKnownChar93OauthAuthorizationServerRoute
   Char91DotwellKnownChar93OauthProtectedResourceRoute: typeof Char91DotwellKnownChar93OauthProtectedResourceRoute
   ApiAssistantRoute: typeof ApiAssistantRoute
   ApiDraftPlaybookRoute: typeof ApiDraftPlaybookRoute
+  ApiLearnPreferencesRoute: typeof ApiLearnPreferencesRoute
   ApiReviseRoute: typeof ApiReviseRoute
   ApiRunStepRoute: typeof ApiRunStepRoute
   ApiSummarizePreferencesRoute: typeof ApiSummarizePreferencesRoute
+  ApiTuneRoute: typeof ApiTuneRoute
   ApiUnderstandRoute: typeof ApiUnderstandRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthJwksRoute: typeof OauthJwksRoute
@@ -379,6 +430,7 @@ export interface RootRouteChildren {
   TasksIndexRoute: typeof TasksIndexRoute
   DotlovableOauthConsentRoute: typeof DotlovableOauthConsentRoute
   ApiPublicHealthRoute: typeof ApiPublicHealthRoute
+  PlaybooksIdVersionsRoute: typeof PlaybooksIdVersionsRoute
   TasksIdConfirmRoute: typeof TasksIdConfirmRoute
   TasksIdIndexRoute: typeof TasksIdIndexRoute
 }
@@ -441,6 +493,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/skills': {
+      id: '/skills'
+      path: '/skills'
+      fullPath: '/skills'
+      preLoaderRoute: typeof SkillsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/.well-known/oauth-authorization-server': {
       id: '/.well-known/oauth-authorization-server'
       path: '/.well-known/oauth-authorization-server'
@@ -469,6 +528,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiDraftPlaybookRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/learn-preferences': {
+      id: '/api/learn-preferences'
+      path: '/api/learn-preferences'
+      fullPath: '/api/learn-preferences'
+      preLoaderRoute: typeof ApiLearnPreferencesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/revise': {
       id: '/api/revise'
       path: '/api/revise'
@@ -488,6 +554,13 @@ declare module '@tanstack/react-router' {
       path: '/api/summarize-preferences'
       fullPath: '/api/summarize-preferences'
       preLoaderRoute: typeof ApiSummarizePreferencesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/tune': {
+      id: '/api/tune'
+      path: '/api/tune'
+      fullPath: '/api/tune'
+      preLoaderRoute: typeof ApiTuneRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/understand': {
@@ -560,6 +633,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/playbooks_/$id/versions': {
+      id: '/playbooks_/$id/versions'
+      path: '/playbooks/$id/versions'
+      fullPath: '/playbooks/$id/versions'
+      preLoaderRoute: typeof PlaybooksIdVersionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/tasks/$id/': {
       id: '/tasks/$id/'
       path: '/tasks/$id'
@@ -586,15 +666,18 @@ const rootRouteChildren: RootRouteChildren = {
   ResetPasswordRoute: ResetPasswordRoute,
   RewritesRoute: RewritesRoute,
   SettingsRoute: SettingsRoute,
+  SkillsRoute: SkillsRoute,
   Char91DotwellKnownChar93OauthAuthorizationServerRoute:
     Char91DotwellKnownChar93OauthAuthorizationServerRoute,
   Char91DotwellKnownChar93OauthProtectedResourceRoute:
     Char91DotwellKnownChar93OauthProtectedResourceRoute,
   ApiAssistantRoute: ApiAssistantRoute,
   ApiDraftPlaybookRoute: ApiDraftPlaybookRoute,
+  ApiLearnPreferencesRoute: ApiLearnPreferencesRoute,
   ApiReviseRoute: ApiReviseRoute,
   ApiRunStepRoute: ApiRunStepRoute,
   ApiSummarizePreferencesRoute: ApiSummarizePreferencesRoute,
+  ApiTuneRoute: ApiTuneRoute,
   ApiUnderstandRoute: ApiUnderstandRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthJwksRoute: OauthJwksRoute,
@@ -605,6 +688,7 @@ const rootRouteChildren: RootRouteChildren = {
   TasksIndexRoute: TasksIndexRoute,
   DotlovableOauthConsentRoute: DotlovableOauthConsentRoute,
   ApiPublicHealthRoute: ApiPublicHealthRoute,
+  PlaybooksIdVersionsRoute: PlaybooksIdVersionsRoute,
   TasksIdConfirmRoute: TasksIdConfirmRoute,
   TasksIdIndexRoute: TasksIdIndexRoute,
 }

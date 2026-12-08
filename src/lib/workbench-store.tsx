@@ -1,3 +1,5 @@
+import type { RemarkInput } from './remark-graph';
+import type { Conflict } from './knowledge-conflict';
 import { Component, createContext, useContext, useEffect, useRef, useState, Suspense, type ReactNode } from 'react';
 import { useLocation, useParams } from '@tanstack/react-router';
 import { useMutation, useSuspenseQuery, useQueryClient } from '@tanstack/react-query';
@@ -8,9 +10,11 @@ import type { ResultItem } from './mock/types';
 import { aiStream } from './ai-stream';
 import { isAuthError } from './preview-session';
 import type { ImportedMaterial } from './csv';
-import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask, resultsFor, upgradeState, type TaskState, type UserAction } from './workbench-engine';
+import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask, resultsFor, upgradeState, type ImageRef, type TaskState, type UserAction } from './workbench-engine';
 import { addKnowledgeFolder, adoptMemoryToSop, adoptSop, changeTaskLayout, clearChat, createKnowledgeFile, createTask, deleteCategory, deleteMaterial, deleteMaterials, deleteMemory, deletePlaybook, deleteResult, deleteTasks, emptyTrash, wipeMyData, getWorkspace, importMaterials, mutateTask, purgeMaterials, restoreMaterials, saveMaterial, saveMemory, saveResult, saveSettings, settleMemory, suggestKnowledgePlacement } from './workbench.functions';
-import { applyChanges, type Layout, type LayoutChange } from './task-tree';
+import { applyChanges, stageOf, turnOf, type Layout, type LayoutChange } from './task-tree';
+import { findKnowledgeDuplicates } from './knowledge-dedupe.functions';
+import { askDuplicates } from './duplicate-ask';
 import type { WorkflowStep } from './workbench-engine';
 import { MAX_CHARS, MAX_FILE_BYTES, UNSORTED, isReadable, knownPaths } from './knowledge';
 import type { MemoryCategory } from './memory-preferences';
@@ -25,7 +29,7 @@ export type SaveMemoryInput = { id?: string; playbookId?: string | null; playboo
 export type SettleMemoryInput = { id: string; status?: 'pending' | 'confirmed' | 'dismissed'; enabled?: boolean; rule?: string; category?: MemoryCategory };
 export type AdoptMemoryInput = { id: string; playbookId?: string; rule?: string; category?: MemoryCategory };
 export type MaterialDraft = { id?: string; kind: 'business' | 'client'; category: string; title: string; content: string; alias: string; real_name: string };
-export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null }
+export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[] }
 export const materialName = (m: Material, demo: boolean) => (demo && m.kind === 'client' ? m.alias || '客户' : m.title);
 export const materialGroup = (m: Material) => (m.kind === 'client' ? '客户资料' : m.kind === 'business' ? `我的业务${m.category ? ` · ${m.category}` : ''}` : `知识库 · ${m.category || '未分类'}`);
 // 一份资料在知识库这棵树里的位置。
@@ -44,14 +48,12 @@ interface Ctx {
   busy: boolean; saveStatus: string; pendingCount: number; hasMore: boolean;
   ai: { active: boolean; status: string; text: string };
   demoMode: boolean; setDemoMode: (on: boolean) => Promise<void>; mask: (text: string) => string;
-  submit: (input: string, opts?: { playbookId?: string | null; sample?: boolean }) => Promise<string | null>;
-  act: (action: UserAction) => Promise<boolean>;
+  submit: (input: string, opts?: { playbookId?: string | null; sample?: boolean; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
+  act: (action: UserAction, remarks?: RemarkInput[]) => Promise<boolean>;
   // 把确认页里的步骤定成你自己的 SOP；已有相近的一套时先返回它们，让你选并入还是新建。
   adoptSop: (o: { mode: 'new' | 'version' | 'original'; title?: string; targetId?: string; force?: boolean }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
   kbPaths: string[]; addFolder: (path: string) => Promise<boolean>;
   // 跨板块办事时记住从哪件事过来的，顶部留一条“回到刚才那件事”。
-  // 右侧栏显示哪一页：和 AI 对话，或看 AI 这件事的工作过程。
-  panel: { tab: 'chat' | 'process'; tick: number }; showPanel: (tab: 'chat' | 'process') => void;
   returnTo: { taskId: string; label: string; confirm: boolean } | null; setReturnTo: (r: Ctx['returnTo']) => void;
   updateResult: (id: string, content: string) => Promise<boolean>;
   kb: KbState; addFile: (file: File) => Promise<string | null>;
@@ -67,10 +69,12 @@ interface Ctx {
   createKnowledgeFile: (input: { title: string; content: string; category: string }) => Promise<boolean>;
   suggestKnowledgePlacement: (input: { title: string; content: string }) => Promise<{ category: string; isNewFolder: boolean; reason: string; alternatives: string[] } | null>;
   refresh: () => Promise<void>; loadMore: () => Promise<void>;
-  // 右侧对话栏：四个板块共用一段对话；方案先放在这里，等你点头才生效。
+  // 和 AI 的对话：各板块共用一段记录；方案先放在这里，等你点头才生效。
   chat: ChatMessage[]; assistant: { busy: boolean; status: string; partial: string; pending: string };
   ask: (surface: Surface, text: string, focus?: { taskId?: string | null; playbookId?: string | null }) => Promise<void>; resetChat: () => Promise<void>;
   layoutProposal: LayoutChange[] | null; setLayoutProposal: (p: LayoutChange[] | null) => void;
+  // AI 在任务清单里提的新建 / 删除方案：只是清单，逐项点了才做。
+  taskPlan: { create: string[]; remove: string[] } | null; setTaskPlan: (p: { create: string[]; remove: string[] } | null) => void;
   sopProposal: SopProposal | null; setSopProposal: (p: SopProposal | null) => void;
   sopDraft: SopDraftSeed | null; setSopDraft: (d: SopDraftSeed | null) => void;
   changeLayout: (changes: LayoutChange[], reason?: string) => Promise<boolean>;
@@ -116,13 +120,13 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const [ai, setAi] = useState({ active: false, status: '', text: '' });
   const [assistant, setAssistant] = useState({ busy: false, status: '', partial: '', pending: '' });
   const [layoutProposal, setLayoutProposal] = useState<LayoutChange[] | null>(null);
+  const [taskPlan, setTaskPlan] = useState<{ create: string[]; remove: string[] } | null>(null);
   const [sopProposal, setSopProposal] = useState<SopProposal | null>(null);
   const [sopDraft, setSopDraft] = useState<SopDraftSeed | null>(null);
   const [returnTo, setReturnTo] = useState<Ctx['returnTo']>(null);
-  const [panel, setPanel] = useState<Ctx['panel']>({ tab: 'chat', tick: 0 });
   const params = useParams({ strict: false }); const location = useLocation();
   const routeId = 'id' in params ? params.id : undefined;
-  const inTask = location.pathname.startsWith('/tasks/'); const onConfirm = location.pathname.endsWith('/confirm');
+  const inTask = location.pathname.startsWith('/tasks/');
   const currentId = inTask && routeId ? routeId : lastId;
   const selected = workspace.tasks.find((t) => t.id === currentId);
   const task: TaskState = selected ? stateOf(selected) : { ...initialTask(), status: 'draft' };
@@ -133,6 +137,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const tasksDelete = useServerFn(deleteTasks); const resultDelete = useServerFn(deleteResult); const sopDelete = useServerFn(deletePlaybook); const matsDelete = useServerFn(deleteMaterials); const catDelete = useServerFn(deleteCategory); const wipe = useServerFn(wipeMyData);
   const matsRestore = useServerFn(restoreMaterials); const matsPurge = useServerFn(purgeMaterials); const trashEmpty = useServerFn(emptyTrash);
   const fileCreate = useServerFn(createKnowledgeFile); const placementSuggest = useServerFn(suggestKnowledgePlacement);
+  const dupFind = useServerFn(findKnowledgeDuplicates);
   const matSave = useServerFn(saveMaterial); const matDelete = useServerFn(deleteMaterial); const matImport = useServerFn(importMaterials);
   const memSave = useServerFn(saveMemory); const memSettle = useServerFn(settleMemory); const memAdopt = useServerFn(adoptMemoryToSop); const memDelete = useServerFn(deleteMemory);
   const qc = useQueryClient();
@@ -151,13 +156,13 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const refresh = async () => { if (!userId) return; const data = await get({ data: { offset: 0 } }); setWorkspace(data); qc.setQueryData(['workspace', userId], data); };
   const replaceTask = (row: TaskRecord) => setWorkspace((w) => ({ ...w, tasks: w.tasks.map((t) => (t.id === row.id ? row : t)) }));
 
-  const act = async (action: UserAction): Promise<boolean> => {
+  const act = async (action: UserAction, remarks: RemarkInput[] = []): Promise<boolean> => {
     const snap = live.current; const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
     if (!row || snap.busy) return false;
     setSaveStatus(userId ? '保存中…' : GUEST);
     try {
       const prev = stateOf(row); let updated: TaskRecord;
-      if (userId) updated = await mutation.mutateAsync({ data: { id: row.id, revision: row.revision, action } });
+      if (userId) updated = await mutation.mutateAsync({ data: { id: row.id, revision: row.revision, action, ...(remarks.length ? { remarks } : {}) } });
       else { const next = applyAction(prev, action); updated = next === prev ? row : { ...row, state: plain(next), revision: row.revision + 1 }; }
       replaceTask(updated);
       const made = resultsFor(prev, stateOf(updated));
@@ -187,7 +192,8 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     const key = `${selected.id}:${selected.revision}`;
     const later = (action: UserAction, ms: number) => { const timer = setTimeout(() => { void actRef.current(action); }, ms); return () => clearTimeout(timer); };
     const once = (path: '/api/understand' | '/api/run-step') => { if (!userId || attempted.current.has(key)) return; attempted.current.add(key); void aiRef.current(path, selected); };
-    if (onConfirm) {
+    // 对齐理解和执行在同一个页面：处在哪一段看任务状态，不看地址。
+    if (task.status === 'confirming') {
       if (!needsUnderstanding(task) || task.error || task.working) return;
       if (task.sample) return later({ type: 'sample' }, 700);
       return once('/api/understand');
@@ -195,7 +201,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     if (task.status !== 'running' || task.paused || task.working) return;
     if (pendingWork(task)) { if (task.sample) return later({ type: 'sample' }, 1200); return once('/api/run-step'); }
     return later({ type: 'tick' }, 500);
-  }, [inTask, onConfirm, selected?.id, selected?.revision, busy, task.status, task.paused, task.working, task.error]);
+  }, [inTask, selected?.id, selected?.revision, busy, task.status, task.paused, task.working, task.error]);
 
   useEffect(() => {
     if (!userId || composer === (workspace.settings?.composer ?? '')) return;
@@ -214,7 +220,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     if (!input.trim()) return null;
     try {
       let t: TaskRecord;
-      if (userId) t = await create.mutateAsync({ data: { input, playbookId: opts.playbookId ?? null, sample: !!opts.sample } });
+      if (userId) t = await create.mutateAsync({ data: { input, playbookId: opts.playbookId ?? null, sample: !!opts.sample, materialIds: opts.materialIds ?? [], images: opts.images ?? [] } });
       else if (opts.sample) t = { id: `demo-${Date.now()}`, owner_id: 'guest', title: input.slice(0, 40), state: plain(initialTask(input, { sample: true })), revision: 0, project: '', priority: 'medium', horizon: 'short', created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       else { try { sessionStorage.setItem(PENDING_INPUT, input); } catch { /* 存不了就算了，登录后重新输入 */ } askLogin('登录后就把这件事交给 AI，你写的内容会保留'); return null; }
       setWorkspace((w) => ({ ...w, tasks: [t, ...w.tasks], taskCount: w.taskCount + 1 }));
@@ -236,9 +242,10 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     userId, askLogin, currentId, task, hasTask: !!selected, tasks: workspace.tasks, results, playbooks: workspace.playbooks, versions: workspace.versions, materials: workspace.materials, memories: workspace.memories,
     trashedMaterials: workspace.trashedMaterials,
     composer, setComposer, busy, saveStatus, ai, demoMode, mask,
-    pendingCount: workspace.tasks.reduce((n, t) => n + stateOf(t).decisions.filter((d) => !d.resolved).length + (stateOf(t).status === 'confirming' ? 1 : 0), 0),
+    // 红点只代表一件事：有几件任务等我处理（和任务清单第一段是同一个数）。
+    pendingCount: workspace.tasks.filter((t) => turnOf(stageOf(stateOf(t))) === 'mine').length,
     hasMore: workspace.taskCount > workspace.tasks.length || workspace.resultCount > workspace.results.length,
-    submit, act, refresh, returnTo, setReturnTo, panel, showPanel: (tab) => setPanel((p) => ({ tab, tick: p.tick + 1 })),
+    submit, act, refresh, returnTo, setReturnTo,
     adoptSop: async (o) => {
       const snap = live.current; const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
       if (!row || snap.busy || !userId) return { ok: false, similar: [] };
@@ -252,16 +259,17 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     },
     kbPaths: knownPaths(workspace.materials.map(materialPath), ((workspace.settings?.kb ?? {}) as Partial<KbState>).folders ?? []),
     addFolder: (path) => guard(() => folderAdd({ data: { path } }), '没有建成功'),
-    chat: workspace.chat, assistant, layoutProposal, setLayoutProposal, sopProposal, setSopProposal, sopDraft, setSopDraft,
+    chat: workspace.chat, assistant, layoutProposal, setLayoutProposal, taskPlan, setTaskPlan, sopProposal, setSopProposal, sopDraft, setSopDraft,
     ask: async (surface, text, focus = {}) => {
       const message = text.trim();
       if (!message || assistant.busy) return;
       if (!userId) { askLogin('登录后才能和 AI 对话'); return; }
       setAssistant({ busy: true, status: 'AI 正在准备…', partial: '', pending: message });
       try {
-        const data = (await aiStream('/api/assistant', { surface, message, taskId: focus.taskId ?? null, playbookId: focus.playbookId ?? null }, { status: (status) => setAssistant((a) => ({ ...a, status })), delta: (partial) => setAssistant((a) => ({ ...a, partial })) })) as { messages: ChatMessage[]; layout: LayoutChange[]; sop: SopProposal | null; kbChanged: number };
+        const data = (await aiStream('/api/assistant', { surface, message, taskId: focus.taskId ?? null, playbookId: focus.playbookId ?? null }, { status: (status) => setAssistant((a) => ({ ...a, status })), delta: (partial) => setAssistant((a) => ({ ...a, partial })) })) as { messages: ChatMessage[]; layout: LayoutChange[]; sop: SopProposal | null; kbChanged: number; taskPlan?: { create: string[]; remove: string[] } };
         setWorkspace((w) => ({ ...w, chat: [...w.chat, ...data.messages].slice(-80) }));
         if (data.layout.length) setLayoutProposal(data.layout);
+        if (data.taskPlan && (data.taskPlan.create.length || data.taskPlan.remove.length)) setTaskPlan(data.taskPlan);
         if (data.sop) setSopProposal(data.sop);
         if (data.kbChanged) await refresh();
       } catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : 'AI 这次没有回答成功'); }
@@ -288,7 +296,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
       try { const saved = await resultSave({ data: { id, content } }); setWorkspace((w) => ({ ...w, results: w.results.map((r) => (r.id === id ? saved : r)) })); return true; }
       catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '保存失败'); return false; }
     },
-    kb: (() => { const k = { roots: [] as string[], folders: [], workspace: '', chat: [], fixedAt: null, ...((workspace.settings?.kb ?? {}) as Partial<KbState>) }; return { ...k, roots: k.roots.length ? k.roots : k.workspace ? [k.workspace] : [] }; })(),
+    kb: (() => { const k = { roots: [] as string[], folders: [], workspace: '', chat: [], fixedAt: null, conflicts: [] as Conflict[], ...((workspace.settings?.kb ?? {}) as Partial<KbState>) }; return { ...k, roots: k.roots.length ? k.roots : k.workspace ? [k.workspace] : [] }; })(),
     // 任务里直接传的文件：只读取文字存进知识库，返回这份资料的编号。
     addFile: async (file) => {
       if (!userId) { askLogin('登录后才能上传资料'); return null; }
@@ -298,7 +306,11 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
         const content = (await file.text()).replace(/\u0000/g, '').trim().slice(0, MAX_CHARS);
         if (!content) { toast.error('这个文件里没有读到文字'); return null; }
         const saved = await matSave({ data: { kind: 'knowledge', category: '', title: file.name.replace(/\.[^.]+$/, '').slice(0, 120) || '上传的文件', content, alias: '', real_name: '', source: `上传：${file.name}`.slice(0, 200) } });
-        await refresh(); return saved.id;
+        await refresh();
+        // 存进知识库后马上查重：有重复就问留哪份，返回留下来的那份。
+        const groups = await dupFind({ data: { ids: [saved.id] } }).catch(() => []);
+        const moved = groups.length ? await askDuplicates(groups) : {};
+        return moved[saved.id] ?? saved.id;
       } catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '文件没有保存成功'); return null; }
     },
     saveMaterial: (m) => guard(() => matSave({ data: m }), '资料没有保存成功'),

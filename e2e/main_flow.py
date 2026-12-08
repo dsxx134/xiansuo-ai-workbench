@@ -14,7 +14,7 @@ async def new_task(page, text):
     await expect(page.get_by_test_id("signed-in-account")).to_be_visible()
     await page.get_by_label("描述你想完成的事").fill(text)
     await page.get_by_role("button", name="交给 AI").click()
-    await expect(page).to_have_url(re.compile(r"/tasks/.+/confirm"))
+    await expect(page).to_have_url(re.compile(r"/tasks/[^/]+$"))
     card = page.get_by_test_id("sop-card")
     await expect(card).to_be_visible()
     return card

@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Hand, Lock, Play, Plus, ShieldAlert } from "lucide-react";
+import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, GitCompare, Hand, Lock, Play, Plus, ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -205,6 +205,11 @@ export function SopEditor({
                 </button>
                 {historyOpen && (
                   <div className="max-h-44 space-y-1.5 overflow-y-auto pt-1">
+                    {versions.length > 1 && (
+                      <Link to="/playbooks/$id/versions" params={{ id: activePlaybook.id }} className="flex items-center justify-center gap-1.5 rounded-lg border border-primary/40 bg-primary-soft/50 px-2 py-1.5 text-[11px] font-medium text-primary hover:border-primary">
+                        <GitCompare className="size-3.5" />对比各版本的差别
+                      </Link>
+                    )}
                     {versions.map((v) => {
                       const parsed = stepSchema.array().safeParse(v.steps);
                       const isCurrent = v.version === activePlaybook.current_version;

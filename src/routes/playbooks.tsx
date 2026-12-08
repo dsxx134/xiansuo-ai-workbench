@@ -1,3 +1,5 @@
+import { TuningCard } from "@/components/workbench/TuningCard";
+import { SopChat } from "@/components/workbench/SopChat";
 import { createFileRoute } from "@tanstack/react-router";
 import { ArrowDownUp, BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, Sparkles, Table2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -166,6 +168,8 @@ function PlaybooksPage() {
           </li>
         ))}
       </ol>
+      {wb.userId && <SopChat />}
+      {wb.userId && <TuningCard target="sop" />}
       {!wb.userId && <p className="mt-4 text-sm"><button type="button" onClick={() => wb.askLogin("登录后可以保存自己的 SOP 和版本")} className="text-primary hover:underline">登录</button>后可以保存自己的 SOP 和版本。</p>}
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5 border-b border-border pb-3">
@@ -202,7 +206,7 @@ function PlaybooksPage() {
         <section className="mt-3 rounded-2xl border border-primary/40 bg-card p-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">粘贴做法，让 AI 拆成步骤草稿</h2>
-            <span className="text-xs text-muted-foreground">也可以直接在右侧对话框让 AI 助手起草</span>
+            <span className="text-xs text-muted-foreground">也可以直接在上面的对话框让 AI 起草</span>
           </div>
           <Textarea aria-label="粘贴流程" className="mt-2.5 min-h-20" value={flow} maxLength={20000} disabled={!!drafting} onChange={(e) => setFlow(e.target.value)} placeholder="例如：1. 先找 3 个对标账号，看他们最近的爆款 2. 挑出和我产品相关的选题……" />
           <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -221,7 +225,7 @@ function PlaybooksPage() {
       {visiblePlaybooks.length === 0 ? (
         <div className="mt-3 rounded-2xl border border-dashed border-border bg-card/60 p-5 text-sm text-muted-foreground">
           {wb.playbooks.length === 0
-            ? "你还没有保存过自己的 SOP。可以在右侧直接让 AI 助手帮你起草一套，或者点下方任意参考草稿卡片复制来审定。"
+            ? "你还没有保存过自己的 SOP。可以在上面的对话框让 AI 帮你起草一套，或者点下方任意参考草稿卡片复制来审定。"
             : "当前筛选条件下没有 SOP。"}
         </div>
       ) : view === "gallery" ? (
