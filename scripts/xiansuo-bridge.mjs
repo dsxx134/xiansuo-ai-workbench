@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// 线索 AI 工作台 · 跨设备 CLI 桥（零第三方依赖，macOS / Windows / Linux 通用）
-// 设备端主动出站 HTTPS 长轮询工作台域名，绝不在本地开放公网端口，仅运行本机允许列表里的 Agent 与录屏适配器。
+// 线索 AI 工作台 · 跨设备 CLI 桥 v2（零第三方依赖，macOS / Windows / Linux 通用）
+// - 设备端主动出站 HTTPS 长轮询工作台域名，绝不在本地开放公网端口。
+// - 支持一次性短效安装令牌（register --install-token）换取 0600 本机凭据、Antigravity 官方 Sidecar + agentapi 可见会话（agy-app）、
+//   Git Worktree 并行隔离、以及基于允许列表的 DeepSeek / Claude / Codex / Hermes / agy / ffmpeg 录屏执行。
 import { spawn } from 'node:child_process';
 import { constants as fsConst } from 'node:fs';
-import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_HOME = path.join(os.homedir(), '.xiansuo-bridge');
 const HEARTBEAT_MS = 15_000;
@@ -37,7 +40,7 @@ function parseCliArgs(argv) {
 
 function extraSearchDirs() {
   const home = os.homedir();
-  const dirs = [];
+  const dirs = [path.join(home, '.gemini', 'antigravity', 'bin')];
   if (process.platform === 'win32') {
     if (process.env['APPDATA']) dirs.push(path.join(process.env['APPDATA'], 'npm'));
     if (process.env['LOCALAPPDATA']) dirs.push(path.join(process.env['LOCALAPPDATA'], 'Programs', 'nodejs'));
@@ -59,6 +62,15 @@ async function isExecutableFile(p) {
   }
 }
 
+async function isDirectory(p) {
+  try {
+    const st = await stat(p);
+    return st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function resolveExecutable(name) {
   if (!name) return null;
   if (path.isAbsolute(name)) return (await isExecutableFile(name)) ? name : null;
@@ -72,9 +84,9 @@ async function resolveExecutable(name) {
   return null;
 }
 
-async function readLocalConfig(configPath) {
+async function readJsonSafe(filePath) {
   try {
-    const raw = await readFile(configPath, 'utf8');
+    const raw = await readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
@@ -82,9 +94,57 @@ async function readLocalConfig(configPath) {
   }
 }
 
+function inAntigravitySidecar() {
+  return Boolean(process.env['ANTIGRAVITY_LS_ADDRESS'] && process.env['ANTIGRAVITY_CSRF_TOKEN']);
+}
+
 async function detectAdapters(localCfg) {
   const configured = localCfg.agents && typeof localCfg.agents === 'object' ? localCfg.agents : {};
   const found = new Map();
+
+  // 0. Antigravity App 可见会话（官方 Sidecar + agentapi，不抽凭据、不反代）
+  const agentapiExe = await resolveExecutable('agentapi');
+  const sidecarActive = inAntigravitySidecar();
+  if (sidecarActive && agentapiExe) {
+    found.set('agy-app', {
+      id: 'agy-app',
+      label: 'Antigravity App（可见会话）',
+      kind: 'agent',
+      available: true,
+      status: 'available',
+      detail: '官方 Sidecar + agentapi（可拉起可见会话与原会话续跑）',
+      loginHint: '',
+      version: '',
+      supportsResume: true,
+      runner: { type: 'agy_app', exe: agentapiExe },
+    });
+  } else if (agentapiExe) {
+    found.set('agy-app', {
+      id: 'agy-app',
+      label: 'Antigravity App（可见会话）',
+      kind: 'agent',
+      available: false,
+      status: 'offline',
+      detail: '已检测到 agentapi，需在 Antigravity 官方 Sidecar 模式下运行才可拉起可见会话',
+      loginHint: '运行 node scripts/xiansuo-bridge.mjs setup-sidecar --enable',
+      version: '',
+      supportsResume: true,
+      runner: null,
+    });
+  } else {
+    found.set('agy-app', {
+      id: 'agy-app',
+      label: 'Antigravity App（可见会话）',
+      kind: 'agent',
+      available: false,
+      status: 'missing',
+      detail: '未检测到 Antigravity App / agentapi',
+      loginHint: '安装 Antigravity App 后运行 node scripts/xiansuo-bridge.mjs setup-sidecar --enable',
+      version: '',
+      supportsResume: true,
+      runner: null,
+    });
+  }
 
   // 1. DeepSeek：优先读本地 config.json 自定义配置，其次 dsh CLI，其次环境变量直连
   const dsCfg = configured['deepseek'];
@@ -95,7 +155,11 @@ async function detectAdapters(localCfg) {
       label: String(dsCfg.label || 'DeepSeek（本机配置）'),
       kind: 'agent',
       available: !!exe,
+      status: exe ? 'available' : 'missing',
       detail: exe ? `自定义入口：${path.basename(exe)}` : `未找到可执行文件：${dsCfg.command[0]}`,
+      loginHint: exe ? '' : '检查 ~/.xiansuo-bridge/config.json 中的 agents.deepseek.command',
+      version: '',
+      supportsResume: false,
       runner: exe ? { type: 'command', command: [exe, ...dsCfg.command.slice(1).map(String)], env: dsCfg.env, cwd: dsCfg.cwd } : null,
     });
   } else {
@@ -107,7 +171,11 @@ async function detectAdapters(localCfg) {
         label: 'DeepSeek（dsh）',
         kind: 'agent',
         available: true,
+        status: 'available',
         detail: `已检测到 ${dshExe}`,
+        loginHint: '',
+        version: '',
+        supportsResume: false,
         runner: { type: 'dsh', exe: dshExe },
       });
     } else if (apiKey) {
@@ -116,7 +184,11 @@ async function detectAdapters(localCfg) {
         label: 'DeepSeek（本机直连）',
         kind: 'agent',
         available: true,
+        status: 'available',
         detail: `已配置 ${process.env['DEEPSEEK_MODEL'] || process.env['LLM_MODEL'] || 'deepseek-chat'}`,
+        loginHint: '',
+        version: '',
+        supportsResume: false,
         runner: { type: 'deepseek_http' },
       });
     } else {
@@ -125,7 +197,11 @@ async function detectAdapters(localCfg) {
         label: 'DeepSeek（自动化）',
         kind: 'agent',
         available: false,
+        status: 'missing',
         detail: '未检测到 dsh、DEEPSEEK_API_KEY 或 config.json agents.deepseek',
+        loginHint: '安装 dsh 或在启动环境中设置 DEEPSEEK_API_KEY',
+        version: '',
+        supportsResume: false,
         runner: null,
       });
     }
@@ -133,10 +209,44 @@ async function detectAdapters(localCfg) {
 
   // 2. Claude Code / Codex / Hermes / Antigravity CLI
   const builtinCli = [
-    { id: 'claude', bin: 'claude', label: 'Claude Code', args: (p) => ['-p', p, '--output-format', 'text'] },
-    { id: 'codex', bin: 'codex', label: 'Codex', args: (p) => ['exec', '--skip-git-repo-check', p] },
-    { id: 'hermes', bin: 'hermes', label: 'Hermes', args: (p) => ['chat', '-Q', '-q', p] },
-    { id: 'agy', bin: 'agy', label: 'Antigravity CLI', args: (p) => ['-p', p, '--output-format', 'text'] },
+    {
+      id: 'claude',
+      bin: 'claude',
+      label: 'Claude Code',
+      supportsResume: false,
+      loginHint: '在目标设备终端运行 claude login 完成授权',
+      args: (p) => ['-p', p, '--output-format', 'text'],
+    },
+    {
+      id: 'codex',
+      bin: 'codex',
+      label: 'Codex',
+      supportsResume: false,
+      loginHint: '在目标设备终端运行 codex login 或配置 OPENAI_API_KEY',
+      args: (p) => ['exec', '--skip-git-repo-check', p],
+    },
+    {
+      id: 'hermes',
+      bin: 'hermes',
+      label: 'Hermes',
+      supportsResume: false,
+      loginHint: '在目标设备检查 hermes CLI 登录配置',
+      args: (p) => ['chat', '-Q', '-q', p],
+    },
+    {
+      id: 'agy',
+      bin: 'agy',
+      label: 'Antigravity CLI',
+      supportsResume: true,
+      loginHint: '在目标设备运行 agy 登录授权',
+      args: (p, job) => [
+        ...(job?.resumeConversationId ? ['--conversation', job.resumeConversationId] : []),
+        '-p',
+        p,
+        '--output-format',
+        'text',
+      ],
+    },
   ];
   for (const item of builtinCli) {
     const custom = configured[item.id];
@@ -147,7 +257,11 @@ async function detectAdapters(localCfg) {
         label: String(custom.label || item.label),
         kind: 'agent',
         available: !!exe,
+        status: exe ? 'available' : 'missing',
         detail: exe ? `自定义入口：${path.basename(exe)}` : `未找到 ${custom.command[0]}`,
+        loginHint: exe ? '' : item.loginHint,
+        version: '',
+        supportsResume: item.supportsResume,
         runner: exe ? { type: 'command', command: [exe, ...custom.command.slice(1).map(String)], env: custom.env, cwd: custom.cwd } : null,
       });
       continue;
@@ -158,7 +272,11 @@ async function detectAdapters(localCfg) {
       label: item.label,
       kind: 'agent',
       available: !!exe,
+      status: exe ? 'available' : 'missing',
       detail: exe ? path.basename(exe) : `未检测到 ${item.bin}`,
+      loginHint: item.loginHint,
+      version: '',
+      supportsResume: item.supportsResume,
       runner: exe ? { type: 'cli', exe, buildArgs: item.args } : null,
     });
   }
@@ -170,7 +288,11 @@ async function detectAdapters(localCfg) {
     label: '软件操作录屏（ffmpeg）',
     kind: 'recorder',
     available: !!ffmpegExe,
+    status: ffmpegExe ? 'available' : 'missing',
     detail: ffmpegExe ? `${process.platform === 'win32' ? 'gdigrab' : 'avfoundation'} 桌面录屏` : '未安装 ffmpeg',
+    loginHint: ffmpegExe ? '' : '安装 ffmpeg 并加入 PATH（macOS 首次录屏需授予终端屏幕录制权限）',
+    version: '',
+    supportsResume: false,
     runner: ffmpegExe ? { type: 'ffmpeg', exe: ffmpegExe } : null,
   });
 
@@ -183,12 +305,26 @@ async function detectAdapters(localCfg) {
       label: String(spec.label || id),
       kind: spec.kind === 'recorder' ? 'recorder' : 'script',
       available: !!exe,
+      status: exe ? 'available' : 'missing',
       detail: exe ? `自定义：${path.basename(exe)}` : `未找到 ${spec.command[0]}`,
+      loginHint: '',
+      version: '',
+      supportsResume: false,
       runner: exe ? { type: 'command', command: [exe, ...spec.command.slice(1).map(String)], env: spec.env, cwd: spec.cwd } : null,
     });
   }
 
-  const publicAgents = [...found.values()].map(({ id, label, kind, available, detail }) => ({ id, label, kind, available, detail }));
+  const publicAgents = [...found.values()].map(({ id, label, kind, available, status, detail, loginHint, version, supportsResume }) => ({
+    id,
+    label,
+    kind,
+    available,
+    status,
+    detail,
+    loginHint,
+    version,
+    supportsResume,
+  }));
   return { map: found, publicAgents };
 }
 
@@ -257,7 +393,7 @@ function runSubprocess({ exe, args, cwd, extraEnv, timeoutMs, signal, onOutput }
   });
 }
 
-function buildStepPrompt(job, context, taskFile) {
+function buildStepPrompt(job, context, taskFile, { mcpAsync = false } = {}) {
   if (job.kind === 'probe' || !context) return job.prompt || '请执行本机检查任务并给出结果摘要。';
   const s = context.step || {};
   const mats = Array.isArray(context.materials)
@@ -267,9 +403,9 @@ function buildStepPrompt(job, context, taskFile) {
     ? context.previous_outputs.map((p) => `- ${p.title}: ${String(p.content || '').slice(0, 1200)}`).join('\n')
     : '';
   const sups = context.supplements?.current?.length ? context.supplements.current.join('\n') : '';
-  return [
+  const lines = [
     `你正在执行线索 AI 工作台派发的跨设备任务步骤。`,
-    `【任务】${job.taskTitle}`,
+    `【任务】${job.taskTitle}（task_id: ${context.task_id || job.taskId}, revision: ${context.revision}, step_id: ${s.id || job.stepId}）`,
     `【目标】${context.goal || context.request || ''}`,
     `【当前步骤】${s.title || job.stepTitle}`,
     s.detail ? `【步骤要求】${s.detail}` : '',
@@ -279,10 +415,45 @@ function buildStepPrompt(job, context, taskFile) {
     prev ? `【前面已完成步骤产出】\n${prev}` : '',
     mats ? `【参考资料】\n${mats}` : '',
     `【完整任务上下文文件】${taskFile}`,
-    `请直接给出清晰、可交付的执行结果正文（不要空话；如果有实际写入或变更的文件路径，请写明）。`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  ];
+  if (mcpAsync) {
+    lines.push(
+      `【完成交回方式（必须遵守）】当前已由工作台预先认领这一步（task_id=${context.task_id || job.taskId}, step_id=${s.id || job.stepId}）。完成后请调用 xiansuo-ai MCP 工具 submit_step_output 提交步骤成果（items 至少 1 条非空正文；materialIds 仅填参考资料 id），遇到无法解决的阻塞请调用 fail_task_work。绝不替机主点击确认、固化 SOP 或对外发布。`,
+    );
+  } else {
+    lines.push(`请直接给出清晰、可交付的执行结果正文（不要空话；如果有实际写入或变更的文件路径，请写明）。`);
+  }
+  return lines.filter(Boolean).join('\n\n');
+}
+
+async function prepareWorktree(baseDir, job, homeDir, onLog) {
+  const gitExe = await resolveExecutable('git');
+  if (!gitExe) return { cwd: baseDir, note: '未检测到 git，回退直接目录执行' };
+  const top = await runSubprocess({
+    exe: gitExe,
+    args: ['-C', baseDir, 'rev-parse', '--show-toplevel'],
+    cwd: baseDir,
+    timeoutMs: 10_000,
+  }).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+  const gitRoot = top.code === 0 ? top.stdout.trim() : '';
+  if (!gitRoot) return { cwd: baseDir, note: '所选目录不是 Git 仓库，直接在该目录执行' };
+
+  const safeAgent = job.agentId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24) || 'agent';
+  const shortId = job.id.slice(0, 8);
+  const branch = `xiansuo-agent/${safeAgent}/${shortId}`;
+  const wtDir = path.join(homeDir, 'worktrees', `${safeAgent}-${shortId}`);
+  await mkdir(path.dirname(wtDir), { recursive: true });
+  onLog?.(`正在创建隔离 Worktree 分支 ${branch}…`);
+  const add = await runSubprocess({
+    exe: gitExe,
+    args: ['-C', gitRoot, 'worktree', 'add', '-b', branch, wtDir, 'HEAD'],
+    cwd: gitRoot,
+    timeoutMs: 30_000,
+  });
+  if (add.code !== 0) {
+    return { cwd: baseDir, note: `创建 Worktree 失败（${add.stderr.trim().slice(0, 120)}），回退原目录执行` };
+  }
+  return { cwd: wtDir, branch, gitRoot, note: `已在独立分支 ${branch} 的隔离工作区执行（${wtDir}）` };
 }
 
 async function resolveMacScreenIndex(ffmpegExe) {
@@ -335,7 +506,6 @@ async function runScreenRecorder({ ffmpegExe, job, homeDir, signal, onLog }) {
   const mb = (st.size / (1024 * 1024)).toFixed(2);
   onLog(`录制完成（${mb} MB），正在抽取预览帧…`);
 
-  // 抽 1 帧缩略图方便工作台和手机端直接查看画面
   let previewImage;
   const thumbSs = sec >= 2 ? '1' : '0';
   const thumbRes = await runSubprocess({
@@ -376,6 +546,46 @@ async function runScreenRecorder({ ffmpegExe, job, homeDir, signal, onLog }) {
   };
 }
 
+async function runAgyAppSidecar({ exe, job, prompt, signal, onLog }) {
+  const isResume = !!job.resumeConversationId;
+  const title = `[线索AI] ${(job.stepTitle || job.taskTitle || '跨设备执行').slice(0, 60)}`;
+  const args = isResume
+    ? ['send-message', '--as-user', `--title=${title}`, job.resumeConversationId, prompt]
+    : ['new-conversation', '--model=flash', `--title=${title}`, prompt];
+
+  onLog(isResume ? `正在向原 Antigravity 会话 ${job.resumeConversationId.slice(0, 8)} 续发指令…` : '正在 Antigravity App 拉起新可见会话…');
+  const res = await runSubprocess({
+    exe,
+    args,
+    cwd: os.homedir(),
+    timeoutMs: 30_000,
+    signal,
+  });
+  if (res.code !== 0) {
+    throw new Error(`agentapi 退出码 ${res.code}：${(res.stderr || res.stdout).slice(-400)}`);
+  }
+  const idMatch = res.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  const conversationId = job.resumeConversationId || idMatch?.[0] || '';
+
+  if (job.kind === 'task_step') {
+    return {
+      mcpAsync: true,
+      conversationId,
+      progress: conversationId
+        ? `已在 Antigravity App ${isResume ? '续发' : '拉起'}可见会话（${conversationId.slice(0, 8)}），等待经 MCP 自动回传…`
+        : '已在 Antigravity App 拉起可见会话，等待经 MCP 自动回传…',
+    };
+  }
+
+  return {
+    title: `Antigravity App 可见会话${isResume ? '续跑' : '已拉起'}`,
+    summary: conversationId ? `已在 Antigravity App 拉起可见会话 ${conversationId}` : 'agentapi 已返回成功',
+    items: [{ title: 'Antigravity App 可见会话', body: `会话 ID：${conversationId || '(未匹配 UUID)'}\n\n${res.stdout.trim()}` }],
+    artifacts: [],
+    conversationId,
+  };
+}
+
 async function runDeepSeekHttp(prompt, signal) {
   const apiKey = process.env['DEEPSEEK_API_KEY'] || process.env['LLM_API_KEY'];
   const baseUrl = (process.env['DEEPSEEK_BASE_URL'] || process.env['LLM_BASE_URL'] || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
@@ -413,7 +623,23 @@ async function executeAdapterJob({ adapter, job, context, homeDir, defaultCwd, s
   const taskFile = path.join(jobsDir, `${job.id}.json`);
   await writeFile(taskFile, JSON.stringify({ job, context }, null, 2), { encoding: 'utf8', mode: 0o600 });
 
-  const cwd = job.cwd || runner.cwd || defaultCwd || os.homedir();
+  if (runner.type === 'agy_app') {
+    const prompt = buildStepPrompt(job, context, taskFile, { mcpAsync: job.kind === 'task_step' });
+    return runAgyAppSidecar({ exe: runner.exe, job, prompt, signal, onLog });
+  }
+
+  let cwd = job.cwd || runner.cwd || defaultCwd || os.homedir();
+  let worktreeNote = '';
+  const extraArtifacts = [];
+  if (job.cwdMode === 'worktree' && (await isDirectory(cwd))) {
+    const wt = await prepareWorktree(cwd, job, homeDir, onLog);
+    cwd = wt.cwd;
+    worktreeNote = wt.note;
+    if (wt.branch) {
+      extraArtifacts.push({ kind: 'file', name: `worktree:${wt.branch}`, localPath: wt.cwd });
+    }
+  }
+
   const prompt = buildStepPrompt(job, context, taskFile);
   onLog(`正在唤醒 ${adapter.label} 执行…`);
 
@@ -434,7 +660,7 @@ async function executeAdapterJob({ adapter, job, context, homeDir, defaultCwd, s
   } else if (runner.type === 'cli') {
     const res = await runSubprocess({
       exe: runner.exe,
-      args: runner.buildArgs(prompt),
+      args: runner.buildArgs(prompt, job),
       cwd,
       timeoutMs: DEFAULT_TIMEOUT_MS,
       signal,
@@ -458,12 +684,13 @@ async function executeAdapterJob({ adapter, job, context, homeDir, defaultCwd, s
     outputText = res.stdout.trim() || res.stderr.trim();
   }
 
-  const trimmed = (outputText || '已完成执行（无标准输出）').slice(0, MAX_OUTPUT_CHARS);
+  const body = worktreeNote ? `[${worktreeNote}]\n\n${outputText || '已完成执行（无标准输出）'}` : outputText || '已完成执行（无标准输出）';
+  const trimmed = body.slice(0, MAX_OUTPUT_CHARS);
   return {
     title: `${job.stepTitle || adapter.label}（${os.hostname()}）`,
     summary: trimmed.split(/\r?\n/).find((l) => l.trim())?.slice(0, 200) || `${adapter.label} 已完成`,
     items: [{ title: `${adapter.label} 执行结果`, body: trimmed }],
-    artifacts: [],
+    artifacts: extraArtifacts,
   };
 }
 
@@ -471,7 +698,7 @@ async function apiJson(baseUrl, token, routePath, method = 'GET', body) {
   const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${routePath}`, {
     method,
     headers: {
-      Authorization: `Bearer ${token}`,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -486,34 +713,135 @@ async function apiJson(baseUrl, token, routePath, method = 'GET', body) {
   return { status: res.status, ok: res.ok, json };
 }
 
+async function collectTelemetry(localCfg, defaultCwd) {
+  const candidates = [defaultCwd, ...(Array.isArray(localCfg.dirs) ? localCfg.dirs.map(String) : [])].filter(Boolean);
+  const recentDirs = [];
+  for (const dir of [...new Set(candidates)]) {
+    if (await isDirectory(dir)) recentDirs.push(dir);
+    if (recentDirs.length >= 10) break;
+  }
+  const load = os.loadavg?.()[0] ?? 0;
+  const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+  return {
+    sidecarMode: inAntigravitySidecar(),
+    defaultCwd,
+    recentDirs,
+    loadAvg: Number(Number.isFinite(load) ? load.toFixed(2) : '0'),
+    freeMemMb,
+  };
+}
+
 async function runDoctor(configPath) {
-  const cfg = await readLocalConfig(configPath);
+  const cfg = await readJsonSafe(configPath);
   const { publicAgents } = await detectAdapters(cfg);
-  console.log(JSON.stringify({ hostname: os.hostname(), platform: `${process.platform}-${os.arch()}`, configPath, agents: publicAgents }, null, 2));
+  const telemetry = await collectTelemetry(cfg, process.cwd());
+  console.log(JSON.stringify({ hostname: os.hostname(), platform: `${process.platform}-${os.arch()}`, configPath, ...telemetry, agents: publicAgents }, null, 2));
+}
+
+async function runRegister({ baseUrl, installToken, homeDir }) {
+  if (!baseUrl || !installToken) {
+    console.error('用法：node scripts/xiansuo-bridge.mjs register --url <工作台地址> --install-token <xbi_...> [--home <目录>]');
+    process.exit(1);
+  }
+  const cleanUrl = baseUrl.replace(/\/+$/, '');
+  const res = await apiJson(cleanUrl, '', '/api/bridge/register', 'POST', { installToken });
+  if (!res.ok || !res.json?.token) {
+    console.error(`[bridge] 注册失败（HTTP ${res.status}）：${res.json?.error || '安装令牌无效或已过期'}`);
+    process.exit(1);
+  }
+  await mkdir(homeDir, { recursive: true, mode: 0o700 });
+  const credPath = path.join(homeDir, 'credentials.json');
+  await writeFile(
+    credPath,
+    JSON.stringify(
+      {
+        baseUrl: cleanUrl,
+        deviceId: res.json.deviceId,
+        deviceName: res.json.deviceName,
+        token: res.json.token,
+        registeredAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  console.log(`[bridge] 已完成设备「${res.json.deviceName}」注册，凭据已以 0600 权限存入 ${credPath}（尾号 ${String(res.json.token).slice(-4)}）`);
+}
+
+async function runSetupSidecar({ sidecarId, projectId, enable, homeDir }) {
+  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const gemCfgDir = path.join(os.homedir(), '.gemini', 'config');
+  const sidecarDir = path.join(gemCfgDir, 'sidecars', sidecarId);
+  await mkdir(sidecarDir, { recursive: true });
+  const sidecarJsonPath = path.join(sidecarDir, 'sidecar.json');
+  const sidecarSpec = {
+    display_name: '线索 AI 跨设备桥接',
+    description: '经工作台出站长轮询唤醒本机 Agent 与 Antigravity 可见会话（官方 Sidecar）',
+    command: process.execPath,
+    args: [scriptPath, 'start', '--home', homeDir],
+    restart_policy: 'on-failure',
+  };
+  await writeFile(sidecarJsonPath, `${JSON.stringify(sidecarSpec, null, 2)}\n`, 'utf8');
+  console.log(`[bridge] 已写入官方 Sidecar 描述：${sidecarJsonPath}`);
+
+  if (enable) {
+    const mainCfgPath = path.join(gemCfgDir, 'config.json');
+    const existing = await readJsonSafe(mainCfgPath);
+    if (Object.keys(existing).length) {
+      await copyFile(mainCfgPath, `${mainCfgPath}.bak-xiansuo`).catch(() => undefined);
+    }
+    const resolvedProject = projectId || process.env['ANTIGRAVITY_PROJECT_ID'] || '';
+    const sidecars = existing.sidecars && typeof existing.sidecars === 'object' ? { ...existing.sidecars } : {};
+    sidecars[sidecarId] = {
+      enabled: true,
+      ...(resolvedProject ? { projectId: resolvedProject } : {}),
+    };
+    const next = { ...existing, sidecars };
+    await writeFile(mainCfgPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    console.log(`[bridge] 已在 ${mainCfgPath} 启用 Sidecar「${sidecarId}」${resolvedProject ? `（projectId=${resolvedProject}）` : ''}`);
+  } else {
+    console.log(`[bridge] 提示：加 --enable 可自动写入 ~/.gemini/config/config.json 并启用该 Sidecar。`);
+  }
+}
+
+async function resolveConnection({ baseUrl, token, homeDir }) {
+  const cred = await readJsonSafe(path.join(homeDir, 'credentials.json'));
+  return {
+    baseUrl: (baseUrl || cred.baseUrl || '').trim(),
+    token: (token || cred.token || '').trim(),
+  };
 }
 
 async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
-  if (!baseUrl || !token) {
-    console.error('用法：node scripts/xiansuo-bridge.mjs start --url <工作台地址> --token <设备凭据>');
+  const conn = await resolveConnection({ baseUrl, token, homeDir });
+  if (!conn.baseUrl || !conn.token) {
+    console.error('缺少连接凭据。请先运行 register --url <地址> --install-token <xbi_...>，或传 --url 与 --token。');
     process.exit(1);
   }
-  await mkdir(homeDir, { recursive: true });
-  const cfg = await readLocalConfig(configPath);
+  await mkdir(homeDir, { recursive: true, mode: 0o700 });
+  const cfg = await readJsonSafe(configPath);
   let { map, publicAgents } = await detectAdapters(cfg);
   const platform = `${process.platform}-${os.arch()}`;
   const hostname = os.hostname();
   const activeControllers = new Map();
 
-  console.log(`[bridge] 已启动：${hostname} (${platform}) -> ${baseUrl}`);
+  console.log(`[bridge] 已启动${inAntigravitySidecar() ? '（官方 Sidecar 模式）' : ''}：${hostname} (${platform}) -> ${conn.baseUrl}`);
   console.log(`[bridge] 可用适配器：${publicAgents.filter((a) => a.available).map((a) => a.id).join(', ') || '无'}`);
 
   const sendHeartbeat = async () => {
     try {
-      const freshCfg = await readLocalConfig(configPath);
+      const freshCfg = await readJsonSafe(configPath);
       const detected = await detectAdapters(freshCfg);
       map = detected.map;
       publicAgents = detected.publicAgents;
-      const r = await apiJson(baseUrl, token, '/api/bridge/heartbeat', 'POST', { platform, hostname, agents: publicAgents });
+      const telemetry = await collectTelemetry(freshCfg, defaultCwd);
+      const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/heartbeat', 'POST', {
+        platform,
+        hostname,
+        agents: publicAgents,
+        ...telemetry,
+      });
       if (r.status === 401) {
         console.error('[bridge] 凭据已被工作台断开或登录失效，桥接退出。');
         process.exit(2);
@@ -534,7 +862,7 @@ async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
 
   while (true) {
     try {
-      const pollRes = await apiJson(baseUrl, token, `/api/bridge/poll?wait=${POLL_WAIT_SEC}`, 'GET');
+      const pollRes = await apiJson(conn.baseUrl, conn.token, `/api/bridge/poll?wait=${POLL_WAIT_SEC}`, 'GET');
       if (pollRes.status === 401) {
         console.error('[bridge] 凭据已被撤销或失效，退出。');
         process.exit(2);
@@ -554,7 +882,7 @@ async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
       const flushProgress = async () => {
         if (!pendingLogs.length && !lastProgress) return;
         const line = pendingLogs.shift();
-        const r = await apiJson(baseUrl, token, '/api/bridge/progress', 'POST', {
+        const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
           jobId: job.id,
           ...(lastProgress ? { progress: lastProgress } : {}),
           ...(line ? { logLine: line } : {}),
@@ -581,16 +909,27 @@ async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
           },
         });
         await flushProgress();
-        const doneRes = await apiJson(baseUrl, token, '/api/bridge/complete', 'POST', {
-          jobId: job.id,
-          ...payload,
-        });
-        if (!doneRes.ok) throw new Error(doneRes.json?.error || `回传失败 HTTP ${doneRes.status}`);
-        console.log(`[bridge] 任务 ${job.id} 已完成并回传`);
+        if (payload?.mcpAsync) {
+          await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
+            jobId: job.id,
+            deliveryMode: 'mcp_async',
+            ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+            progress: payload.progress,
+            logLine: payload.progress,
+          });
+          console.log(`[bridge] 任务 ${job.id} 已在 Antigravity App 拉起可见会话 (${payload.conversationId || 'pending'})，等待 MCP 自动交回`);
+        } else {
+          const doneRes = await apiJson(conn.baseUrl, conn.token, '/api/bridge/complete', 'POST', {
+            jobId: job.id,
+            ...payload,
+          });
+          if (!doneRes.ok) throw new Error(doneRes.json?.error || `回传失败 HTTP ${doneRes.status}`);
+          console.log(`[bridge] 任务 ${job.id} 已完成并回传`);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[bridge] 任务 ${job.id} 失败：`, msg);
-        await apiJson(baseUrl, token, '/api/bridge/fail', 'POST', { jobId: job.id, message: msg }).catch(() => undefined);
+        await apiJson(conn.baseUrl, conn.token, '/api/bridge/fail', 'POST', { jobId: job.id, message: msg }).catch(() => undefined);
       } finally {
         clearInterval(progTimer);
         activeControllers.delete(job.id);
@@ -608,6 +947,19 @@ const configPath = flags['config'] || path.join(homeDir, 'config.json');
 
 if (cmd === 'doctor') {
   await runDoctor(configPath);
+} else if (cmd === 'register') {
+  await runRegister({
+    baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
+    installToken: flags['install-token'] || process.env['XIANSUO_INSTALL_TOKEN'] || '',
+    homeDir,
+  });
+} else if (cmd === 'setup-sidecar') {
+  await runSetupSidecar({
+    sidecarId: flags['name'] || 'xiansuo-bridge',
+    projectId: flags['project-id'] || '',
+    enable: flags['enable'] === 'true',
+    homeDir,
+  });
 } else {
   await runDaemon({
     baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',

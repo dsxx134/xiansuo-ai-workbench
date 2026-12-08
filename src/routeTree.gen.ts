@@ -41,6 +41,7 @@ import { Route as ApiBridgeFailRouteImport } from './routes/api/bridge/fail'
 import { Route as ApiBridgeHeartbeatRouteImport } from './routes/api/bridge/heartbeat'
 import { Route as ApiBridgePollRouteImport } from './routes/api/bridge/poll'
 import { Route as ApiBridgeProgressRouteImport } from './routes/api/bridge/progress'
+import { Route as ApiBridgeRegisterRouteImport } from './routes/api/bridge/register'
 import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
 import { Route as PlaybooksIdVersionsRouteImport } from './routes/playbooks_.$id.versions'
 import { Route as TasksIdIndexRouteImport } from './routes/tasks/$id/index'
@@ -208,6 +209,11 @@ const ApiBridgeProgressRoute = ApiBridgeProgressRouteImport.update({
   path: '/api/bridge/progress',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBridgeRegisterRoute = ApiBridgeRegisterRouteImport.update({
+  id: '/api/bridge/register',
+  path: '/api/bridge/register',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPublicHealthRoute = ApiPublicHealthRouteImport.update({
   id: '/api/public/health',
   path: '/api/public/health',
@@ -262,6 +268,7 @@ export interface FileRoutesByFullPath {
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
+  '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -300,6 +307,7 @@ export interface FileRoutesByTo {
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
+  '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -339,6 +347,7 @@ export interface FileRoutesById {
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
+  '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks_/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -379,6 +388,7 @@ export interface FileRouteTypes {
     | '/api/bridge/heartbeat'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
+    | '/api/bridge/register'
     | '/api/public/health'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
@@ -417,6 +427,7 @@ export interface FileRouteTypes {
     | '/api/bridge/heartbeat'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
+    | '/api/bridge/register'
     | '/api/public/health'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
@@ -455,6 +466,7 @@ export interface FileRouteTypes {
     | '/api/bridge/heartbeat'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
+    | '/api/bridge/register'
     | '/api/public/health'
     | '/playbooks_/$id/versions'
     | '/tasks/$id/confirm'
@@ -494,6 +506,7 @@ export interface RootRouteChildren {
   ApiBridgeHeartbeatRoute: typeof ApiBridgeHeartbeatRoute
   ApiBridgePollRoute: typeof ApiBridgePollRoute
   ApiBridgeProgressRoute: typeof ApiBridgeProgressRoute
+  ApiBridgeRegisterRoute: typeof ApiBridgeRegisterRoute
   ApiPublicHealthRoute: typeof ApiPublicHealthRoute
   PlaybooksIdVersionsRoute: typeof PlaybooksIdVersionsRoute
   TasksIdConfirmRoute: typeof TasksIdConfirmRoute
@@ -726,6 +739,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiBridgeProgressRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/bridge/register': {
+      id: '/api/bridge/register'
+      path: '/api/bridge/register'
+      fullPath: '/api/bridge/register'
+      preLoaderRoute: typeof ApiBridgeRegisterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/health': {
       id: '/api/public/health'
       path: '/api/public/health'
@@ -792,6 +812,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiBridgeHeartbeatRoute: ApiBridgeHeartbeatRoute,
   ApiBridgePollRoute: ApiBridgePollRoute,
   ApiBridgeProgressRoute: ApiBridgeProgressRoute,
+  ApiBridgeRegisterRoute: ApiBridgeRegisterRoute,
   ApiPublicHealthRoute: ApiPublicHealthRoute,
   PlaybooksIdVersionsRoute: PlaybooksIdVersionsRoute,
   TasksIdConfirmRoute: TasksIdConfirmRoute,

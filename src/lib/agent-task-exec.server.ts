@@ -481,7 +481,7 @@ export interface SubmitStepOutputInput {
   agentName?: string | undefined;
 }
 
-export async function agentSubmitStepOutput({ db }: Caller, input: SubmitStepOutputInput) {
+export async function agentSubmitStepOutput({ db, userId }: Caller, input: SubmitStepOutputInput) {
   const { row, state } = await loadTask(db, input.taskId, input.revision);
   const step = state.steps.find((x) => x.id === input.stepId);
   if (!step) agentFail('没找到这一步');
@@ -535,6 +535,12 @@ export async function agentSubmitStepOutput({ db }: Caller, input: SubmitStepOut
     const made = resultsFor(state, next);
     savedRev = await saveState(db, row.id, row.revision, next, 'output', await withClient(db, next, made));
     await fileOutputs(db, made, row.id);
+    try {
+      const { syncBridgeJobOnStepSettled } = await import('./bridge.server');
+      await syncBridgeJobOnStepSettled({ db, userId }, { taskId: row.id, stepId: step.id, outcome: 'done', summary: input.summary || input.title });
+    } catch {
+      /* 同步跨设备状态失败不影响产出入库 */
+    }
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '交回步骤产出失败');
   }
@@ -553,11 +559,20 @@ export async function agentSubmitStepOutput({ db }: Caller, input: SubmitStepOut
   };
 }
 
-export async function agentFailTaskWork({ db }: Caller, input: { taskId: string; revision: number; message: string }) {
+export async function agentFailTaskWork({ db, userId }: Caller, input: { taskId: string; revision: number; message: string }) {
   const { row, state } = await loadTask(db, input.taskId, input.revision);
   if (state.working === null) agentFail('当前没有进行中的认领步骤或理解，不需要释放');
+  const stepId = state.working;
   const next = applyAction(state, { type: 'fail', message: input.message.trim().slice(0, 500) || '外部 Agent 未完成这一步' });
   const savedRev = await saveState(db, row.id, row.revision, next, 'fail');
+  if (stepId && stepId !== 'understand') {
+    try {
+      const { syncBridgeJobOnStepSettled } = await import('./bridge.server');
+      await syncBridgeJobOnStepSettled({ db, userId }, { taskId: row.id, stepId, outcome: 'failed', summary: input.message });
+    } catch {
+      /* ignore */
+    }
+  }
   return {
     task_id: row.id,
     revision: savedRev,

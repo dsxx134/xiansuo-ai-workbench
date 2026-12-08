@@ -1,12 +1,15 @@
 // 跨设备 CLI 桥与多设备实例管理纯规则（零 Node / DB 依赖，浏览器与服务端共用）。
-// 所有内部地址、tokenHash 不出服务端；危险步骤（publish/contact/spend）永远不能委派给外部设备。
+// 所有内部地址、tokenHash / installTokenHash 永不出服务端；危险步骤（publish/contact/spend）永远不能委派给外部设备。
 import { z } from 'zod';
 
 export const BRIDGE_DEVICE_LIMIT = 20;
 export const BRIDGE_JOB_LIMIT = 40;
 export const BRIDGE_LOG_LIMIT = 20;
 export const DEVICE_ONLINE_TTL_MS = 45_000;
+export const DEVICE_RECONNECTING_TTL_MS = 120_000;
+export const INSTALL_TOKEN_TTL_MS = 15 * 60_000;
 export const BRIDGE_POLL_WAIT_MAX_SEC = 25;
+export const BRIDGE_CONCURRENCY_MAX = 8;
 export const BRIDGE_RECORD_SEC_MIN = 5;
 export const BRIDGE_RECORD_SEC_MAX = 300;
 export const BRIDGE_RECORD_SEC_DEFAULT = 15;
@@ -20,6 +23,35 @@ export const BRIDGE_ROLE_LABEL: Record<BridgeDeviceRole, string> = {
   general: '通用电脑',
 };
 
+export const BRIDGE_CWD_MODES = ['direct', 'worktree'] as const;
+export type BridgeCwdMode = (typeof BRIDGE_CWD_MODES)[number];
+
+export const BRIDGE_CWD_MODE_LABEL: Record<BridgeCwdMode, string> = {
+  direct: '直接目录（串行）',
+  worktree: 'Git Worktree（并行隔离）',
+};
+
+export const BRIDGE_RUNTIME_STATUSES = ['available', 'missing', 'unauthenticated', 'error', 'offline'] as const;
+export type BridgeRuntimeStatus = (typeof BRIDGE_RUNTIME_STATUSES)[number];
+
+export const BRIDGE_RUNTIME_STATUS_LABEL: Record<BridgeRuntimeStatus, string> = {
+  available: '可用',
+  missing: '未检测到',
+  unauthenticated: '未登录授权',
+  error: '检测失败',
+  offline: '需 Sidecar/离线',
+};
+
+export type DeviceConnectionStatus = 'online' | 'reconnecting' | 'offline' | 'pending' | 'revoked';
+
+export const BRIDGE_CONN_STATUS_LABEL: Record<DeviceConnectionStatus, string> = {
+  online: '在线',
+  reconnecting: '最近失联',
+  offline: '离线',
+  pending: '待上线',
+  revoked: '已断开',
+};
+
 export interface BridgeAgentPreset {
   id: string;
   label: string;
@@ -28,11 +60,12 @@ export interface BridgeAgentPreset {
 }
 
 export const BRIDGE_AGENT_PRESETS: readonly BridgeAgentPreset[] = [
+  { id: 'agy-app', label: 'Antigravity App（可见会话）', kind: 'agent', hint: '经官方 Sidecar + agentapi 拉起桌面可见会话，支持原会话续跑与 MCP 自动回传' },
   { id: 'deepseek', label: 'DeepSeek（自动化）', kind: 'agent', hint: 'dsh CLI、DeepSeek 包装脚本或本机直连接口' },
   { id: 'claude', label: 'Claude Code', kind: 'agent', hint: '本地 claude CLI 无头执行' },
   { id: 'codex', label: 'Codex', kind: 'agent', hint: '本地 codex exec 自动化执行' },
   { id: 'hermes', label: 'Hermes', kind: 'agent', hint: '本地 hermes chat 命令行执行' },
-  { id: 'agy', label: 'Antigravity CLI', kind: 'agent', hint: '本地 agy 官方 CLI' },
+  { id: 'agy', label: 'Antigravity CLI', kind: 'agent', hint: '本地 agy 官方 CLI 无头执行' },
   { id: 'screen-record', label: '软件操作录屏（ffmpeg）', kind: 'recorder', hint: '采集测试机屏幕操作视频并抽帧预览' },
   { id: 'custom', label: '自定义本机脚本', kind: 'script', hint: '~/.xiansuo-bridge/config.json 登记的白名单命令' },
 ] as const;
@@ -44,6 +77,7 @@ export const stepExecutorSchema = z.object({
   agentId: z.string().max(80).default(''),
   agentLabel: z.string().max(120).default(''),
   cwd: z.string().max(300).default(''),
+  cwdMode: z.enum(BRIDGE_CWD_MODES).default('direct'),
 });
 export type StepExecutor = z.infer<typeof stepExecutorSchema>;
 
@@ -53,7 +87,7 @@ export function isDeviceExecutor(exec: StepExecutor | null | undefined): exec is
 
 export function executorKey(exec: StepExecutor | null | undefined): string {
   if (!isDeviceExecutor(exec)) return 'builtin';
-  return `device::${exec.deviceId}::${exec.agentId}`;
+  return `device::${exec.deviceId}::${exec.agentId}::${exec.cwdMode || 'direct'}::${exec.cwd.trim()}`;
 }
 
 export function executorLabel(exec: StepExecutor | null | undefined): string {
@@ -68,9 +102,18 @@ export const bridgeAgentSchema = z.object({
   label: z.string().min(1).max(120),
   kind: z.enum(['agent', 'recorder', 'script']).default('agent'),
   available: z.boolean().default(true),
+  status: z.enum(BRIDGE_RUNTIME_STATUSES).optional(),
   detail: z.string().max(240).default(''),
+  loginHint: z.string().max(240).default(''),
+  version: z.string().max(60).default(''),
+  supportsResume: z.boolean().default(false),
 });
 export type BridgeAgent = z.infer<typeof bridgeAgentSchema>;
+
+export function runtimeStatusOf(agent: Pick<BridgeAgent, 'available' | 'status'>): BridgeRuntimeStatus {
+  if (agent.status) return agent.status;
+  return agent.available ? 'available' : 'missing';
+}
 
 export const bridgeDeviceSchema = z.object({
   id: z.string().uuid(),
@@ -82,13 +125,26 @@ export const bridgeDeviceSchema = z.object({
   agents: z.array(bridgeAgentSchema).max(30).catch([]).default([]),
   tokenHash: z.string().max(128).default(''),
   tokenLast4: z.string().max(12).default(''),
+  installTokenHash: z.string().max(128).default(''),
+  installTokenExpiresAt: z.string().max(40).default(''),
+  maxConcurrency: z.number().int().min(1).max(BRIDGE_CONCURRENCY_MAX).default(1),
+  maxLoadAvg: z.number().nonnegative().default(0),
+  minFreeMemMb: z.number().int().nonnegative().default(0),
+  defaultCwd: z.string().max(300).default(''),
+  sidecarMode: z.boolean().default(false),
+  recentDirs: z.array(z.string().max(300)).max(20).catch([]).default([]),
+  loadAvg: z.number().nonnegative().optional(),
+  freeMemMb: z.number().int().nonnegative().optional(),
   sessionVersion: z.number().int().nonnegative().default(1),
   createdAt: z.string().max(40).default(''),
   lastSeenAt: z.string().max(40).default(''),
   revokedAt: z.string().max(40).default(''),
 });
 export type BridgeDevice = z.infer<typeof bridgeDeviceSchema>;
-export type PublicBridgeDevice = Omit<BridgeDevice, 'tokenHash'> & { online: boolean };
+export type PublicBridgeDevice = Omit<BridgeDevice, 'tokenHash' | 'installTokenHash'> & {
+  online: boolean;
+  connectionStatus: DeviceConnectionStatus;
+};
 
 export const bridgeArtifactSchema = z.object({
   kind: z.enum(['video', 'file', 'image']).default('file'),
@@ -107,6 +163,12 @@ export const bridgeJobSchema = z.object({
   agentId: z.string().min(1).max(80),
   agentLabel: z.string().max(120).default(''),
   cwd: z.string().max(300).default(''),
+  cwdMode: z.enum(BRIDGE_CWD_MODES).default('direct'),
+  deliveryMode: z.enum(['bridge_complete', 'mcp_async']).default('bridge_complete'),
+  conversationId: z.string().max(120).default(''),
+  resumeConversationId: z.string().max(120).default(''),
+  queueReason: z.string().max(240).default(''),
+  triggeredBy: z.string().max(80).default(''),
   taskId: z.string().max(80).default(''),
   taskTitle: z.string().max(120).default(''),
   stepId: z.string().max(80).default(''),
@@ -137,16 +199,30 @@ export interface PublicBridgeState {
   jobs: BridgeJob[];
 }
 
-export function isDeviceOnline(device: Pick<BridgeDevice, 'lastSeenAt' | 'revokedAt'>, nowMs = Date.now()): boolean {
-  if (device.revokedAt || !device.lastSeenAt) return false;
+export function deviceConnectionStatus(
+  device: Pick<BridgeDevice, 'lastSeenAt' | 'revokedAt'>,
+  nowMs = Date.now(),
+): DeviceConnectionStatus {
+  if (device.revokedAt) return 'revoked';
+  if (!device.lastSeenAt) return 'pending';
   const ts = Date.parse(device.lastSeenAt);
-  if (!Number.isFinite(ts)) return false;
-  return nowMs - ts <= DEVICE_ONLINE_TTL_MS;
+  if (!Number.isFinite(ts)) return 'pending';
+  const delta = nowMs - ts;
+  if (delta <= DEVICE_ONLINE_TTL_MS) return 'online';
+  if (delta <= DEVICE_RECONNECTING_TTL_MS) return 'reconnecting';
+  return 'offline';
 }
 
-export function stripBridgeSecrets(state: BridgeState): { devices: Omit<BridgeDevice, 'tokenHash'>[]; jobs: BridgeJob[] } {
+export function isDeviceOnline(device: Pick<BridgeDevice, 'lastSeenAt' | 'revokedAt'>, nowMs = Date.now()): boolean {
+  return deviceConnectionStatus(device, nowMs) === 'online';
+}
+
+export function stripBridgeSecrets(state: BridgeState): {
+  devices: Omit<BridgeDevice, 'tokenHash' | 'installTokenHash'>[];
+  jobs: BridgeJob[];
+} {
   return {
-    devices: state.devices.map(({ tokenHash: _hash, ...rest }) => rest),
+    devices: state.devices.map(({ tokenHash: _hash, installTokenHash: _ih, ...rest }) => rest),
     jobs: state.jobs,
   };
 }
@@ -154,10 +230,18 @@ export function stripBridgeSecrets(state: BridgeState): { devices: Omit<BridgeDe
 export function toPublicBridgeDevices(devices: BridgeDevice[], nowMs = Date.now()): PublicBridgeDevice[] {
   return devices
     .filter((d) => !d.revokedAt)
-    .map(({ tokenHash: _hash, ...rest }) => ({
-      ...rest,
-      online: isDeviceOnline(rest, nowMs),
-    }));
+    .map(({ tokenHash: _hash, installTokenHash: _ih, ...rest }) => {
+      const connectionStatus = deviceConnectionStatus(rest, nowMs);
+      return {
+        ...rest,
+        online: connectionStatus === 'online',
+        connectionStatus,
+      };
+    });
+}
+
+export function normalizeDirKey(cwd: string): string {
+  return cwd.trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
 }
 
 export function activeJobForStep(jobs: readonly BridgeJob[], taskId: string, stepId: string): BridgeJob | null {
@@ -166,6 +250,47 @@ export function activeJobForStep(jobs: readonly BridgeJob[], taskId: string, ste
 
 export function latestJobForStep(jobs: readonly BridgeJob[], taskId: string, stepId: string): BridgeJob | null {
   return jobs.find((j) => j.kind === 'task_step' && j.taskId === taskId && j.stepId === stepId) ?? null;
+}
+
+export function latestConversationForTask(jobs: readonly BridgeJob[], taskId: string, deviceId?: string): BridgeJob | null {
+  return (
+    jobs.find(
+      (j) =>
+        j.taskId === taskId &&
+        !!j.conversationId.trim() &&
+        (!deviceId || j.deviceId === deviceId),
+    ) ?? null
+  );
+}
+
+export function computeJobQueueReason(
+  device: Pick<BridgeDevice, 'maxConcurrency' | 'maxLoadAvg' | 'minFreeMemMb' | 'loadAvg' | 'freeMemMb' | 'lastSeenAt' | 'revokedAt'>,
+  runningJobs: readonly Pick<BridgeJob, 'cwd' | 'cwdMode' | 'deliveryMode'>[],
+  queuedAheadCount: number,
+  targetJob: Pick<BridgeJob, 'cwd' | 'cwdMode'>,
+  nowMs = Date.now(),
+): string {
+  if (!isDeviceOnline(device, nowMs)) {
+    return '设备当前离线，上线后自动领取';
+  }
+  const occupying = runningJobs.filter((j) => j.deliveryMode !== 'mcp_async');
+  if (device.maxLoadAvg > 0 && device.loadAvg !== undefined && device.loadAvg > device.maxLoadAvg) {
+    return `设备负载 ${device.loadAvg.toFixed(1)} 超过保护上限 ${device.maxLoadAvg}，回落后自动开始`;
+  }
+  if (device.minFreeMemMb > 0 && device.freeMemMb !== undefined && device.freeMemMb < device.minFreeMemMb) {
+    return `可用内存 ${device.freeMemMb}MB 低于阈值 ${device.minFreeMemMb}MB，释放后自动开始`;
+  }
+  if (occupying.length >= device.maxConcurrency) {
+    return `设备并发已满（运行中 ${occupying.length}/${device.maxConcurrency}），完成后自动接力`;
+  }
+  const dirKey = targetJob.cwdMode === 'direct' ? normalizeDirKey(targetJob.cwd) : '';
+  if (dirKey && occupying.some((j) => j.cwdMode === 'direct' && normalizeDirKey(j.cwd) === dirKey)) {
+    return `工作目录正在运行其他任务，串行锁等待释放…`;
+  }
+  if (queuedAheadCount > 0) {
+    return `前面还有 ${queuedAheadCount} 件排队中，马上领取…`;
+  }
+  return '等待设备心跳领取…';
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -193,17 +318,17 @@ function base64UrlToUuid(raw: string): string | null {
   }
 }
 
-export function formatBridgeToken(ownerId: string, deviceId: string, secret: string): string {
+function formatPrefixedToken(prefix: 'xsb_' | 'xbi_', ownerId: string, deviceId: string, secret: string): string {
   if (!UUID_RE.test(ownerId) || !UUID_RE.test(deviceId) || !B64URL_RE.test(secret)) {
     throw new Error('设备凭据参数不合法');
   }
-  return `xsb_${uuidToBase64Url(ownerId)}.${deviceId}.${secret}`;
+  return `${prefix}${uuidToBase64Url(ownerId)}.${deviceId}.${secret}`;
 }
 
-export function parseBridgeToken(raw: string): { ownerId: string; deviceId: string; secret: string } | null {
+function parsePrefixedToken(prefix: 'xsb_' | 'xbi_', raw: string): { ownerId: string; deviceId: string; secret: string } | null {
   const token = raw.trim();
-  if (!token.startsWith('xsb_') || token.length > 260) return null;
-  const parts = token.slice(4).split('.');
+  if (!token.startsWith(prefix) || token.length > 260) return null;
+  const parts = token.slice(prefix.length).split('.');
   if (parts.length !== 3) return null;
   const ownerId = base64UrlToUuid(parts[0] ?? '');
   const deviceId = parts[1] ?? '';
@@ -211,3 +336,15 @@ export function parseBridgeToken(raw: string): { ownerId: string; deviceId: stri
   if (!ownerId || !UUID_RE.test(deviceId) || !B64URL_RE.test(secret)) return null;
   return { ownerId, deviceId, secret };
 }
+
+export const formatBridgeToken = (ownerId: string, deviceId: string, secret: string): string =>
+  formatPrefixedToken('xsb_', ownerId, deviceId, secret);
+
+export const parseBridgeToken = (raw: string): { ownerId: string; deviceId: string; secret: string } | null =>
+  parsePrefixedToken('xsb_', raw);
+
+export const formatInstallToken = (ownerId: string, deviceId: string, secret: string): string =>
+  formatPrefixedToken('xbi_', ownerId, deviceId, secret);
+
+export const parseInstallToken = (raw: string): { ownerId: string; deviceId: string; secret: string } | null =>
+  parsePrefixedToken('xbi_', raw);
