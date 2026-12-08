@@ -1,0 +1,99 @@
+// SOP 两个版本之间的差异：纯规则，只比较不改动。步骤按 id 对应，id 对不上再按标题对应。
+import type { WorkflowStep } from './workbench-engine';
+import { skillRefKey } from './skills';
+
+export interface FieldChange { label: string; before: string; after: string }
+export interface RuleLine { type: 'same' | 'added' | 'removed'; text: string }
+export interface StepDiff {
+  status: 'same' | 'changed' | 'added' | 'removed';
+  before: WorkflowStep | null;
+  after: WorkflowStep | null;
+  // 在各自版本里是第几步（从 1 起），没有则为 0。
+  beforeNo: number;
+  afterNo: number;
+  moved: boolean;
+  changes: FieldChange[];
+  // 这一步的写作要求（步骤说明）逐行对比。
+  rules: RuleLine[];
+}
+export interface SopDiff { steps: StepDiff[]; added: number; removed: number; changed: number; same: number }
+
+const KIND_LABEL: Record<WorkflowStep['kind'], string> = { work: 'AI 来做', publish: '你本人去发布', contact: '你本人去联系', spend: '你本人去付款' };
+const NEED_LABEL: Record<string, string> = { business: '业务资料', client: '客户资料', knowledge: '知识库' };
+const yes = (v: boolean) => (v ? '是' : '否');
+const none = (v: string) => v.trim() || '（无）';
+
+const lines = (text: string) => text.split('\n').map((l) => l.trim()).filter(Boolean);
+
+// 逐行对比（最长公共子序列）：保持原顺序，标出新增与删去的行。
+export function diffLines(before: string, after: string): RuleLine[] {
+  const a = lines(before); const b = lines(after);
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+  const out: RuleLine[] = [];
+  let i = 0; let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { out.push({ type: 'same', text: a[i]! }); i++; j++; }
+    else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) { out.push({ type: 'removed', text: a[i]! }); i++; }
+    else { out.push({ type: 'added', text: b[j]! }); j++; }
+  }
+  while (i < a.length) out.push({ type: 'removed', text: a[i++]! });
+  while (j < b.length) out.push({ type: 'added', text: b[j++]! });
+  return out;
+}
+
+function fieldChanges(a: WorkflowStep, b: WorkflowStep): FieldChange[] {
+  const rows: [string, string, string][] = [
+    ['步骤名称', a.title, b.title],
+    ['谁来做', KIND_LABEL[a.kind], KIND_LABEL[b.kind]],
+    ['做完要你确认', yes(a.requiresConfirmation), yes(b.requiresConfirmation)],
+    ['有疑问先停下', yes(!!a.pauseOnQuestion), yes(!!b.pauseOnQuestion)],
+    ['开始前要你补充', none(a.ask), none(b.ask)],
+    ['用到的资料', none(a.needs.map((n) => NEED_LABEL[n] ?? n).join('、')), none(b.needs.map((n) => NEED_LABEL[n] ?? n).join('、'))],
+    ['产出类型', a.output, b.output],
+    ['产出名称', none(a.outputName), none(b.outputName)],
+    ['存到知识库', none(a.outputPath), none(b.outputPath)],
+  ];
+  const out = rows.filter(([, x, y]) => x !== y).map(([label, before, after]) => ({ label, before, after }));
+  if (skillRefKey(a.skill) !== skillRefKey(b.skill)) out.push({ label: '写法规范（Skill）', before: a.skill?.name || '（无）', after: b.skill?.name || '（无）' });
+  return out;
+}
+
+export function diffSteps(from: WorkflowStep[], to: WorkflowStep[]): SopDiff {
+  const used = new Set<number>();
+  const pair = to.map((s) => {
+    let idx = from.findIndex((f, i) => !used.has(i) && f.id === s.id);
+    if (idx >= 0) used.add(idx);
+    return idx;
+  });
+  to.forEach((s, k) => {
+    if (pair[k]! >= 0) return;
+    const idx = from.findIndex((f, i) => !used.has(i) && f.title.trim() === s.title.trim());
+    if (idx >= 0) { used.add(idx); pair[k] = idx; }
+  });
+  // 对应上的步骤里，相对先后变了的算“挪了位置”。
+  const matched = pair.filter((i) => i >= 0);
+  let maxSeen = -1;
+  const movedSet = new Set<number>();
+  for (const i of matched) { if (i < maxSeen) movedSet.add(i); else maxSeen = i; }
+
+  const steps: StepDiff[] = to.map((s, k) => {
+    const i = pair[k]!;
+    if (i < 0) return { status: 'added', before: null, after: s, beforeNo: 0, afterNo: k + 1, moved: false, changes: [], rules: lines(s.detail).map((text) => ({ type: 'added' as const, text })) };
+    const f = from[i]!;
+    const changes = fieldChanges(f, s);
+    const rules = diffLines(f.detail, s.detail);
+    const moved = movedSet.has(i);
+    const changed = changes.length > 0 || moved || rules.some((r) => r.type !== 'same');
+    return { status: changed ? 'changed' : 'same', before: f, after: s, beforeNo: i + 1, afterNo: k + 1, moved, changes, rules };
+  });
+  // 删去的步骤插回它原来大致所在的位置。
+  from.forEach((f, i) => {
+    if (used.has(i)) return;
+    const entry: StepDiff = { status: 'removed', before: f, after: null, beforeNo: i + 1, afterNo: 0, moved: false, changes: [], rules: lines(f.detail).map((text) => ({ type: 'removed' as const, text })) };
+    const at = steps.findIndex((d) => d.beforeNo > i + 1);
+    if (at < 0) steps.push(entry); else steps.splice(at, 0, entry);
+  });
+  const count = (st: StepDiff['status']) => steps.filter((d) => d.status === st).length;
+  return { steps, added: count('added'), removed: count('removed'), changed: count('changed'), same: count('same') };
+}

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useServerFn } from '@tanstack/react-start';
-import { BookOpen, Check, ImagePlus, Paperclip, X } from 'lucide-react';
+import { BookOpen, Check, ImagePlus, Loader2, Paperclip, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -20,12 +20,15 @@ export interface SupplementDraft {
 // 统一的补充输入区：文字 + 引用知识库文件 + 附文件/图片（支持直接 Ctrl+V 粘贴截图）。
 export function SupplementComposer({
   label, placeholder, value, onChange, materialIds, onMaterialIds, images, onImages,
-  chips, disabled = false, compact = false, maxLength = 2000,
+  chips, disabled = false, compact = false, maxLength = 2000, roomy = false, inline = false, actions,
 }: {
   label: string; placeholder: string; value: string; onChange: (v: string) => void;
   materialIds: string[]; onMaterialIds: (ids: string[]) => void;
   images: ImageRef[]; onImages: (imgs: ImageRef[]) => void;
   chips?: readonly string[]; disabled?: boolean; compact?: boolean; maxLength?: number;
+  // roomy：首页交代一件事用的大输入区，外框由页面自己画。
+  roomy?: boolean;
+  inline?: boolean; actions?: ReactNode;
 }) {
   const wb = useWorkbench();
   const search = useServerFn(searchKnowledge);
@@ -34,6 +37,8 @@ export function SupplementComposer({
   const [hits, setHits] = useState<Record<string, string>>({});
   const [reading, setReading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { const el = areaRef.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 128)}px`; }, [value]);
 
   useEffect(() => {
     const t = q.trim();
@@ -80,45 +85,7 @@ export function SupplementComposer({
     void addFiles(imgs);
   };
 
-  return (
-    <div className="rounded-xl border border-input bg-card p-2.5 focus-within:border-primary" data-testid="supplement-composer">
-      <Textarea
-        aria-label={label}
-        value={value}
-        maxLength={maxLength}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-        onPaste={onPaste}
-        placeholder={placeholder}
-        className={`${compact ? 'min-h-16' : 'min-h-20'} resize-y border-0 bg-transparent p-1 text-sm shadow-none focus-visible:ring-0`}
-      />
-      {(chosen.length > 0 || images.length > 0) && (
-        <div className="mt-2 flex flex-wrap gap-1.5 border-t border-border/60 pt-2" aria-label="本次附带的资料和图片">
-          {chosen.map((m) => (
-            <span key={m.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-primary/30 bg-primary-soft py-0.5 pl-2 pr-1 text-xs text-primary" data-testid="cited-material">
-              <BookOpen className="size-3 shrink-0" />
-              <span className="truncate">{materialName(m, wb.demoMode)}</span>
-              <button type="button" aria-label={`移除引用 ${materialName(m, wb.demoMode)}`} disabled={disabled} onClick={() => toggleMat(m.id)} className="rounded-full p-0.5 hover:text-destructive"><X className="size-3" /></button>
-            </span>
-          ))}
-          {images.map((im, i) => (
-            <span key={`${im.name}-${i}`} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted p-1 pr-1.5 text-xs" data-testid="attached-image">
-              <img src={im.dataUrl} alt={im.name} className="size-7 rounded object-cover" />
-              <span className="max-w-28 truncate">{im.name}</span>
-              <button type="button" aria-label={`移除图片 ${im.name}`} disabled={disabled} onClick={() => onImages(images.filter((_, idx) => idx !== i))} className="rounded-full p-0.5 text-muted-foreground hover:text-destructive"><X className="size-3" /></button>
-            </span>
-          ))}
-        </div>
-      )}
-      {wb.userId && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
-          <Popover open={open} onOpenChange={setOpen}>
-            <PopoverTrigger asChild>
-              <Button type="button" variant="ghost" size="sm" disabled={disabled} className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" data-testid="cite-kb-btn">
-                <BookOpen className="size-3.5" />引用知识库{materialIds.length ? ` (${materialIds.length})` : ''}
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-80 p-0" align="start">
+  const picker = (
               <Command shouldFilter={false}>
                 <CommandInput value={q} onValueChange={setQ} placeholder="搜知识库标题、分类或正文…" />
                 <CommandList>
@@ -140,9 +107,95 @@ export function SupplementComposer({
                   </CommandGroup>
                 </CommandList>
               </Command>
+  );
+  const tags = (
+    <>
+      {(chosen.length > 0 || images.length > 0) && (
+        <div className="mt-2 flex flex-wrap gap-1.5 border-t border-border/60 pt-2" aria-label="本次附带的资料和图片">
+          {chosen.map((m) => (
+            <span key={m.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-primary/30 bg-primary-soft py-0.5 pl-2 pr-1 text-xs text-primary" data-testid="cited-material">
+              <BookOpen className="size-3 shrink-0" />
+              <span className="truncate">{materialName(m, wb.demoMode)}</span>
+              <button type="button" aria-label={`移除引用 ${materialName(m, wb.demoMode)}`} disabled={disabled} onClick={() => toggleMat(m.id)} className="rounded-full p-0.5 hover:text-destructive"><X className="size-3" /></button>
+            </span>
+          ))}
+          {images.map((im, i) => (
+            <span key={`${im.name}-${i}`} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted p-1 pr-1.5 text-xs" data-testid="attached-image">
+              <img src={im.dataUrl} alt={im.name} className="size-7 rounded object-cover" />
+              <span className="max-w-28 truncate">{im.name}</span>
+              <button type="button" aria-label={`移除图片 ${im.name}`} disabled={disabled} onClick={() => onImages(images.filter((_, idx) => idx !== i))} className="rounded-full p-0.5 text-muted-foreground hover:text-destructive"><X className="size-3" /></button>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+  const fileInput = (
+          <input ref={fileRef} type="file" multiple accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*,image/png,image/jpeg,image/webp,image/gif" aria-label="附文件或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; void addFiles(list); }} />
+  );
+
+  // inline：卡片里回答用的小输入。一行高、写多了自己长高；引用知识库和附件收进左边一个「+」；按钮跟在同一行。
+  if (inline) return (
+    <div className="rounded-xl border border-input bg-card px-1.5 py-1 focus-within:border-primary" data-testid="supplement-composer">
+      <div className="flex flex-wrap items-end gap-1">
+        {wb.userId && (
+          <Popover open={open} onOpenChange={setOpen}>
+            <PopoverTrigger asChild>
+              <Button type="button" variant="ghost" size="icon" disabled={disabled || reading} aria-label="引用知识库，或附文件、图片" title="引用知识库，或附文件、图片（也可以直接粘贴截图）" className="size-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground" data-testid="cite-kb-btn">
+                {reading ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="w-80 p-0" align="start" side="top">
+              <button type="button" onClick={() => { setOpen(false); fileRef.current?.click(); }} className="flex w-full items-center gap-2 border-b border-border px-3 py-2 text-left text-sm hover:bg-muted" data-testid="attach-file-btn"><Paperclip className="size-4 text-muted-foreground" />附文件 / 图片</button>
+              {picker}
             </PopoverContent>
           </Popover>
-          <input ref={fileRef} type="file" multiple accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/*,image/png,image/jpeg,image/webp,image/gif" aria-label="附文件或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; void addFiles(list); }} />
+        )}
+        {fileInput}
+        <Textarea
+          ref={areaRef}
+          rows={1}
+          aria-label={label}
+          value={value}
+          maxLength={maxLength}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          onPaste={onPaste}
+          placeholder={placeholder}
+          className="max-h-32 min-h-8 min-w-40 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-sm shadow-none focus-visible:ring-0 md:text-sm"
+        />
+        {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 pb-0.5">{actions}</div>}
+      </div>
+      {tags}
+    </div>
+  );
+
+  return (
+    <div className={roomy ? '' : 'rounded-xl border border-input bg-card p-2.5 focus-within:border-primary'} data-testid="supplement-composer">
+      <Textarea
+        aria-label={label}
+        value={value}
+        maxLength={maxLength}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        onPaste={onPaste}
+        placeholder={placeholder}
+        className={`${roomy ? 'min-h-28 resize-none text-base' : `${compact ? 'min-h-16' : 'min-h-20'} resize-y text-sm`} border-0 bg-transparent p-1 shadow-none focus-visible:ring-0`}
+      />
+      {tags}
+      {wb.userId && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+          <Popover open={open} onOpenChange={setOpen}>
+            <PopoverTrigger asChild>
+              <Button type="button" variant="ghost" size="sm" disabled={disabled} className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" data-testid="cite-kb-btn">
+                <BookOpen className="size-3.5" />引用知识库{materialIds.length ? ` (${materialIds.length})` : ''}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="w-80 p-0" align="start">
+              {picker}
+            </PopoverContent>
+          </Popover>
+          {fileInput}
           <Button type="button" variant="ghost" size="sm" disabled={disabled || reading} onClick={() => fileRef.current?.click()} className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" data-testid="attach-file-btn">
             {images.length ? <ImagePlus className="size-3.5" /> : <Paperclip className="size-3.5" />}{reading ? '读取中…' : '附文件 / 图片'}
           </Button>

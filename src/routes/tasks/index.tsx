@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { CalendarRange, Check, ChevronRight, FileText, Flag, Folder, FolderInput, History, Inbox, ListTree, Loader2, Pencil, Sparkles, Timer, Trash2, X } from "lucide-react";
+import { CalendarRange, Check, ChevronRight, FileText, Flag, Folder, FolderInput, History, Inbox, LayoutGrid, List, ListTree, Loader2, Pencil, Plus, Sparkles, Table2, Timer, Trash2, X } from "lucide-react";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide } from "lucide-react";
 import { createContext, useContext, useState } from "react";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
@@ -10,23 +10,33 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { PageHeader, StageBadge, StageIcon, StepBar } from "@/components/workbench/bits";
 import { ResultTools, TaskListTools } from "@/components/workbench/PageTools";
-import { HORIZON_LABEL, PRIORITIES, PRIORITY_LABEL, UNGROUPED, VIEWS, applyChanges, changedIds, cleanProject, groupNested, parseDims, stageOf, type Layout, type NestedGroup, type Priority, type View } from "@/lib/task-tree";
+import { TaskListChat } from "@/components/workbench/TaskListChat";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { HORIZON_LABEL, PRIORITIES, PRIORITY_LABEL, TURNS, TURN_LABEL, UNGROUPED, VIEWS, TABLE_COLS, TABLE_COL_LABEL, applyChanges, changedIds, cleanProject, flattenGroups, groupByTurn, groupNested, parseCol, parseDims, parseMode, sortRows, stageOf, type Layout, type Mode, type NestedGroup, type Priority, type TableCol, type Turn, type View } from "@/lib/task-tree";
 import { listLayoutBackups, restoreLayout } from "@/lib/workbench.functions";
 import { layoutOf, stateOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/tasks/")({
   // by：依次按哪些条件分组（逗号分隔，有先后）；desc：其中哪些层倒序。旧的 view 参数当作只按那一个条件。
-  validateSearch: (search: Record<string, unknown>): { by?: string; desc?: string } => {
-    const dims = parseDims(search["by"] ?? search["view"]);
+  // 没有 by：默认清单（现在轮到谁）。有 by：整理视图。p：只看某个项目。
+  // mode：画册 / 表格（不写就是清单或任务树）；sort + dir：表格点列头排序。
+  validateSearch: (search: Record<string, unknown>): { by?: string; desc?: string; p?: string; mode?: Mode; sort?: TableCol; dir?: "desc" } => {
+    const raw = search["by"] ?? search["view"];
+    const p = typeof search["p"] === "string" ? search["p"].slice(0, 40) : "";
+    const mode = parseMode(search["mode"]);
+    const sort = mode === "table" ? parseCol(search["sort"]) : undefined;
+    const extra = { ...(mode ? { mode } : {}), ...(sort ? { sort, ...(search["dir"] === "desc" ? { dir: "desc" as const } : {}) } : {}) };
+    if (!raw && !mode) return p ? { p } : {};
+    const dims = parseDims(raw ?? "status");
     const desc = parseDims(search["desc"] ?? "").filter((d) => dims.includes(d) && String(search["desc"] ?? "").includes(d));
-    return { ...(dims.join(",") !== "project" ? { by: dims.join(",") } : {}), ...(desc.length ? { desc: desc.join(",") } : {}) };
+    return { by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}), ...extra };
   },
   head: () => ({
     meta: [
       { title: "任务清单 · 线索 AI" },
-      { name: "description", content: "所有交给 AI 的事和做出的成果，按项目归在一棵树里。" },
+      { name: "description", content: "先看等你处理的事，其余 AI 在做；做完的成果也从这里取。" },
       { property: "og:title", content: "任务清单 · 线索 AI" },
-      { property: "og:description", content: "所有交给 AI 的事和做出的成果，按项目归在一棵树里。" },
+      { property: "og:description", content: "先看等你处理的事，其余 AI 在做；做完的成果也从这里取。" },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
     ],
@@ -36,7 +46,7 @@ export const Route = createFileRoute("/tasks/")({
 
 const VIEW_LABEL: Record<View, string> = { project: "按项目", status: "按状态", priority: "按优先级", horizon: "按长短期" };
 const PRIORITY_TONE: Record<Priority, string> = { high: "bg-attention-soft text-attention-foreground", medium: "bg-primary-soft text-accent-foreground", low: "bg-muted text-muted-foreground" };
-type Node = Layout & { sop: string; stage: ReturnType<typeof stageOf>; updatedAt: string; title: string; was: Layout; changed: boolean; sample: boolean; confirming: boolean; done: number; total: number; doing: string; steps: { id: string; title: string; status: string }[] };
+type Node = Layout & { sop: string; stage: ReturnType<typeof stageOf>; updatedAt: string; title: string; was: Layout; changed: boolean; sample: boolean; todo: string; done: number; total: number; doing: string; steps: { id: string; title: string; status: string }[] };
 
 // 多选删除：进入“选择”后每行出现勾选框；平时每行末尾有一个删除按钮。
 const Picking = createContext<{ on: boolean; picked: Set<string>; toggle: (id: string) => void; ask: (ids: string[]) => void }>({ on: false, picked: new Set(), toggle: () => undefined, ask: () => undefined });
@@ -47,15 +57,27 @@ function TasksPage() {
   const dims = parseDims(search.by);
   const desc = search.desc ? parseDims(search.desc) : [];
   const view: View = dims[0] ?? "project";
-  const searchFor = (nextDims: View[], nextDesc: View[]) => { const d = nextDesc.filter((x) => nextDims.includes(x)); return { ...(nextDims.join(",") !== "project" ? { by: nextDims.join(",") } : {}), ...(d.length ? { desc: d.join(",") } : {}) }; };
   const proposal = wb.layoutProposal;
+  // 画册 / 表格：只是换个看法，分组和正倒序照旧；AI 提了整理方案时先回到任务树看清楚改了哪几件。
+  const mode = proposal ? undefined : search.mode;
+  const keep = { ...(mode ? { mode } : {}), ...(mode === "table" && search.sort ? { sort: search.sort, ...(search.dir ? { dir: search.dir } : {}) } : {}) };
+  const searchFor = (nextDims: View[], nextDesc: View[]) => { const d = nextDesc.filter((x) => nextDims.includes(x)); return { by: nextDims.join(","), ...(d.length ? { desc: d.join(",") } : {}), ...keep }; };
+  // 平时是清单；点“任务树”或 AI 提了整理方案时，才换成可以分组、拖动、改标签的整理视图。
+  const organize = (!!search.by && !mode) || !!proposal;
+  const grouped = organize || !!mode;
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatSheet, setChatSheet] = useState(false);
+  const canChat = !!wb.userId;
+  const side = canChat && chatOpen;
+  const plan = wb.taskPlan;
+  const [creating, setCreating] = useState("");
   const base = wb.tasks.map(layoutOf);
   const shown = proposal ? applyChanges(base, proposal) : base;
   const changed = new Set(proposal ? changedIds(base, shown) : []);
   const byId = new Map(shown.map((l) => [l.id, l]));
   const nodes: Node[] = wb.tasks.map((t) => {
     const st = stateOf(t); const was = layoutOf(t);
-    return { ...(byId.get(t.id) ?? was), sop: st.sample ? "" : st.playbookTitle, was, changed: changed.has(t.id), stage: stageOf(st), updatedAt: t.updated_at, title: t.title, sample: st.sample, confirming: st.status === "confirming", done: st.steps.filter((s) => s.status === "done").length, total: st.steps.length, doing: st.steps.find((s) => s.status === "doing")?.title ?? "", steps: st.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })) };
+    return { ...(byId.get(t.id) ?? was), sop: st.sample ? "" : st.playbookTitle, was, changed: changed.has(t.id), stage: stageOf(st), updatedAt: t.updated_at, title: t.title, sample: st.sample, todo: todoOf(st), done: st.steps.filter((s) => s.status === "done").length, total: st.steps.length, doing: st.steps.find((s) => s.status === "doing")?.title ?? "", steps: st.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })) };
   });
   const groups = groupNested(nodes, dims, desc);
   const projects = [...new Set(nodes.map((n) => n.project).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh"));
@@ -76,25 +98,65 @@ function TasksPage() {
   const adopt = async () => { if (!proposal) return; const n = proposal.length; if (await wb.changeLayout(proposal, "AI 整理之前")) { wb.setLayoutProposal(null); toast.success(`已调整 ${n} 件。改动前的结构已备份，可在“还原”里找回`); } };
 
   return (
-    <div className="mx-auto max-w-4xl px-5 pb-16 pt-6 md:px-8">
+    <div className={side ? "mx-auto max-w-4xl px-5 md:px-8 xl:grid xl:max-w-[84rem] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-6" : ""}>
+    <div className={`mx-auto w-full pb-16 pt-6 ${side ? "min-w-0 max-w-none" : `px-5 md:px-8 ${mode === "table" ? "max-w-6xl" : "max-w-4xl"}`}`}>
       <TaskListTools tasks={wb.tasks} /><ResultTools results={wb.results} />
       <ConfirmDelete open={!!doomed} onOpenChange={(o) => { if (!o) setDoomed(null); }} title={doomedTasks.length === 1 ? `删除「${wb.mask(doomedTasks[0]?.title ?? "")}」？` : `删除这 ${doomedTasks.length} 件任务？`}
-        onConfirm={async () => { const n = doomedTasks.length; const ok = await wb.removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
+        onConfirm={async () => { const n = doomedTasks.length; const ok = await wb.removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); if (plan) wb.setTaskPlan({ create: plan.create, remove: [] }); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
         <p>会一起删掉：这{doomedTasks.length > 1 ? "些" : "件"}任务的步骤进度和过程记录{doomedResults ? `、名下的 ${doomedResults} 份成果` : ""}。删除后不能恢复。</p>
         <p>会保留：所用的 SOP、知识库里的资料。</p>
         {doomedFiles > 0 && <label className="flex items-start gap-2 text-foreground"><input type="checkbox" className="mt-1" checked={withFiles} onChange={(e) => setWithFiles(e.target.checked)} /><span>同时删除它归档到知识库的 {doomedFiles} 份产出文件（不勾就留在知识库里）</span></label>}
         {doomedTasks.some((t) => t.stage === "running") && <p className="text-attention-foreground">其中有 AI 正在做的任务，没做完的那份结果会作废。</p>}
       </ConfirmDelete>
       <Picking.Provider value={{ on: picking, picked, toggle, ask: (ids) => { setWithFiles(false); setDoomed(ids); } }}>
-      <PageHeader icon={ListTree} title="任务清单" hint="每件事到哪一步、做出了什么，都在这棵树里。">
+      <PageHeader icon={ListTree} title="任务清单" hint={organize ? "任务树：按项目、优先级、长短期归类。只改归在哪，不动任务和成果。" : mode ? "换个看法：分组和排序照旧，点任何一件直接去处理。" : "先处理等你的事，其余 AI 在做。"}>
+        {canChat && <Button variant="outline" size="sm" data-testid="tasks-chat-open" className={chatOpen ? "xl:hidden" : ""} onClick={() => { if (window.matchMedia("(min-width: 1280px)").matches) setChatOpen(true); else setChatSheet(true); }}><Sparkles className="size-4" />和 AI 说</Button>}
         {nodes.length > 0 && (picking
           ? <><Button size="sm" variant="destructive" disabled={!picked.size || locked} onClick={() => { setWithFiles(false); setDoomed([...picked]); }}><Trash2 className="size-4" />删除所选（{picked.size}）</Button><Button size="sm" variant="ghost" onClick={() => { setPicking(false); setPicked(new Set()); }}>取消</Button></>
           : <Button size="sm" variant="ghost" onClick={() => setPicking(true)}>选择</Button>)}
-        {wb.userId && <Backups disabled={locked} />}
+        {organize && wb.userId && <Backups disabled={locked} />}
       </PageHeader>
 
-      {nodes.length > 0 && (
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+      {nodes.length > 0 && !proposal && (
+        <div role="group" aria-label="换个看法" data-testid="view-switch" className="mt-5 inline-flex rounded-xl border border-border bg-card p-0.5 text-sm">
+          {([["list", "清单", List, {}], ["tree", "任务树", FolderInput, { by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}) }], ["gallery", "画册", LayoutGrid, { by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}), mode: "gallery" as const }], ["table", "表格", Table2, { by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}), mode: "table" as const }]] as const).map(([k, label, Icon, to]) => {
+            const on = k === "list" ? !grouped : k === "tree" ? organize : mode === k;
+            return <Link key={k} to="/tasks" search={to} aria-pressed={on} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors ${on ? "bg-primary-soft font-medium text-primary" : "text-muted-foreground hover:text-foreground"}`}><Icon className="size-3.5" />{label}</Link>;
+          })}
+        </div>
+      )}
+
+      {plan && (
+        <section aria-label="AI 提的新建和删除" data-testid="task-plan" className="mt-4 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-attention-foreground"><span className="font-medium">这是 AI 列的方案，还没有做。</span>逐项点了才生效。</p>
+            <button type="button" aria-label="收起这份方案" onClick={() => wb.setTaskPlan(null)} className="rounded-md p-1 text-attention-foreground hover:bg-card"><X className="size-4" /></button>
+          </div>
+          {plan.create.length > 0 && (
+            <ul className="mt-3 space-y-2" aria-label="建议新建">
+              {plan.create.map((text) => (
+                <li key={text} className="flex items-start gap-3 rounded-xl border border-border bg-card px-3 py-2">
+                  <Plus className="mt-0.5 size-4 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap leading-relaxed">{wb.mask(text)}<span className="mt-0.5 block text-xs text-muted-foreground">新建后先等你确认 AI 的理解，不会自己开跑。</span></span>
+                  <Button size="sm" disabled={!!creating || wb.busy} data-testid="plan-create" onClick={async () => { setCreating(text); const id = await wb.submit(text); setCreating(""); if (id) { wb.setTaskPlan({ create: plan.create.filter((x) => x !== text), remove: plan.remove }); toast.success("已新建，在「等我处理」里"); } }}>{creating === text ? <Loader2 className="size-3.5 animate-spin" /> : null}新建这件事</Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {plan.remove.some((id) => nodes.some((n) => n.id === id)) && (
+            <div className="mt-3 rounded-xl border border-destructive/30 bg-card px-3 py-2" aria-label="建议删除">
+              <p className="font-medium">AI 认为你想删掉这 {plan.remove.filter((id) => nodes.some((n) => n.id === id)).length} 件：</p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">{plan.remove.flatMap((id) => { const n = nodes.find((x) => x.id === id); return n ? [<li key={id}>{wb.mask(n.title)}</li>] : []; })}</ul>
+              <div className="mt-2 flex justify-end"><Button size="sm" variant="outline" className="border-destructive/40 text-destructive hover:bg-destructive/10" data-testid="plan-delete" onClick={() => { setWithFiles(false); setDoomed(plan.remove.filter((id) => nodes.some((n) => n.id === id))); }}><Trash2 className="size-3.5" />核对后删除…</Button></div>
+            </div>
+          )}
+          {!plan.create.length && !plan.remove.some((id) => nodes.some((n) => n.id === id)) && <p className="mt-2 text-muted-foreground">这份方案里的事都处理完了。</p>}
+        </section>
+      )}
+
+      {!grouped && nodes.length > 0 && <TurnList nodes={nodes} projects={projects} project={search.p ?? ""} />}
+      {grouped && nodes.length > 0 && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <div role="group" aria-label="怎么分组" className="flex flex-wrap items-center gap-1.5 text-sm">
             <span className="text-xs text-muted-foreground">依次按</span>
             {VIEWS.map((v) => { const at = dims.indexOf(v); const on = at >= 0; const down = desc.includes(v); return (
@@ -118,9 +180,11 @@ function TasksPage() {
         </div>
       )}
 
-      <div className="mt-4 space-y-3">
-        {groups.map((g) => <GroupCard key={`${dims.join()}-${g.key}`} group={g} view={view} projects={projects} locked={locked} onMove={move} />)}
+      <div className={organize ? "mt-4 space-y-3" : "hidden"}>
+        {organize && groups.map((g) => <GroupCard key={`${dims.join()}-${g.key}`} group={g} view={view} projects={projects} locked={locked} onMove={move} />)}
       </div>
+      {mode === "gallery" && nodes.length > 0 && <Gallery groups={flattenGroups(groups)} />}
+      {mode === "table" && nodes.length > 0 && <TaskTable groups={flattenGroups(groups)} sort={search.sort} desc={search.dir === "desc"} base={{ by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}) }} />}
       {orphans.length > 0 && (
         <section aria-label="其他成果" className="mt-3 rounded-2xl border border-border bg-card p-3">
           <p className="px-2 text-sm font-semibold">其他成果<span className="ml-2 rounded-full bg-muted px-1.5 text-xs font-normal text-muted-foreground">{orphans.length}</span></p>
@@ -136,6 +200,167 @@ function TasksPage() {
         </div>
       )}
       </Picking.Provider>
+    </div>
+      {side && <aside className="hidden xl:block"><div className="sticky top-4 mt-6 h-[calc(100dvh-6rem)] overflow-hidden rounded-2xl border border-border bg-card"><TaskListChat onClose={() => setChatOpen(false)} /></div></aside>}
+      {canChat && (
+        <Sheet open={chatSheet} onOpenChange={setChatSheet}>
+          <SheetContent side="right" className="w-full p-0 sm:max-w-md">
+            <SheetHeader className="sr-only"><SheetTitle>和 AI 说任务</SheetTitle><SheetDescription>AI 只提方案，你点了才生效</SheetDescription></SheetHeader>
+            {chatSheet && <TaskListChat />}
+          </SheetContent>
+        </Sheet>
+      )}
+    </div>
+  );
+}
+
+const leafLabel = (path: string[]) => path.join(" · ");
+// 画册：一件事一张卡，看得到在等谁、做到第几步、最近成果的开头。点卡片直接去处理。
+function Gallery({ groups }: { groups: { key: string; path: string[]; tasks: Node[] }[] }) {
+  const wb = useWorkbench();
+  const pick = useContext(Picking);
+  return (
+    <div className="mt-4 space-y-6" data-testid="task-gallery">
+      {groups.map((g) => (
+        <section key={g.key} aria-label={leafLabel(g.path)}>
+          <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold">{leafLabel(g.path)}<span className="rounded-full bg-muted px-2 text-xs font-normal text-muted-foreground">{g.tasks.length}</span></h2>
+          <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {g.tasks.map((t) => {
+              const latest = wb.results.find((r) => r.taskId === t.id);
+              return (
+                <li key={t.id} data-testid="task-card" className={`relative flex flex-col rounded-2xl border bg-card transition-colors hover:border-primary ${t.stage === "confirm" || t.stage === "decide" ? "border-attention/50" : "border-border"}`}>
+                  {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="absolute right-3 top-3 z-10 size-4" />}
+                  <Link to="/tasks/$id" params={{ id: t.id }} className="flex min-h-36 flex-1 flex-col p-4">
+                    <span className="flex items-center gap-2 text-xs text-muted-foreground"><StageBadge stage={t.stage} />{t.priority === "high" && t.stage !== "done" && <span className="inline-flex items-center gap-1 text-attention-foreground"><Flag className="size-3" />高</span>}</span>
+                    <span className="mt-2 line-clamp-2 text-sm font-medium leading-snug">{wb.mask(t.title)}{t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}</span>
+                    {t.todo ? <span className="mt-1.5 line-clamp-2 text-xs font-medium text-attention-foreground">{wb.mask(t.todo)}</span>
+                      : latest ? <span className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground">{wb.mask(latest.summary || latest.title)}</span>
+                      : t.doing ? <span className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">正在：{t.doing}</span> : null}
+                    <span className="mt-auto flex items-center gap-2 pt-3 text-xs text-muted-foreground">{t.total > 0 && <><StepBar done={t.done} total={t.total} /><span className="tabular-nums">{t.done}/{t.total}</span></>}{t.project && <span className="ml-auto inline-flex min-w-0 items-center gap-1"><Folder className="size-3 shrink-0" /><span className="truncate">{t.project}</span></span>}</span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+// 表格：一行一件事；点列头在各组内部排序，再点一次反过来。
+function TaskTable({ groups, sort, desc, base }: { groups: { key: string; path: string[]; tasks: Node[] }[]; sort: TableCol | undefined; desc: boolean; base: { by: string; desc?: string } }) {
+  const wb = useWorkbench();
+  const pick = useContext(Picking);
+  return (
+    <div className="mt-4 overflow-x-auto rounded-2xl border border-border bg-card" data-testid="task-table">
+      <table className="w-full min-w-[720px] text-left text-sm">
+        <thead className="border-b border-border text-xs text-muted-foreground">
+          <tr>
+            {pick.on && <th className="w-8 px-3 py-2"><span className="sr-only">选择</span></th>}
+            {TABLE_COLS.map((c) => { const on = sort === c; return (
+              <th key={c} scope="col" aria-sort={on ? (desc ? "descending" : "ascending") : "none"} className="whitespace-nowrap px-3 py-2 font-medium">
+                <Link to="/tasks" search={{ ...base, mode: "table", sort: c, ...(on && !desc ? { dir: "desc" as const } : {}) }} className={`inline-flex items-center gap-1 hover:text-foreground ${on ? "text-primary" : ""}`} title={on ? (desc ? "现在倒序，点一下改正序" : "现在正序，点一下改倒序") : "点一下按这一列排"}>{TABLE_COL_LABEL[c]}{on && (desc ? <ArrowDownWideNarrow className="size-3.5" /> : <ArrowUpNarrowWide className="size-3.5" />)}</Link>
+              </th>
+            ); })}
+          </tr>
+        </thead>
+        {groups.map((g) => (
+          <tbody key={g.key} className="border-b border-border last:border-0">
+            <tr className="bg-muted/50"><th colSpan={TABLE_COLS.length + (pick.on ? 1 : 0)} scope="rowgroup" className="px-3 py-1.5 text-xs font-medium text-muted-foreground">{leafLabel(g.path)}<span className="ml-2 font-normal">{g.tasks.length}</span></th></tr>
+            {(sort ? sortRows(g.tasks, sort, desc) : g.tasks).map((t) => (
+              <tr key={t.id} data-testid="task-table-row" className="border-t border-border/60 hover:bg-muted/40">
+                {pick.on && <td className="px-3 py-2"><input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4" /></td>}
+                <td className="max-w-80 px-3 py-2"><Link to="/tasks/$id" params={{ id: t.id }} className="block truncate font-medium hover:text-primary">{wb.mask(t.title)}</Link>{t.todo && <span className="block truncate text-xs text-attention-foreground">{wb.mask(t.todo)}</span>}</td>
+                <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{t.project || UNGROUPED}</td>
+                <td className="whitespace-nowrap px-3 py-2"><StageBadge stage={t.stage} /></td>
+                <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{PRIORITY_LABEL[t.priority]}</td>
+                <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{HORIZON_LABEL[t.horizon]}</td>
+                <td className="whitespace-nowrap px-3 py-2 tabular-nums text-muted-foreground">{t.updatedAt.slice(0, 10)}</td>
+              </tr>
+            ))}
+          </tbody>
+        ))}
+      </table>
+    </div>
+  );
+}
+
+// 这件事现在要机主做什么：一句话，直接写在清单那一行上。
+function todoOf(st: ReturnType<typeof stateOf>): string {
+  if (st.status === "done") return "";
+  if (st.status === "confirming" || st.status === "draft") return "确认 AI 的理解";
+  if (st.status === "waiting") return st.decisions.find((d) => !d.resolved)?.title ?? "等你看一眼再继续";
+  if (st.error) return "这一步没做成，等你决定要不要重做";
+  if (st.paused) return "已暂停，等你点继续";
+  return "";
+}
+
+const TURN_EMPTY: Record<Turn, string> = { mine: "没有等你的事", ai: "现在没有 AI 在做的事", done: "还没有做完的事" };
+// 默认清单：等我处理 / AI 在做 / 已完成。一行一件，点进去直接到该处理的地方；项目、优先级只当小标签。
+function TurnList({ nodes, projects, project }: { nodes: Node[]; projects: string[]; project: string }) {
+  const wb = useWorkbench();
+  const pick = useContext(Picking);
+  const [allDone, setAllDone] = useState(false);
+  const shown = project ? nodes.filter((n) => n.project === project) : nodes;
+  const g = groupByTurn(shown);
+  const chip = (on: boolean) => `rounded-full border px-3 py-1 text-xs transition-colors ${on ? "border-primary bg-primary-soft text-primary" : "border-border bg-card text-muted-foreground hover:text-foreground"}`;
+  return (
+    <div className="mt-6 space-y-6" data-testid="turn-list">
+      {projects.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="只看某个项目">
+          <Link to="/tasks" aria-pressed={!project} className={chip(!project)}>全部</Link>
+          {projects.map((p) => <Link key={p} to="/tasks" search={{ p }} aria-pressed={project === p} className={chip(project === p)}>{p}</Link>)}
+        </div>
+      )}
+      {TURNS.map((turn) => {
+        const all = g[turn];
+        const rows = turn === "done" && !allDone ? all.slice(0, 5) : all;
+        return (
+          <section key={turn} aria-label={TURN_LABEL[turn]} data-testid={`turn-${turn}`}>
+            <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold">
+              <StageIcon stage={turn === "mine" ? "decide" : turn === "ai" ? "running" : "done"} />{TURN_LABEL[turn]}
+              <span className={`rounded-full px-2 text-xs font-normal ${turn === "mine" && all.length ? "bg-attention text-primary-foreground" : "bg-muted text-muted-foreground"}`}>{all.length}</span>
+            </h2>
+            {!all.length && <p className="rounded-2xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">{TURN_EMPTY[turn]}</p>}
+            {all.length > 0 && (
+              <ul className={`divide-y overflow-hidden rounded-2xl border bg-card ${turn === "mine" ? "divide-attention/20 border-attention/40" : "divide-border border-border"}`}>
+                {rows.map((t) => {
+                  const results = turn === "done" ? wb.results.filter((r) => r.taskId === t.id) : [];
+                  return (
+                    <li key={t.id} data-testid="task-row">
+                      <div className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-muted">
+                        {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4 shrink-0" />}
+                        <Link to="/tasks/$id" params={{ id: t.id }} className="flex min-w-0 flex-1 items-center gap-3">
+                          <StageIcon stage={t.stage} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-medium">{wb.mask(t.title)}{t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}</span>
+                            <span className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                              {turn === "mine" && <span className="truncate font-medium text-attention-foreground">{wb.mask(t.todo)}</span>}
+                              {turn === "ai" && <><StepBar done={t.done} total={t.total} /><span className="truncate">{t.doing || "准备下一步"}</span></>}
+                              {turn === "done" && <span>{results.length ? `${results.length} 份成果` : "已完成"}</span>}
+                              {t.project && <span className="hidden shrink-0 items-center gap-1 sm:inline-flex"><Folder className="size-3" />{t.project}</span>}
+                              {t.priority === "high" && turn !== "done" && <span className="inline-flex shrink-0 items-center gap-1 text-attention-foreground"><Flag className="size-3" />高</span>}
+                            </span>
+                          </span>
+                          {turn === "mine" ? <span className="shrink-0 rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground">去处理</span> : <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
+                        </Link>
+                      </div>
+                      {results.length > 0 && (
+                        <ul className="pb-2 pl-11 pr-4" aria-label="成果">
+                          {results.slice(0, 3).map((r) => <li key={r.id}><Link to="/results/$id" params={{ id: r.id }} className="flex items-center gap-2 rounded-lg px-2 py-1 text-sm hover:bg-muted"><FileText className="size-3.5 shrink-0 text-primary" /><span className="min-w-0 flex-1 truncate">{wb.mask(r.title)}</span><span className="shrink-0 text-xs text-muted-foreground">{r.kind}</span></Link></li>)}
+                          {results.length > 3 && <li className="px-2 py-1 text-xs text-muted-foreground">还有 {results.length - 3} 份，点进这件事看全部</li>}
+                        </ul>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {turn === "done" && all.length > 5 && <button type="button" onClick={() => setAllDone(!allDone)} className="mt-2 text-xs text-primary hover:underline">{allDone ? "只看最近 5 件" : `显示全部 ${all.length} 件`}</button>}
+          </section>
+        );
+      })}
     </div>
   );
 }
@@ -217,7 +442,7 @@ function TaskRow({ t, view, projects, locked, onMove }: { t: Node; view: View; p
         {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4 shrink-0" />}
         <button type="button" aria-expanded={open} aria-label={`${open ? "收起" : "展开"}「${t.title}」的步骤和成果`} onClick={() => setOpen(!open)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground"><ChevronRight className={`size-4 transition-transform ${open ? "rotate-90" : ""}`} /></button>
         <StageIcon stage={t.stage} />
-        <Link to={t.confirming ? "/tasks/$id/confirm" : "/tasks/$id"} params={{ id: t.id }} className="min-w-0 flex-1">
+        <Link to="/tasks/$id" params={{ id: t.id }} className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{wb.mask(t.title)}{t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}</span>
           <span className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground"><StepBar done={t.done} total={t.total} />{t.doing ? <span className="truncate">{t.doing}</span> : null}{t.sop && <span className="truncate" title="这件事用的 SOP">SOP：{t.sop}</span>}{view !== "project" && <span className="truncate">{t.project || UNGROUPED}</span>}{t.changed && t.was.project !== t.project && <span className="truncate text-attention-foreground">原：{t.was.project || UNGROUPED}</span>}</span>
         </Link>

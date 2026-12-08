@@ -1,0 +1,18 @@
+- Skills are spec text only, scripts never run: account-saved ones live in `workbench_skills` (any run mode); folder ones are read-only, local mode only, every path realpath-checked inside a registered root (`skills.server.ts`). Compare step references with `skillRefKey`.
+- Human-action steps (`RISKY_KINDS`) render via the pure rules in `human-step.ts`; never special-case a playbook there.
+- Preference suggestions from any source (weekly summary, pasted draft pairs) are stored as `pending` only and reach runs solely through `activeMemoriesForRun`; why: AI proposes, the owner confirms.
+- SOP version comparison is pure (`sop-diff.ts`); switching the version in use goes through `changePlaybook` rollback only; why: one path keeps versions immutable.
+- Knowledge duplicate detection and the keep-suggestion are pure rules (`knowledge-dedupe.ts`, no model call); files leave only when the owner picks in the single `DuplicateDialog`, and removal is the trash; why: AI proposes, the owner confirms, nothing is lost.
+- Which phase a task is in comes from task status, never the URL; the red-dot count is `turnOf(...) === 'mine'` tasks (`task-tree.ts`), the same number as the task list's first section.
+- Command-line connectors are data (`connectors/connector.ts`): every run goes through `runAction` (args array, no shell, timeout, output cap, no auto-retry); values starting with `-` or `@` are rejected; a write/outbound action must be `risk: 'confirm'` and stop for the owner; why: one audited door for anything that touches the owner's machine or accounts.
+- Server-installed CLIs act as the owner's own account, so outside local mode only users in `CONNECTOR_OWNER_IDS` may use them; Feishu content enters only as knowledge rows whose `source` is `feishu:<type>:<token>` (re-sync key), never written back to Feishu.
+- Every owner opinion said in a task (chat box, redo notes, hand edits) becomes a tuning note with a destination (preference, SOP, knowledge, skill); a message with no usable proposal is still stored verbatim (`fallbackItem`); a destination that cannot exist falls back to preference (`settleTarget`); why: the owner's feedback must never be lost and must reach later runs.
+- Owner remarks (`workbench_remarks`): every answer/supplement/redo note is stored verbatim with step, asked question and `parent_id` thread via `wb.act(action, remarks)`; writes are best-effort side effects, never part of task `state`.
+- Question gate: step questions are checked against mounted materials' full text and past answers (`gateQuestions`); a hit only pre-fills the answer box (`StepOutput.settled`), it never answers for the owner; a quote must exist verbatim in the material.
+- Per-step tuning (`/api/tune` `step`) fires only after the owner confirms a step and only writes `pending` notes linked by `remark_id`.
+- Unsent input lives in browser drafts (`drafts.ts`, `useDraft`), cleared only after a successful submit.
+- Rule usage (`workbench_memories.used_in`) is written only as a best-effort side effect of `runStep` with the same filter as `activeMemoriesForRun`; why: "used" must mean the rule was actually sent to the model.
+- Task-list assistant returns `taskPlan` (texts to create, ids to delete) and never creates or deletes; create goes through `wb.submit`, delete through the existing `ConfirmDelete` dialog; why: AI proposes, the owner confirms each one.
+- A step's stored results are replaced by step (`workbench_results.step_id` inside `apply_workbench_task`); why: re-confirming after `back` must not duplicate results.
+- Task chat rows carry `task_id` and are excluded from the shared board thread on load; why: they belong to one task but still serve as assistant context.
+

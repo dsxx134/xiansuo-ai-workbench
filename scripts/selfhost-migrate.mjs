@@ -1,5 +1,5 @@
 // 用法：DATABASE_URL=postgres://用户:密码@127.0.0.1:端口/库名 node scripts/selfhost-migrate.mjs
-// 先执行 selfhost/schema.sql，再把 drizzle/migrations 里还没执行过的文件按顺序执行一遍；可以重复运行。
+// 先执行 selfhost/schema.sql，再把 electron/sql（没有才用 drizzle/migrations）里还没执行过的文件按顺序执行一遍；可以重复运行。
 import { readFile, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,12 +13,10 @@ await client.connect();
 try {
   await client.query(await readFile(join(root, 'selfhost/schema.sql'), 'utf8'));
   const done = new Set((await client.query('SELECT name FROM public.selfhost_migrations')).rows.map((r) => r.name));
-  let dir = process.env.MIGRATIONS_DIR || join(root, 'drizzle/migrations');
-  let files = (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.sql')).sort();
-  if (!files.length && !process.env.MIGRATIONS_DIR) {
-    dir = join(root, 'electron/sql');
-    files = (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.sql')).sort();
-  }
+  // 自托管这条线用 electron/sql（文件名与已经装好的库里登记的一致）；drizzle/migrations 是 Lovable Cloud 那条线，编号不同，只在没有 electron/sql 时才用。
+  const pick = async (d) => ({ d, files: (await readdir(d).catch(() => [])).filter((f) => /^\d+_.*\.sql$/.test(f)).sort() });
+  let { d: dir, files } = await pick(process.env.MIGRATIONS_DIR || join(root, 'electron/sql'));
+  if (!files.length && !process.env.MIGRATIONS_DIR) ({ d: dir, files } = await pick(join(root, 'drizzle/migrations')));
   for (const file of files) {
     if (done.has(file)) continue;
     const sql = (await readFile(join(dir, file), 'utf8')).replaceAll('--> statement-breakpoint', '');

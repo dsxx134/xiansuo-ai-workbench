@@ -1,3 +1,4 @@
+import { openConflicts, rulingsFor } from './knowledge-conflict';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { GatewayError, ModelError, askJson } from './model.server';
 import { FormatError } from './model-harness';
@@ -8,9 +9,14 @@ import { BUILTIN_PLAYBOOKS, builtinId } from './builtin-playbooks';
 import { partialString, partialStrings } from './partial-json';
 import { DETAIL_SHOWN, checkPick, describeDiff, diffSteps, hasDiff, restoreSteps, settleSop } from './sop-match';
 import { PRESET_CATEGORIES, UNSORTED, cleanCategory } from './knowledge';
-import { MEMORY_CATEGORIES, activeMemoriesForRun, collectPreferenceEvidence, dedupeRuleKey, normalizeCategory } from './memory-preferences';
-import { HORIZONS, PRIORITIES, STAGE_LABEL, UNGROUPED, cleanProject, stageOf, type LayoutChange } from './task-tree';
-import { MATERIAL_KINDS, MAX_STEP_QUESTIONS, OUTPUT_KINDS, applyAction, imageRefSchema, needsUnderstanding, normalizeSteps, pendingWork, resultsFor, scopeSupplements, stepSchema, trimStepQuestions, upgradeState, type TaskAction, type TaskState, type UnderstoodPayload, type WorkflowStep } from './workbench-engine';
+import { MEMORY_CATEGORIES, PAIR_LIMIT, activeMemoriesForRun, collectPreferenceEvidence, dedupeRuleKey, editPairSchema, normalizeCategory, usablePairs, type MemoryEvidenceItem } from './memory-preferences';
+import { HORIZONS, PRIORITIES, STAGE_LABEL, UNGROUPED, cleanProject, settleTaskProposal, stageOf, type LayoutChange } from './task-tree';
+import { MATERIAL_KINDS, MAX_MORE_QUESTIONS, MAX_STEP_QUESTIONS, OUTPUT_KINDS, applyAction, imageRefSchema, needsUnderstanding, normalizeSteps, pendingWork, resultsFor, scopeSupplements, stepSchema, trimStepQuestions, upgradeState, type TaskAction, type TaskState, type UnderstoodPayload, type WorkflowStep } from './workbench-engine';
+import { kbShape } from './settings-shape';
+import { TARGET_LABEL, TUNE_ITEM_LIMIT, TUNE_TARGETS, fallbackItem, recordUse, settleTarget, tuneItemSchema, tuneOutputSchema } from './tuning';
+import { KIND_LABEL as REMARK_KIND_LABEL, threadsOfTask } from './remark-graph';
+import { isSavedSkill, truncateSkill, type ExternalCall } from './skills';
+import { serverAuthMode } from './hosting';
 
 type Db = SupabaseClient<Database>;
 type Send = (event: string, data: unknown) => void;
@@ -105,18 +111,20 @@ const STEP_RULES = `每个步骤：title 用老板听得懂的业务语言；det
 const PLACING = 'project 填这件事属于哪个项目：“已有项目”里有贴合的就原样用它的名称，没有就起一个 12 字以内的项目名（按业务线或长期目标来起，例如“内容获客”“客户交付”），不要把单独一件事的名字当项目名。priority：high=有人在等或今天就该推进，medium=本周内，low=不急。horizon：short=几天内能做完，long=要持续多周推进。';
 const understandOutput = z.object({
   title: z.string(), goal: z.string(), known: z.array(z.string()), deliverables: z.array(z.string()), playbook: z.string().nullable(), adapt: z.boolean(), sop_why: z.string(),
-  steps: z.array(aiStep), material_ids: z.array(z.string()), question: z.string().nullable(), question_why: z.string(), options: z.array(z.string()),
+  steps: z.array(aiStep), material_ids: z.array(z.string()), question: z.string().nullable(), question_why: z.string(), options: z.array(z.string()), more_questions: z.array(z.string()).catch([]).default([]),
   project: z.string(), priority: z.enum(PRIORITIES), horizon: z.enum(HORIZONS),
+  known_basis: z.array(z.object({ i: z.number().int(), from: z.enum(['material', 'said', 'guess']).catch('guess'), material_ids: z.array(z.string()).default([]) })).default([]),
 });
 const understandJson = {
   type: 'object',
   properties: {
     title: { type: 'string' }, goal: { type: 'string' }, known: { type: 'array', items: { type: 'string' } }, deliverables: { type: 'array', items: { type: 'string' } },
     playbook: { type: ['string', 'null'] }, adapt: { type: 'boolean' }, sop_why: { type: 'string' }, steps: { type: 'array', items: stepJson }, material_ids: { type: 'array', items: { type: 'string' } },
-    question: { type: ['string', 'null'] }, question_why: { type: 'string' }, options: { type: 'array', items: { type: 'string' } },
+    question: { type: ['string', 'null'] }, question_why: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, more_questions: { type: 'array', items: { type: 'string' } },
     project: { type: 'string' }, priority: { type: 'string', enum: [...PRIORITIES] }, horizon: { type: 'string', enum: [...HORIZONS] },
+    known_basis: { type: 'array', items: { type: 'object', properties: { i: { type: 'integer' }, from: { type: 'string', enum: ['material', 'said', 'guess'] }, material_ids: { type: 'array', items: { type: 'string' } } }, required: ['i', 'from', 'material_ids'], additionalProperties: false } },
   },
-  required: ['title', 'goal', 'known', 'deliverables', 'playbook', 'adapt', 'sop_why', 'steps', 'material_ids', 'question', 'question_why', 'options', 'project', 'priority', 'horizon'], additionalProperties: false,
+  required: ['known_basis', 'title', 'goal', 'known', 'deliverables', 'playbook', 'adapt', 'sop_why', 'steps', 'material_ids', 'question', 'question_why', 'options', 'more_questions', 'project', 'priority', 'horizon'], additionalProperties: false,
 };
 
 export async function understandResponse(request: Request): Promise<Response> {
@@ -153,12 +161,12 @@ export async function understandResponse(request: Request): Promise<Response> {
         parse: (v) => {
           const o = understandOutput.parse(v); attempt += 1;
           if (fixed) return o;
-          const problem = checkPick(o, candidates);
+          const problem = checkPick(o, candidates, { keepOwn: true });
           const reason = problem.hard ?? (attempt === 1 ? problem.soft : undefined);
           if (reason) throw new Error(reason);
           return o;
         },
-        system: `你是一人公司老板的业务助理。老板交代了一件事，你现在只做一件事：讲清你的理解，不要开始做。\n规则：\n1. goal 用一两句业务语言复述老板想完成什么。\n2. known 列出你已经掌握、和这件事有关的资料（来自老板这段话和资料库），每条一句，不要罗列无关资料。\n3. deliverables 列出最后会交给老板的具体成果。\n4. ${fixed ? '老板已经指定了做法，playbook 填 null，adapt 填 false，steps 填空数组，sop_why 填空字符串。' : '先定做法，尽量复用已有的，不要为同一类事重复新建。把这件事和“可用做法”逐套比对，按下面的顺序取第一种成立的情况：(a) 老板自己的做法（类型为“已固化”或“试跑中”）里有一套完全贴合：playbook 填它的 id，adapt 填 false，steps 填空数组；已固化优先于试跑中。(b) 老板自己的做法里有一套大体贴合、只差一两步：playbook 填它的 id，adapt 填 true，steps 填改好之后的完整步骤（原有步骤的文字原样保留，只增改必要的那一两步）。(c) “参考草稿”贴合：playbook 填它的 id；完全贴合就 adapt 填 false、steps 填空数组；只差一两步就 adapt 填 true、steps 填改好之后的完整步骤。(d) 都不贴合：playbook 填 null，adapt 填 false，在 steps 里新拟 2–6 步。不要勉强套用不贴合的做法。sop_why 用一句话说明判断依据：(a)(c) 写为什么贴合，(b) 写要增改哪一步、为什么，(d) 写为什么现有的每一套都不适用。说到做到：凡是你认为要补、要改、要去掉的步骤，必须真的写进 steps 并把 adapt 填 true；adapt 为 false 时 sop_why 里不要提任何增改。'}\n5. ${STEP_RULES}\n6. material_ids 只填资料库里和这件事直接相关的资料 id；老板提到某位客户时，只选这位客户的资料。\n7. 只有缺了就没法开始的信息才提问，最多一个问题：写进 question，question_why 说明为什么要问，options 给 2–4 个可选答案。不缺就把 question 填 null、options 填空数组。老板已经有“补充说明”时不要再提问。不要提问索要文件、表格或某位客户的记录：资料库里的“摘要”只是每份资料的开头，正文在后面的步骤里会完整读到；资料库里有可能相关的文件就把它选进 material_ids，确实找不到时在 known 里写一句“资料库里还没找到……”，老板会在确认页自己选或上传。\n8. 不要使用 SOP、Agent、节点、工作流、Prompt 等技术词。\n9. title 是 14 个字以内的事情名称。\n10. ${PLACING}\n11. ${GUARD}`,
+        system: `你是一人公司老板的业务助理。老板交代了一件事，你现在只做一件事：讲清你的理解，不要开始做。\n规则：\n1. goal 用一两句业务语言复述老板想完成什么。\n2. known 列出你已经掌握、和这件事有关的资料（来自老板这段话和资料库），每条一句，不要罗列无关资料。\n3. deliverables 列出最后会交给老板的具体成果。\n4. ${fixed ? '老板已经指定了做法，playbook 填 null，adapt 填 false，steps 填空数组，sop_why 填空字符串。' : '先定做法：老板已经有的做法优先，能用就原样用，这一步不改它、也不建议出新版。把这件事和“可用做法”逐套比对，按下面的顺序取第一种成立的情况：(a) 老板自己的做法（类型为“已固化”或“试跑中”）里有一套贴合或大体贴合这类事：playbook 填它的 id，adapt 填 false，steps 填空数组，原样照它做；已固化优先于试跑中。即使你觉得它还差一两步，也不要改、不要在 sop_why 里建议增改步骤：老板跑完之后会自己调。(b) 老板自己的做法都不是做这类事的，但“参考草稿”贴合：playbook 填它的 id；完全贴合就 adapt 填 false、steps 填空数组；只差一两步就 adapt 填 true、steps 填改好之后的完整步骤。(c) 都不贴合：playbook 填 null，adapt 填 false，在 steps 里新拟 2–6 步。不要把不是做这类事的做法硬套上来。sop_why 用一句话说明判断依据：(a) 写为什么这套对得上，(b) 写为什么贴合、增改了哪一步，(c) 写为什么现有的每一套都不适用。说到做到：凡是你在参考草稿上要补、要改、要去掉的步骤，必须真的写进 steps 并把 adapt 填 true；adapt 为 false 时 sop_why 里不要提任何增改。'}\n5. ${STEP_RULES}\n6. material_ids 只填资料库里和这件事直接相关的资料 id；老板提到某位客户时，只选这位客户的资料。\n7. 只有缺了就没法开始或会导致方向跑偏的信息才提问，一共最多 3 个，一个问题只问一件事，不要把几件事堆在一句里：最关键的那个写进 question，question_why 说明为什么要问，options 给 2–4 个可选答案；其余的（最多 2 个）写进 more_questions，每条一个简短问句。不缺就把 question 填 null、options 和 more_questions 填空数组；没有 question 时 more_questions 也必须为空。宁可少问。老板已经有“补充说明”时不要再提问。不要提问索要文件、表格或某位客户的记录：资料库里的“摘要”只是每份资料的开头，正文在后面的步骤里会完整读到；资料库里有可能相关的文件就把它选进 material_ids，确实找不到时在 known 里写一句“资料库里还没找到……”，老板会在确认页自己选或上传。\n8. 不要使用 SOP、Agent、节点、工作流、Prompt 等技术词。\n9. title 是 14 个字以内的事情名称。\n10. ${PLACING}\n11. ${GUARD}\n12. known_basis 给 known 里的每一条标明依据，一条对应一项：i 是这一条在 known 里的序号（从 1 开始）；from 填 material（这一条来自“资料库”里的资料，material_ids 填用到的那几份资料的 id）、said（来自老板这次说的话或补充说明，material_ids 填空数组）或 guess（资料库和老板的话里都没有，是你自己的推测，material_ids 填空数组）。老板要靠它分清哪句有业务文档依据、哪句是推测：不要把推测标成有资料依据。`,
         user: {
           已有项目: [...new Set((ps.data ?? []).map((x) => x.project))].slice(0, 40),
           老板交代的事: state.input, 老板的补充说明: state.answer ?? '', 已指定的做法: fixed ? { 名称: state.playbookTitle, 步骤: state.steps.map((s) => s.title) } : null,
@@ -169,15 +177,24 @@ export async function understandResponse(request: Request): Promise<Response> {
         },
         ...(state.images.length ? { images: state.images } : {}),
       });
-      const settled = settleSop(out, candidates);
+      const settled = settleSop(out, candidates, { keepOwn: true });
       const { chosen, adapted } = settled;
       if (!fixed && settled.mismatch) log('info', 'ai.sop_claim_dropped', { playbook: chosen?.uuid ? 'own' : 'reference' });
       const ids = new Set((ms.data ?? []).map((m) => m.id));
+      const titleOf = new Map((ms.data ?? []).map((m) => [m.id, m.title]));
+      // 每一条“已掌握的资料”的依据：只认真的在资料库里的资料；说有资料依据却一份都对不上的，按推测算。
+      const refs = Object.fromEntries(out.known.slice(0, 30).flatMap((line, i) => {
+        const b = out.known_basis.find((x) => x.i === i + 1);
+        if (!b) return [];
+        const sources = b.from === 'material' ? [...new Set(b.material_ids)].filter((x) => titleOf.has(x)).slice(0, 10).map((x) => ({ id: x, title: (titleOf.get(x) ?? '').slice(0, 200) })) : [];
+        return [[line.slice(0, 500), { from: b.from === 'material' && !sources.length ? 'guess' as const : b.from, sources }]];
+      }));
       const payload: UnderstoodPayload = {
+        ...(Object.keys(refs).length ? { refs } : {}),
         goal: out.goal.slice(0, 5000), materials: out.known.slice(0, 30).map((x) => x.slice(0, 500)), deliverables: out.deliverables.slice(0, 30).map((x) => x.slice(0, 500)),
-        question: out.question ? out.question.slice(0, 500) : null, questionWhy: out.question_why.slice(0, 500), options: out.options.slice(0, 4).map((x) => x.slice(0, 200)),
-        // 老板自己的业务资料对每件事都适用，始终带上；客户资料只带 AI 判断相关的。
-        materialIds: [...new Set([...(ms.data ?? []).filter((m) => m.kind === 'business').map((m) => m.id), ...out.material_ids.filter((x) => ids.has(x))])].slice(0, 100),
+        question: out.question ? out.question.slice(0, 500) : null, questionWhy: out.question_why.slice(0, 500), options: out.options.slice(0, 4).map((x) => x.slice(0, 200)), ...(out.question && out.more_questions.length ? { more: out.more_questions.map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, MAX_MORE_QUESTIONS) } : {}),
+        // 老板自己附上的资料始终保留；自己的业务资料对每件事都适用，也始终带上；客户资料只带 AI 判断相关的。
+        materialIds: [...new Set([...state.materialIds.filter((x) => ids.has(x)), ...(ms.data ?? []).filter((m) => m.kind === 'business').map((m) => m.id), ...out.material_ids.filter((x) => ids.has(x))])].slice(0, 100),
         basis: fixed ? `用业务 SOP「${state.playbookTitle}」第 ${state.playbookVersion} 版` : chosen ? `${chosen.basis}${adapted ? '，AI 按这件事增改了步骤，等你核对' : ''}` : '这件事还没有你审定过的 SOP，这几步是 AI 新拟的，等你核对',
         ...(fixed ? {} : chosen
           // 大体贴合、只差一两步：仍然引用这一套，改动要你存成新的一版才生效，不另建。
@@ -201,10 +218,10 @@ export async function understandResponse(request: Request): Promise<Response> {
   });
 }
 
-const stepOutput = z.object({ title: z.string(), summary: z.string(), items: z.array(z.object({ title: z.string(), body: z.string() })), questions: z.array(z.string()) });
+const stepOutput = z.object({ title: z.string(), summary: z.string(), items: z.array(z.object({ title: z.string(), body: z.string(), sources: z.array(z.number().int()).catch([]).default([]) })), questions: z.array(z.string()) });
 const stepOutputJson = {
   type: 'object',
-  properties: { title: { type: 'string' }, summary: { type: 'string' }, items: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' } }, required: ['title', 'body'], additionalProperties: false } }, questions: { type: 'array', items: { type: 'string' } } },
+  properties: { title: { type: 'string' }, summary: { type: 'string' }, items: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' }, sources: { type: 'array', items: { type: 'integer' } } }, required: ['title', 'body', 'sources'], additionalProperties: false } }, questions: { type: 'array', items: { type: 'string' } } },
   required: ['title', 'summary', 'items', 'questions'], additionalProperties: false,
 };
 // 人改过的对象：把 AI 原来写的和人改定的一起给后面的步骤，用来总结改动。
@@ -219,6 +236,7 @@ export const STEP_SYSTEM_PROMPT = `你是一人公司老板的业务助理，正
   (1) body 不要重复抄写卡片 title 里已有的标题或编号；各字段之间禁止复读同一句话（例如写“开头钩子”必须给真正的开场第一句口语，禁止直接照抄选题标题）。
   (2) summary 里已经写明的通用规则、统一引导动作或常规打码提醒，不要在每张卡的 body 里逐条重复抄写，每张卡只写这一项独有的差异信息，保持精炼。
   (3) body 是纯文本：用“一、二、三”或短标题分段，分点用“1.”“2.”；不要使用 #、*、\`、表格竖线等 Markdown 符号。
+- 每一项的 sources：这一项的内容用到了“资料”里的哪几份，填它们的“编号”；一份都没用到（只依据老板的话、前面的成果或你自己的推断）就填空数组。老板靠它分清哪些内容有业务文档依据，不要为了显得有依据乱填。
 - questions：最多 ${MAX_STEP_QUESTIONS} 条；只放缺少它就会导致“当前这一步”无法完成或方向跑偏的关键事实缺口（写成简短直白的问句）；没有就填空数组 []。
 规则：
 1. 只依据“资料”“前面已确认的成果”和老板的补充。关键事实资料里没有的不要编造，写进 questions，并在 body 对应位置用【待补充：……】标出。
@@ -235,7 +253,8 @@ export const STEP_SYSTEM_PROMPT = `你是一人公司老板的业务助理，正
 6. 用老板和客户听得懂的话，不用技术词，不承诺具体效果数字。
 7. “前面已经问过老板的问题”和“已经记下、稍后一起问老板的问题”里有的不要再问：老板在补充里答了就用上，没答就继续在 body 里用【待补充：……】标出，不再写进 questions，也不要自己猜一个答案。
 8. 资料不足时尽量把能做的部分做完，关键缺口用【待补充：……】占位，不要因为缺一两处就整份不写。
-9. ${GUARD}`;
+9. ${GUARD}
+10. “老板已经对齐的口径”必须照做。“资料之间还没对齐的冲突”里的事不要自己挑一边：这一步用到时，在 body 对应位置用【待补充：……】写出两种说法，并在 questions 里问老板以哪个为准；这一步用不到就不用提。`;
 
 export async function runStepResponse(request: Request): Promise<Response> {
   const t = await loadTask(request);
@@ -256,33 +275,76 @@ export async function runStepResponse(request: Request): Promise<Response> {
       const picked = state.stepMaterials[step.id] ?? [];
       const wanted = step.needs.length ? all.filter((m) => m.kind === 'knowledge' || picked.includes(m.id) || (step.needs as string[]).includes(m.kind)) : all;
       let budget = 40000;
-      const materials = wanted.map((m) => { const content = m.content.slice(0, Math.min(10000, Math.max(0, budget))); budget -= content.length; return { 类别: KIND_LABEL[m.kind] ?? m.kind, 标题: m.title, 内容: content }; }).filter((m) => m.内容);
-      const memRows = await db.from('workbench_memories').select('playbook_id,category,rule,status,enabled').in('status', ['confirmed', 'adopted']).eq('enabled', true).limit(40);
+      const cited = wanted.map((m) => { const content = m.content.slice(0, Math.min(10000, Math.max(0, budget))); budget -= content.length; return { id: m.id, title: m.title, kind: m.kind, content }; }).filter((m) => m.content);
+      const materials = cited.map((m, i) => ({ 编号: i + 1, 类别: KIND_LABEL[m.kind] ?? m.kind, 标题: m.title, 内容: m.content }));
+      // 资料之间的冲突：机主对齐过的口径照做，没对齐的不让 AI 自己挑一边。
+      const kbRow = cited.length ? await db.from('workbench_settings').select('kb').maybeSingle() : { data: null };
+      const rulings = rulingsFor(kbShape.parse(kbRow.data?.kb ?? {}).conflicts, cited.map((m) => m.id));
+      const memRows = await db.from('workbench_memories').select('id,playbook_id,category,rule,status,enabled,used_in').in('status', ['confirmed', 'adopted']).eq('enabled', true).limit(40);
       const activePrefs = activeMemoriesForRun(memRows.data ?? [], state.playbookId);
+      // 旁路记下：这些已生效的意见这一步被带给了 AI（和上面同一套筛选）。失败只记日志，不影响这一步。
+      const usedRows = (memRows.data ?? []).filter((m) => m.playbook_id === null || (state.playbookId !== null && m.playbook_id === state.playbookId)).slice(0, 20);
+      if (usedRows.length) {
+        const use = { taskId: row.id, taskTitle: row.title, stepId: step.id, stepTitle: step.title, at: new Date().toISOString() };
+        void Promise.all(usedRows.map((m) => db.from('workbench_memories').update({ used_in: recordUse(m.used_in, use) } as never).eq('id', m.id)))
+          .then((rs) => log('info', 'memory.used', { count: usedRows.length, failed: rs.filter((r) => r.error).length }))
+          .catch(() => log('warn', 'memory.used', { count: usedRows.length, failed: usedRows.length }));
+      }
       const asked = state.outputs.filter((o) => o.stepId !== step.id).flatMap((o) => o.questions);
       const scoped = scopeSupplements(state, step);
+      // 这一步引用了 Skill：先只读它的说明（账号里保存的，或本机版接入的文件夹），读不到就暂停（不自动重试）。
+      let skill: { title: string; text: string } | null = null;
+      const calls: ExternalCall[] = [];
+      if (step.skill) {
+        const ref = step.skill;
+        send('status', { message: `正在读取 Skill：${ref.name}…` });
+        if (isSavedSkill(ref)) {
+          const row = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
+          if (!row.data) { log('warn', 'skill.read', { ok: false, source: 'saved' }); throw new Error(`这一步引用的 Skill「${ref.name}」已经不在了，请到「Skill」板块重新添加，或在 SOP 里改掉这一步的引用`); }
+          const cut = truncateSkill(row.data.content);
+          log('info', 'skill.read', { ok: true, source: 'saved', chars: cut.text.length, truncated: cut.truncated });
+          skill = { title: row.data.name, text: cut.text };
+        } else {
+          if (serverAuthMode() !== 'local') throw new Error(`这一步引用了电脑文件夹里的 Skill「${ref.name}」，只能在本机版里运行；网页版请到「Skill」板块上传后重新选择`);
+          const st = await db.from('workbench_settings').select('kb').maybeSingle();
+          const { readSkill } = await import('./skills.server');
+          skill = await readSkill(ref, kbShape.parse(st.data?.kb ?? {}).skillDirs);
+        }
+        calls.push({ kind: 'skill', name: ref.name, at: new Date().toISOString(), ok: true, chars: skill.text.length });
+        send('status', { message: `正在按 Skill「${skill.title}」${step.title}…` });
+      }
+      const { gateQuestions, pastAnswers } = await import('./remarks.server');
+      const answered = await pastAnswers(db, 20).catch(() => []);
       let shown = 0;
       const out = await askJson({
         name: 'step_result', schema: stepOutputJson, parse: (v) => stepOutput.parse(v),
         onText: (full) => { const text = partialStrings(full, 'body').join('\n\n'); if (text.length - shown >= 24) { shown = text.length; send('delta', { text }); } },
-        system: STEP_SYSTEM_PROMPT,
+        system: `${STEP_SYSTEM_PROMPT}\n提问前先核对：资料里、或“老板以前回答过的问题”里已经写明的口径（时间、价格、名额、做法等）直接用，不要再拿去问老板“是不是”“按哪个”；只有资料没写、资料之间打架、或资料自己说“以通知为准”的才问。`,
         user: {
           老板交代的事: state.input, 已确认的理解: { 目标: state.understanding.goal, 最后要交的成果: state.understanding.deliverables },
           本步最新补充: scoped.current,
           全局与前序补充: scoped.background,
           整件事的步骤: state.steps.map((s, i) => `${i + 1}. ${s.title}${s.id === step.id ? '（现在做这一步）' : s.status === 'done' ? '（已完成）' : ''}`),
           现在要做的这一步: { 名称: step.title, 要求: step.detail, 成果类型: step.output },
+          ...(skill ? { '这一步必须遵守的 Skill 规范': { 名称: skill.title, 说明: skill.text } } : {}),
           前面已确认的成果: state.outputs.filter((o) => o.stepId !== step.id).map((o) => ({ 名称: o.title, 正文: o.content.slice(0, 8000), ...humanEdits(o) })),
           前面已经问过老板的问题: state.outputs.filter((o) => o.stepId !== step.id && !(o.held && !o.asked)).flatMap((o) => o.questions),
+          ...(answered.length ? { 老板以前回答过的问题: answered.map((a) => ({ 问题: a.asked, 回答: a.said })) } : {}),
           '已经记下、稍后一起问老板的问题': state.outputs.filter((o) => o.held && !o.asked).flatMap((o) => o.questions),
           ...(state.images.length ? { 附带图片: state.images.map((x) => x.name) } : {}),
           ...(activePrefs.length ? { 老板已确认的表达与改稿偏好: activePrefs } : {}),
+          ...(rulings.settled.length ? { 老板已经对齐的口径: rulings.settled } : {}),
+          ...(rulings.open.length ? { 资料之间还没对齐的冲突: rulings.open } : {}),
           资料: materials, // 缺哪类资料只提醒一次，不在每一步重复问。
           缺少的资料类别: step.needs.filter((k) => !all.some((m) => m.kind === k)).map((k) => KIND_LABEL[k] ?? k).filter((label) => !asked.some((q) => q.includes(label))),
         },
         ...(state.images.length ? { images: state.images } : {}),
       });
-      const next = applyAction(claimed, { type: 'output', payload: { stepId: step.id, title: out.title.trim().slice(0, 300) || step.title, summary: out.summary.slice(0, 1000), content: '', items: out.items.slice(0, 40).map((it) => ({ title: it.title.slice(0, 300), body: it.body.slice(0, 60000) })), questions: trimStepQuestions(asked, out.questions) } });
+      // 提问关卡：想问的问题先和挂载资料的全文、以前的回答核对；有答案的预填在卡片上等机主点头。
+      const finalQuestions = trimStepQuestions(asked, out.questions);
+      if (finalQuestions.length) send('status', { message: '正在核对这些问题是不是已经有答案…' });
+      const settled = await gateQuestions(db, finalQuestions, wanted.map((m) => ({ id: m.id, title: m.title, content: m.content })));
+      const next = applyAction(claimed, { type: 'output', payload: { stepId: step.id, title: out.title.trim().slice(0, 300) || step.title, summary: out.summary.slice(0, 1000), content: '', items: out.items.slice(0, 40).map((it) => ({ title: it.title.slice(0, 300), body: it.body.slice(0, 60000), refs: [...new Set(it.sources)].flatMap((n) => { const m = cited[n - 1]; return m ? [{ id: m.id, title: m.title.slice(0, 200) }] : []; }).slice(0, 20) })), questions: finalQuestions, ...(calls.length ? { calls } : {}), ...(Object.keys(settled).length ? { settled } : {}) } });
       const made = resultsFor(claimed, next);
       const saved = await save(db, row.id, revision, next, 'output', await withClient(db, next, made));
       await fileOutputs(db, made, row.id);
@@ -367,6 +429,7 @@ const assistantOutput = z.object({
   reply: z.string(), suggestions: z.array(z.string()),
   task_changes: z.array(z.object({ n: z.number().int(), project: z.string(), priority: z.enum(PRIORITIES), horizon: z.enum(HORIZONS) })),
   kb_changes: z.array(z.object({ n: z.number().int(), category: z.string() })),
+  task_new: z.array(z.string()).catch([]).default([]), task_delete: z.array(z.number()).catch([]).default([]),
   sop_action: z.enum(['none', 'create', 'update']).default('none'),
   sop_title: z.string().default(''),
   sop_purpose: z.string().default(''),
@@ -378,22 +441,23 @@ const assistantJson = {
     reply: { type: 'string' }, suggestions: { type: 'array', items: { type: 'string' } },
     task_changes: { type: 'array', items: { type: 'object', properties: { n: { type: 'integer' }, project: { type: 'string' }, priority: { type: 'string', enum: [...PRIORITIES] }, horizon: { type: 'string', enum: [...HORIZONS] } }, required: ['n', 'project', 'priority', 'horizon'], additionalProperties: false } },
     kb_changes: { type: 'array', items: { type: 'object', properties: { n: { type: 'integer' }, category: { type: 'string' } }, required: ['n', 'category'], additionalProperties: false } },
+    task_new: { type: 'array', items: { type: 'string' } }, task_delete: { type: 'array', items: { type: 'integer' } },
     sop_action: { type: 'string', enum: ['none', 'create', 'update'] },
     sop_title: { type: 'string' },
     sop_purpose: { type: 'string' },
     sop_steps: { type: 'array', items: stepJson }, sop_note: { type: 'string' },
   },
-  required: ['reply', 'suggestions', 'task_changes', 'kb_changes', 'sop_action', 'sop_title', 'sop_purpose', 'sop_steps', 'sop_note'], additionalProperties: false,
+  required: ['reply', 'suggestions', 'task_changes', 'kb_changes', 'task_new', 'task_delete', 'sop_action', 'sop_title', 'sop_purpose', 'sop_steps', 'sop_note'], additionalProperties: false,
 };
 const SURFACE_RULES: Record<(typeof SURFACES)[number], string> = {
   home: `老板现在在首页。你可以依据“任务”告诉他现在有哪些事在等他、建议先处理哪件，并说明理由。如果老板明确要求你帮他起草或新建一套业务 SOP，可以直接提新建 SOP 方案：把 sop_action 设为 "create"，填好 sop_title（简短业务名）、sop_purpose（什么情况下用它）、sop_steps（完整步骤，参考 ${STEP_RULES}）和 sop_note（一句话说明这套流程怎么起草的，结合“参考草稿”和“知识库文件”但只用已有事实）；否则 sop_action 填 "none"、sop_title/sop_purpose/sop_note 填空字符串、sop_steps 填空数组。task_changes、kb_changes 都填空数组。老板想交代一件具体的事去跑时，请他写进页面中间的输入框。`,
-  tasks: `老板现在在任务清单。你可以帮他整理任务的结构：归到哪个项目（project）、优先级（priority：high/medium/low）、长期还是短期（horizon：short/long）。要调整时，把有变化的任务写进 task_changes（n 是任务编号，三项都要填，不想改的项照抄原值）；只是回答问题时 task_changes 填空数组。项目名用 12 字以内的业务词，尽量沿用已有项目；project 填空字符串表示“${UNGROUPED}”。你不能新建、删除、合并任务，也不能改任务的进度和成果。kb_changes、sop_steps 填空数组，sop_action 填 "none"，sop_title、sop_purpose、sop_note 填空字符串。reply 里说清这次打算怎么调、动了几件；方案要老板点“就这么定”才生效。`,
+  tasks: `老板现在在任务清单。你可以帮他整理任务的结构：归到哪个项目（project）、优先级（priority：high/medium/low）、长期还是短期（horizon：short/long）。要调整时，把有变化的任务写进 task_changes（n 是任务编号，三项都要填，不想改的项照抄原值）；只是回答问题时 task_changes 填空数组。项目名用 12 字以内的业务词，尽量沿用已有项目；project 填空字符串表示“${UNGROUPED}”。老板明确说要新建一件事时，把每件事写成一句完整的交代放进 task_new（最多 3 件，写清要做什么、给谁用，沿用老板的原话，不要自己加要求）；老板明确说要删掉某几件任务时，把它们的任务编号放进 task_delete（只填老板点名或按他给的条件能确定的，拿不准就不填，在 reply 里问清楚）。老板没提就把 task_new、task_delete 填空数组。你不能合并任务，也不能改任务的进度和成果；新建和删除你都只是列出来，老板在页面上逐项点了才会做，删除还会再让他核对一次。kb_changes、sop_steps 填空数组，sop_action 填 "none"，sop_title、sop_purpose、sop_note 填空字符串。reply 里说清这次打算怎么调、动了几件；方案要老板点“就这么定”才生效。`,
   sop: `老板现在在业务 SOP。你可以做两件事：
 1）新建一套 SOP：当老板说要新建/起草一套 SOP、或者当前“正在调整的 SOP”为空而老板描述了一套想做的流程时，把 sop_action 设为 "create"，填好 sop_title（简短业务名称，15 字以内）、sop_purpose（什么情况下用它，一句话）、sop_steps（完整、可执行、贴合“参考草稿”和“知识库文件”的步骤列表，通常 3–6 步）和 sop_note（一句话说明起草依据和建议老板重点核对哪一步）。新建前先看“我的SOP”，如果已有同类 SOP 且老板没说要另建一套，优先提醒复用或改旧版。
 2）修改已有 SOP：当“正在调整的 SOP”不为空且老板要求改步骤时，把 sop_action 设为 "update"，在 sop_steps 里返回改好后的完整步骤列表（没被提到的步骤原样保留，顺序不变），sop_title 照抄原名，sop_purpose 可填修改后的适用情况或留空，sop_note 用一句话写这次改了什么。
 ${STEP_RULES}
 只是回答问题或逐条评审建议、还不产出步骤方案时，sop_action 填 "none"、sop_steps 填空数组、sop_title/sop_purpose/sop_note 填空字符串。新建和改动都只提方案，要老板在页面上点确认才会保存为“试跑中”，不会直接固化。task_changes、kb_changes 填空数组。`,
-  knowledge: `老板现在在知识库。你可以给知识库文件提分类方案，老板确认之前不会生效。规则：按“这份资料在业务里拿来干什么”分，不按文件格式分；分类写成“一级/二级”或“一级/二级/三级”，最多三层；一级分类优先用预置分类：${PRESET_CATEGORIES.join('、')}；这些都装不下时才新增一级分类，并在 reply 里说明为什么要加、请老板确认；每份文件只放一个分类，判断不了的放“${UNSORTED}”。“当前方案”是你上一轮提出、老板还在审的方案：老板只提局部意见时只改他提到的部分，kb_changes 里只返回有变化的文件；第一次整理或要求重来时返回全部文件。如果老板明确要求根据知识库文件帮他起草一套新 SOP，也可以把 sop_action 设为 "create" 并填好 sop_title、sop_purpose、sop_steps 和 sop_note（规则同业务 SOP），同时 kb_changes 填空数组。只是回答问题时 kb_changes 和 sop_steps 都填空数组、sop_action 填 "none"、sop_title/sop_purpose/sop_note 填空字符串。task_changes 填空数组。`,
+  knowledge: `老板现在在知识库。你可以给知识库文件提分类方案，老板确认之前不会生效。规则：按“这份资料在业务里拿来干什么”分，不按文件格式分；分类写成“一级/二级”或“一级/二级/三级”，最多三层；一级分类优先用预置分类：${PRESET_CATEGORIES.join('、')}；这些都装不下时才新增一级分类，并在 reply 里说明为什么要加、请老板确认；每份文件只放一个分类，判断不了的放“${UNSORTED}”。“当前方案”是你上一轮提出、老板还在审的方案：老板只提局部意见时只改他提到的部分，kb_changes 里只返回有变化的文件；第一次整理或要求重来时返回全部文件。如果老板明确要求根据知识库文件帮他起草一套新 SOP，也可以把 sop_action 设为 "create" 并填好 sop_title、sop_purpose、sop_steps 和 sop_note（规则同业务 SOP），同时 kb_changes 填空数组。只是回答问题时 kb_changes 和 sop_steps 都填空数组、sop_action 填 "none"、sop_title/sop_purpose/sop_note 填空字符串。task_changes 填空数组。“资料之间还没对齐的冲突”是系统查出来、等老板定的：老板问起时用大白话讲清两份资料各怎么说、你建议以哪份为准和理由；以哪份为准只能他在页面上方的冲突卡片里点，你不能替他定，也不要自己编出清单之外的冲突。没有这一项就说明目前没查到冲突。`,
 };
 
 export async function assistantResponse(request: Request): Promise<Response> {
@@ -446,6 +510,9 @@ export async function assistantResponse(request: Request): Promise<Response> {
         const all = ms.data ?? [];
         const kb = all.filter((m) => m.kind === 'knowledge').slice(0, 300); files = kb;
         context['知识库文件'] = kb.map((f, i) => ({ n: i + 1, 本地路径: f.path || '（任务中上传）', 标题: f.title, 已固化的分类: f.category || null, 当前方案: f.proposed_category, 开头: f.content.slice(0, 160) }));
+        const st = await db.from('workbench_settings').select('kb').maybeSingle();
+        const clashes = openConflicts(kbShape.parse(st.data?.kb ?? {}).conflicts);
+        if (clashes.length) context['资料之间还没对齐的冲突'] = clashes.slice(0, 20).map((c) => ({ 关于: c.topic, 甲: `《${c.a.title}》写「${c.a.quote}」`, 乙: `《${c.b.title}》写「${c.b.quote}」`, 哪里对不上: c.why }));
         context['已填写的资料'] = { 我的业务: all.filter((m) => m.kind === 'business').map((m) => m.title).slice(0, 40), 客户资料份数: all.filter((m) => m.kind === 'client').length };
       }
       send('status', { message: 'AI 正在想…' });
@@ -464,7 +531,7 @@ export async function assistantResponse(request: Request): Promise<Response> {
           return o;
         },
         onText: (full) => { const text = partialString(full, 'reply'); if (text.length - shown >= 16) { shown = text.length; send('delta', { text }); } },
-        system: `你是一人公司老板的工作台助手，固定在每个板块的右侧。老板用大白话和你说话，你帮他调整当前板块里已有的东西。\n通用规则：\n1. reply 用口语回答，三五句以内，先说结论；不使用 Markdown 符号，不使用 Agent、节点、Schema、Prompt 等技术词。\n2. 你只提方案，不替老板做决定：任何调整都要他在页面上点头才生效；对外发布、联系客户、花钱永远只能他本人确认。\n3. suggestions 给 2–4 条老板接下来最可能想说的话，每条 16 个字以内，写成他的口吻，可以直接点了发给你；要具体到当前内容，不要泛泛的“还有别的吗”。不要给“就这么定”“确认”“不采用”这类表态的话：确认方案只能点页面上的按钮。\n4. 只依据给你的内容回答，没有的不要猜。“之前的对话”可能来自别的板块，可以用来理解上下文。\n5. ${SURFACE_RULES[surface]}\n6. ${GUARD}`,
+        system: `你是一人公司老板的工作台业务助手。老板用大白话和你说话，你帮他调整当前板块里已有的东西。\n通用规则：\n0. 不在任务清单板块时，task_new、task_delete 一律填空数组。\n1. reply 用口语回答，三五句以内，先说结论；不使用 Markdown 符号，不使用 Agent、节点、Schema、Prompt 等技术词。\n2. 你只提方案，不替老板做决定：任何调整都要他在页面上点头才生效；对外发布、联系客户、花钱永远只能他本人确认。\n3. suggestions 给 2–4 条老板接下来最可能想说的话，每条 16 个字以内，写成他的口吻，可以直接点了发给你；要具体到当前内容，不要泛泛的“还有别的吗”。不要给“就这么定”“确认”“不采用”这类表态的话：确认方案只能点页面上的按钮。\n4. 只依据给你的内容回答，没有的不要猜。“之前的对话”可能来自别的板块，可以用来理解上下文。\n5. ${SURFACE_RULES[surface]}\n6. ${GUARD}`,
         user: { 老板这次说的: message, 之前的对话: (chat.data ?? []).reverse().map((m) => ({ 板块: SURFACE_LABEL[m.surface as (typeof SURFACES)[number]] ?? m.surface, 谁: m.role === 'user' ? '老板' : '你', 内容: m.content.slice(0, 600) })), ...context },
       });
       const reply = out.reply.trim().slice(0, 4000) || '我看过了，暂时没有要调整的。';
@@ -521,7 +588,9 @@ export async function assistantResponse(request: Request): Promise<Response> {
         { owner_id: userId, surface, role: 'ai', content: reply, suggestions: json(suggestions), created_at: new Date(now + 1).toISOString() },
       ]).select('id,surface,role,content,suggestions,created_at');
       if (saved.error) { log('error', 'chat.save_failed', { error: saved.error.message.slice(0, 300) }); throw new Error('对话没有保存成功，请再试一次'); }
-      send('done', { messages: saved.data, layout, sop, kbChanged });
+      // 新建 / 删除只是清单：这里不建也不删，等机主在页面上逐项点。
+      const taskPlan = surface === 'tasks' ? settleTaskProposal(out, rows.map((t) => t.id)) : { create: [], remove: [] };
+      send('done', { messages: saved.data, layout, sop, kbChanged, taskPlan });
     } catch (error) { send('error', { message: explain(error) }); }
   });
 }
@@ -699,6 +768,323 @@ export async function summarizePreferencesResponse(request: Request): Promise<Re
         skippedDuplicate,
         stats: collected.stats,
       });
+    } catch (error) {
+      send('error', { message: explain(error) });
+    }
+  });
+}
+
+// 只做“对比几组原稿和修改稿、提炼偏好”这一次模型调用，不读写数据。
+export function askPairPreferences(input: { pairs: { before: string; after: string }[]; scope: string; stepTitles: string[]; existingRules: string[] }) {
+  return askJson({
+    name: 'learn_preferences',
+    schema: prefSummaryJson,
+    parse: (v) => prefSummaryOutput.parse(v),
+    system: `你是一人公司老板的写作偏好分析师。老板提交了几组「原稿」和他亲手改过的「修改稿」。请逐组对比改动之处，提炼出他稳定的写作偏好，放进待确认区等他本人确认。
+要求：
+1. summary：一句话说清这几组改动最核心的方向（30–80 字）。
+2. suggestions：最多 6 条具体、下次写稿可以直接照做的规则。rule 写得像老板自己的口吻，说清“要怎么写 / 不要怎么写”，不要写“更自然”“提高质量”这类空话。
+3. 只提炼写法上的偏好（语气、结构、用词、长度、开头结尾、产品怎么出现等）。只是事实更正的改动（改日期、人名、数字、错别字）不算偏好，不要输出。
+4. 每条规则必须能在修改稿里找到对应的改动；找不到依据的不要写，宁可少写。
+5. category 必须从 ${MEMORY_CATEGORIES.join('、')} 中选最贴切的一项。
+6. evidence_indexes 填支撑这条规则的组编号（至少 1 个，不编造不存在的编号）；evidence_count 填有几组体现了这条偏好（≥ 1）。
+7. 对比“已存在的偏好记忆”，意思相同的不要重复输出。
+8. target_step_title：若提供了 SOP 步骤列表，填最适合落入的步骤名称；否则留空字符串。
+9. ${GUARD}`,
+    user: {
+      适用范围: input.scope,
+      ...(input.stepTitles.length ? { SOP步骤列表: input.stepTitles.map((t, i) => `${i + 1}. ${t}`) } : {}),
+      已存在的偏好记忆: input.existingRules,
+      改稿对比: input.pairs.map((p, index) => ({ 编号: index, 原稿: p.before, 老板修改稿: p.after })),
+    },
+  });
+}
+
+// 机主自己提交「原稿 / 修改稿」：模型只对比这几组文字，提炼成待确认的写作偏好；确认前不生效，也不改 SOP。
+export async function learnPreferencesResponse(request: Request): Promise<Response> {
+  const c = await caller(request);
+  if (c instanceof Response) return c;
+  const body = z.object({
+    playbookId: z.string().uuid().nullable().default(null),
+    pairs: z.array(editPairSchema).min(1).max(PAIR_LIMIT),
+  }).safeParse(await request.json().catch(() => ({})));
+  if (!body.success) return fail('提交的内容不对：每次最多 5 组，每段最多 4000 字', 400);
+  const pairs = usablePairs(body.data.pairs);
+  if (!pairs.length) return fail('原稿和修改稿都要填，而且两边要有不一样的地方', 400);
+
+  return sse(async (send) => {
+    try {
+      send('status', { message: '正在读取你已有的偏好…' });
+      const { playbookId } = body.data;
+      const [pbRes, verRes, memRes] = await Promise.all([
+        c.db.from('workbench_playbooks').select('id,title,current_version').limit(100),
+        c.db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(300),
+        c.db.from('workbench_memories').select('id,rule,status,playbook_id').neq('status', 'dismissed').limit(200),
+      ]);
+      for (const r of [pbRes, verRes, memRes]) if (r.error) throw new Error('读取工作台记录失败，请稍后再试');
+      const targetPlaybook = playbookId ? (pbRes.data ?? []).find((p) => p.id === playbookId) ?? null : null;
+      if (playbookId && !targetPlaybook) throw new Error('没找到指定的业务 SOP');
+      const targetVersion = targetPlaybook ? (verRes.data ?? []).find((v) => v.playbook_id === targetPlaybook.id && v.version === targetPlaybook.current_version) : null;
+      const targetSteps = targetVersion ? z.array(stepSchema).catch([]).parse(targetVersion.steps) : [];
+      const existingMemories = (memRes.data ?? []).filter((m) => !targetPlaybook || m.playbook_id === null || m.playbook_id === targetPlaybook.id);
+
+      send('status', { message: `正在对比 ${pairs.length} 组原稿和修改稿，提炼你的写作偏好…` });
+      const out = await askPairPreferences({
+        pairs,
+        scope: targetPlaybook ? `业务 SOP「${targetPlaybook.title}」` : '通用（所有业务）',
+        stepTitles: targetSteps.map((st) => st.title),
+        existingRules: existingMemories.map((m) => m.rule).slice(0, 30),
+      });
+
+      const today = new Date().toISOString();
+      const evidenceOf = (idx: number): MemoryEvidenceItem => ({
+        date: today.slice(0, 10), sourceType: 'pasted_pair', title: `你提交的第 ${idx + 1} 组`,
+        before: pairs[idx]!.before.slice(0, 800), after: pairs[idx]!.after.slice(0, 800), snippet: '',
+      });
+      const seenKeys = new Set(existingMemories.map((m) => dedupeRuleKey(m.rule)).filter(Boolean));
+      const toInsert: Record<string, unknown>[] = [];
+      let skippedDuplicate = 0;
+      for (const s of out.suggestions.slice(0, 6)) {
+        const rule = s.rule.trim().slice(0, 600);
+        const key = dedupeRuleKey(rule);
+        if (!rule || !key || seenKeys.has(key)) { skippedDuplicate += 1; continue; }
+        seenKeys.add(key);
+        const picked = [...new Set(s.evidence_indexes)].filter((idx) => idx >= 0 && idx < pairs.length).slice(0, PAIR_LIMIT);
+        const finalEvidence = (picked.length ? picked : [0]).map(evidenceOf);
+        const matchedStep = targetSteps.find((st) => s.target_step_title && (st.title === s.target_step_title || st.title.includes(s.target_step_title) || s.target_step_title.includes(st.title)));
+        toInsert.push({
+          owner_id: c.userId,
+          playbook_id: targetPlaybook?.id ?? null,
+          playbook_title: targetPlaybook?.title ?? '',
+          step_id: matchedStep?.id ?? '',
+          step_title: matchedStep?.title ?? '',
+          category: normalizeCategory(s.category),
+          rule,
+          rationale: s.rationale.trim().slice(0, 600),
+          status: 'pending',
+          enabled: true,
+          source: 'ai_weekly',
+          evidence_count: finalEvidence.length,
+          evidence: json(finalEvidence),
+          window_days: 7,
+          created_at: today,
+          updated_at: today,
+        });
+      }
+      let created: unknown[] = [];
+      if (toInsert.length) {
+        const ins = await c.db.from('workbench_memories').insert(toInsert as never).select('*');
+        if (ins.error) throw new Error('规则已提炼出来，但保存失败，请重试');
+        created = ins.data ?? [];
+      }
+      log('info', 'memory.learned_from_pairs', { pairs: pairs.length, created: created.length, skippedDuplicate });
+      send('done', { summary: out.summary.trim().slice(0, 300), created, skippedDuplicate });
+    } catch (error) {
+      send('error', { message: explain(error) });
+    }
+  });
+}
+
+// ── 调优：把一件事里的微调意见整理成可以沉淀的增量，并判断该存到哪（写作偏好 / SOP / 知识库 / Skill）。──
+// 只产生提议（pending）；机主确认才生效。失败不自动重试。
+const tuneJson = {
+  type: 'object',
+  properties: {
+    kind: { type: 'string', enum: ['opinion', 'question'] },
+    reply: { type: 'string' },
+    items: { type: 'array', items: { type: 'object', properties: {
+      said: { type: 'string' }, rule: { type: 'string' }, target: { type: 'string', enum: ['preference', 'sop', 'knowledge', 'skill'] },
+      step_title: { type: 'string' }, ref_name: { type: 'string' }, category: { type: 'string' }, rationale: { type: 'string' },
+    }, required: ['said', 'rule', 'target', 'step_title', 'ref_name', 'category', 'rationale'], additionalProperties: false } },
+  },
+  required: ['kind', 'reply', 'items'], additionalProperties: false,
+};
+const TUNE_RULES = `去向怎么判断（target）：
+- sop：这套做法本身要改——某一步该先问清什么、多一步少一步、某一步的固定要求或验收标准。step_title 填要改的那一步的名称。
+- skill：某个 Skill 的写法说明要改（写作方法、结构公式、范例怎么取）。ref_name 填 Skill 名称，只能从“已有的Skill”里选；没有合适的就不要选 skill。
+- knowledge：是一条以后要反复查的事实或资料（产品信息、客户情况、口径、案例），不是写法。ref_name 填建议放进知识库的哪个分类，尽量用“知识库分类”里已有的。
+- preference：老板个人的表达习惯（语气、用词、长度、开头结尾），换哪套 SOP 都适用。
+rule 写成下次可以直接照做的一句话，用老板的口吻，不写“更自然”“提高质量”这类空话。said 填老板的原话（没有原话就留空）。category 从 ${MEMORY_CATEGORIES.join('、')} 里选。rationale 一句话说明依据。
+只针对这一次的个别情况（改日期、人名、数字、错别字、只对这条内容成立的要求）不要输出。和“已有的规则”意思相同的不要重复输出。宁可少，不要凑数。`;
+
+const tuneStepSchema = tuneOutputSchema.extend({ items: z.array(tuneItemSchema.extend({ from: z.array(z.number().int()).catch([]).default([]) })).max(8).default([]) });
+const tuneStepJson = (() => {
+  const base = JSON.parse(JSON.stringify(tuneJson)) as { properties: { items: { items: { properties: Record<string, unknown>; required?: string[] } } } };
+  base.properties.items.items.properties['from'] = { type: 'array', items: { type: 'integer' } };
+  if (base.properties.items.items.required) base.properties.items.items.required.push('from');
+  return base;
+})();
+
+export async function tuneResponse(request: Request): Promise<Response> {
+  const c = await caller(request);
+  if (c instanceof Response) return c;
+  const body = z.discriminatedUnion('mode', [
+    z.object({ mode: z.literal('propose'), taskId: z.string().uuid() }),
+    z.object({ mode: z.literal('say'), taskId: z.string().uuid(), message: z.string().trim().min(1).max(2000) }),
+    z.object({ mode: z.literal('step'), taskId: z.string().uuid(), stepId: z.string().max(120) }),
+    z.object({ mode: z.literal('polish'), text: z.string().trim().min(1).max(600), target: z.enum(TUNE_TARGETS), said: z.string().max(2000).default('') }),
+  ]).safeParse(await request.json().catch(() => ({})));
+  if (!body.success) return fail('提交的内容不对，请刷新后重试', 400);
+  const input = body.data;
+
+  return sse(async (send) => {
+    try {
+      if (input.mode === 'polish') {
+        send('status', { message: '正在润色这一条…' });
+        const out = await askJson({
+          name: 'tune_polish',
+          schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+          parse: (v) => z.object({ text: z.string().min(1).max(600) }).parse(v),
+          system: `你帮一人公司老板把一条调优意见润色成一句下次可以直接照做的规则，要存到「${TARGET_LABEL[input.target]}」里。保留老板的意思和口吻，补全缺的主语和条件，说清“要怎么做 / 不要怎么做”；不加老板没说过的要求，不超过 120 字，不使用 Markdown。${GUARD}`,
+          user: { 老板写的: input.text, ...(input.said ? { 当时的原话: input.said } : {}) },
+        });
+        send('done', { text: out.text.trim() });
+        return;
+      }
+
+      send('status', { message: '正在读这件事的经过…' });
+      const taskRes = await c.db.from('workbench_tasks').select('id,title,state,updated_at,created_at').eq('id', input.taskId).maybeSingle();
+      if (taskRes.error || !taskRes.data) throw new Error('没找到这件事');
+      const state = upgradeState(taskRes.data.state);
+      if (state.sample) throw new Error('示例任务不做调优');
+      await (await import('./remarks.server')).ensureBackfilled(c.db, c.userId, { id: taskRes.data.id, created_at: taskRes.data.created_at }, state);
+      const [pbRes, verRes, memRes, skillRes, matRes] = await Promise.all([
+        state.playbookId ? c.db.from('workbench_playbooks').select('id,title,current_version').eq('id', state.playbookId).maybeSingle() : Promise.resolve({ data: null, error: null }),
+        state.playbookId ? c.db.from('workbench_versions').select('playbook_id,version,steps').eq('playbook_id', state.playbookId).order('version', { ascending: false }).limit(20) : Promise.resolve({ data: [], error: null }),
+        c.db.from('workbench_memories').select('id,rule,status,playbook_id').neq('status', 'dismissed').limit(200),
+        c.db.from('workbench_skills').select('id,name,description').limit(50),
+        c.db.from('workbench_materials').select('category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(400),
+      ]);
+      const playbook = pbRes.data ?? null;
+      const version = playbook ? (verRes.data ?? []).find((v) => v.version === playbook.current_version) : null;
+      const steps = version ? z.array(stepSchema).catch([]).parse(version.steps) : state.steps.map(({ status: _s, ...s }) => s);
+      const skills = (skillRes.data ?? []).map((s) => ({ id: s.id, name: s.name, description: s.description }));
+      const categories = [...new Set((matRes.data ?? []).map((m) => m.category).filter(Boolean))].slice(0, 60);
+      const existing = (memRes.data ?? []).filter((m) => m.playbook_id === null || m.playbook_id === playbook?.id);
+
+      // 主动检查：这一步刚确认，把机主在这一步里说过、还没整理的话过一遍，看哪些值得沉淀、该去哪。没说过话就不花模型。
+      if (input.mode === 'step') {
+        const { taskRemarks } = await import('./remarks.server');
+        const remarks = await taskRemarks(c.db, input.taskId);
+        const raw = remarks.filter((r) => r.status === 'raw' && (r.step_id === input.stepId || r.step_id === ''));
+        if (!raw.length) { send('done', { reply: '', created: [], spent: false }); return; }
+        send('status', { message: '正在看这一步里你说的话有没有值得记下来的…' });
+        const lines = threadsOfTask(remarks).filter((g) => g.stepId === input.stepId || g.stepId === '').flatMap((g) => g.lines);
+        const numbered = lines.map((r, i) => ({ r, n: i + 1 }));
+        const out = await askJson({
+          name: 'tune_step', schema: tuneStepJson, parse: (v) => tuneStepSchema.parse(v),
+          system: `你是一人公司老板的工作台业务助手。老板刚确认了一件事里的一步。下面是他在这一步里说过的话，按时间排成一条线：后一句常常是对前一句的追问、补充或纠正，要连起来理解，不要拆散成互不相干的意见；标着“已整理”的只作背景，不要再输出。\n逐句判断：只管这一次的（这条内容的日期、人名、数字、今天发几条、这次用哪张图）不输出；以后同类的事都该这样的，整理成 items，最多 ${TUNE_ITEM_LIMIT} 条。from 填它来自第几句（可以多句合成一条；追问并进它追问的那一条）。同一句话既说了一个事实又说了一个做法，可以拆成两条。\n老板回答 AI 问题时给出的业务事实和口径（价格、名额、时间、对外说法）：target 填 knowledge，ref_name 固定填「${'业务口径'}」，rule 写成一句完整的事实（带上问的是什么）。只有带着“AI当时问的”的那几句才可能是业务事实；老板的追问、反问、表示没看懂的话不是事实，不要整理成事实，把它并进它追问的那条意见里。\nkind 固定填 opinion。reply 用一句大白话说这一步你建议记下什么；没有值得记的就说没有。\n${TUNE_RULES}\n${GUARD}`,
+          user: {
+            这件事: taskRes.data.title, 刚确认的这一步: state.steps.find((st) => st.id === input.stepId)?.title ?? '',
+            用的SOP: playbook ? playbook.title : '没有用固定的 SOP',
+            SOP步骤: steps.map((st, i) => ({ 序号: i + 1, 名称: st.title, 要求: st.detail.slice(0, 300) })),
+            已有的Skill: skills.map((s) => ({ 名称: s.name, 说明: s.description.slice(0, 120) })),
+            知识库分类: categories,
+            已有的规则: existing.map((m) => m.rule).slice(0, 30),
+            老板在这一步里说的话: numbered.map(({ r, n }) => ({ 第几句: n, 场合: REMARK_KIND_LABEL[r.kind as keyof typeof REMARK_KIND_LABEL] ?? r.kind, ...(r.asked ? { AI当时问的: r.asked } : {}), 老板说: r.said, ...(r.status === 'raw' ? {} : { 状态: '已整理' }) })),
+            这一步最后的成果: state.outputs.filter((o) => o.stepId === input.stepId).map((o) => ({ 标题: o.title, 内容: o.content.slice(0, 1200) })),
+          },
+        });
+        const now = new Date().toISOString();
+        const seen = new Set(existing.map((m) => dedupeRuleKey(m.rule)).filter(Boolean));
+        const rows: Record<string, unknown>[] = []; const used = new Set<string>();
+        for (const it of out.items.slice(0, TUNE_ITEM_LIMIT)) {
+          const rule = it.rule.trim().slice(0, 600); const key = dedupeRuleKey(rule);
+          const sources = it.from.flatMap((n) => { const hit = numbered.find((x) => x.n === n && x.r.status === 'raw'); return hit ? [hit.r] : []; });
+          const src = sources[0];
+          if (!rule || !key || seen.has(key) || !src) continue;
+          seen.add(key); sources.forEach((x) => used.add(x.id));
+          const where = settleTarget(it, { playbook: !!playbook, skills });
+          const st = steps.find((x) => it.step_title && (x.title === it.step_title || x.title.includes(it.step_title) || it.step_title.includes(x.title)));
+          rows.push({
+            owner_id: c.userId, playbook_id: playbook?.id ?? null, playbook_title: playbook?.title ?? '',
+            step_id: st?.id ?? '', step_title: st?.title ?? '', category: normalizeCategory(it.category), rule,
+            rationale: it.rationale.trim().slice(0, 600), status: 'pending', enabled: true,
+            source: 'task_step', evidence_count: sources.length, evidence: json([]), window_days: 7,
+            target: where.target, target_ref: where.ref, task_id: input.taskId, remark_id: src.id,
+            said: sources.map((x) => (x.asked ? `问：${x.asked}\n答：${x.said}` : x.said)).join('\n').slice(0, 2000),
+            created_at: now, updated_at: now,
+          });
+        }
+        let created: unknown[] = [];
+        if (rows.length) {
+          const ins = await c.db.from('workbench_memories').insert(rows as never).select('*');
+          if (ins.error) throw new Error('意见已经整理出来，但没有保存成功');
+          created = ins.data ?? [];
+        }
+        // 这一步的话都过了一遍：用上的记为已整理，其余记为只管这一次（原话仍留着，随时能翻）。
+        const sortedIds = [...used]; const onceIds = raw.map((r) => r.id).filter((id) => !used.has(id));
+        if (sortedIds.length) await c.db.from('workbench_remarks').update({ status: 'sorted' } as never).in('id', sortedIds);
+        if (onceIds.length) await c.db.from('workbench_remarks').update({ status: 'once' } as never).in('id', onceIds);
+        log('info', 'tune.step', { said: raw.length, created: created.length, once: onceIds.length });
+        send('done', { reply: out.reply.trim().slice(0, 600), created, kind: 'opinion', spent: true });
+        return;
+      }
+
+      const collected = collectPreferenceEvidence({ tasks: [{ id: taskRes.data.id, title: taskRes.data.title, updated_at: new Date().toISOString(), state }], materials: [], playbookId: null, windowDays: 90 });
+      if (input.mode === 'propose' && !collected.evidence.length) {
+        send('done', { reply: '这件事里你没有改过稿，也没有补充过意见，这一轮没有可以沉淀的。想到什么可以直接在下面的聊天框里说。', created: [], spent: false });
+        return;
+      }
+
+      send('status', { message: input.mode === 'say' ? '正在想这句话该记到哪…' : '正在从你的修改和补充里找可以沉淀的…' });
+      const out = await askJson({
+        name: 'tune_items', schema: tuneJson, parse: (v) => tuneOutputSchema.parse(v),
+        system: input.mode === 'say'
+          ? `你是一人公司老板的工作台业务助手。老板正在做一件事，在聊天框里对你说了一句话。\n先判断 kind：是在提意见或要求（opinion），还是只是在问问题（question）。\nreply 用口语回他，两三句以内，先说结论：是意见就说你打算把它记到哪、为什么；是问题就根据这件事的经过直接回答，不知道就说不知道。不使用 Markdown 和技术词。\n是意见时，把它整理成 1–3 条 items。\n${TUNE_RULES}\n${GUARD}`
+          : `你是一人公司老板的工作台业务助手。老板刚把一件事做到了可以发布的程度。请从他这次的手改对比和补充意见里，找出值得沉淀下来、让下次同类的事做得更好的增量，最多 ${TUNE_ITEM_LIMIT} 条。\nkind 固定填 opinion。reply 用一两句大白话总结这一轮主要改了什么方向。\n${TUNE_RULES}\n${GUARD}`,
+        user: {
+          这件事: taskRes.data.title,
+          用的SOP: playbook ? playbook.title : '没有用固定的 SOP',
+          SOP步骤: steps.map((st, i) => ({ 序号: i + 1, 名称: st.title, 要求: st.detail.slice(0, 300) })),
+          已有的Skill: skills.map((s) => ({ 名称: s.name, 说明: s.description.slice(0, 120) })),
+          知识库分类: categories,
+          已有的规则: existing.map((m) => m.rule).slice(0, 30),
+          ...(input.mode === 'say' ? { 老板这次说的话: input.message } : {}),
+          这件事里的修改和补充: collected.evidence.slice(0, 20).map((e) => e.sourceType === 'result_edit' ? { 类型: '手改', 标题: e.title, AI原稿: e.before, 老板改成: e.after } : { 类型: '补充意见', 内容: e.snippet }),
+          最后的成果: state.outputs.slice(-2).map((o) => ({ 标题: o.title, 内容: o.content.slice(0, 1200) })),
+        },
+      });
+
+      const picked = out.kind === 'question' ? [] : out.items.slice(0, TUNE_ITEM_LIMIT);
+      const items = input.mode === 'say' && out.kind === 'opinion' && !picked.length ? [fallbackItem(input.message)] : picked;
+      const now = new Date().toISOString();
+      const seen = new Set(existing.map((m) => dedupeRuleKey(m.rule)).filter(Boolean));
+      const rows: Record<string, unknown>[] = [];
+      for (const it of items) {
+        const rule = it.rule.trim().slice(0, 600); const key = dedupeRuleKey(rule);
+        if (!rule || !key || seen.has(key)) continue;
+        seen.add(key);
+        const where = settleTarget(it, { playbook: !!playbook, skills });
+        const step = steps.find((st) => it.step_title && (st.title === it.step_title || st.title.includes(it.step_title) || it.step_title.includes(st.title)));
+        rows.push({
+          owner_id: c.userId, playbook_id: playbook?.id ?? null, playbook_title: playbook?.title ?? '',
+          step_id: step?.id ?? '', step_title: step?.title ?? '', category: normalizeCategory(it.category), rule,
+          rationale: it.rationale.trim().slice(0, 600), status: 'pending', enabled: true,
+          source: input.mode === 'say' ? 'chat' : 'task_tune', evidence_count: 1, evidence: json([]), window_days: 7,
+          target: where.target, target_ref: where.ref, task_id: input.taskId,
+          said: (input.mode === 'say' ? input.message : it.said).trim().slice(0, 2000),
+          created_at: now, updated_at: now,
+        });
+      }
+      let created: unknown[] = [];
+      if (rows.length) {
+        const ins = await c.db.from('workbench_memories').insert(rows as never).select('*');
+        if (ins.error) throw new Error('意见已经整理出来，但没有保存成功，请再发一次');
+        created = ins.data ?? [];
+      }
+      log('info', 'tune.proposed', { mode: input.mode, kind: out.kind, created: created.length, skipped: items.length - created.length });
+      const reply = out.reply.trim().slice(0, 600);
+      // 任务聊天框里的一问一答存下来，刷新后还在（旁路：没存成不影响回话）。
+      if (input.mode === 'say') {
+        const at = Date.now();
+        const kept = await c.db.from('workbench_chat_messages').insert([
+          { owner_id: c.userId, surface: 'tasks', role: 'user', content: input.message, suggestions: json([]), task_id: input.taskId, created_at: new Date(at).toISOString() },
+          { owner_id: c.userId, surface: 'tasks', role: 'ai', content: reply || (created.length ? '记下了，在「这一轮调优」里等你确认。' : '这句和已经记下的规则是一个意思，没有重复记。'), suggestions: json([]), task_id: input.taskId, created_at: new Date(at + 1).toISOString() },
+        ] as never);
+        if (kept.error) log('warn', 'chat.save_failed', { task: true, error: kept.error.message.slice(0, 200) });
+      }
+      send('done', { reply, created, kind: out.kind, spent: true });
     } catch (error) {
       send('error', { message: explain(error) });
     }

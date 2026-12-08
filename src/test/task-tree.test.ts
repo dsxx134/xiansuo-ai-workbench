@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { UNGROUPED, applyChanges, changedIds, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, type Layout, type TreeTask } from '@/lib/task-tree';
+import { UNGROUPED, flattenGroups, parseCol, parseMode, settleTaskProposal, sortRows, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
 import { PRESET_CATEGORIES, buildTree, relateFolder, withPresets } from '@/lib/knowledge';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -103,5 +103,46 @@ describe('知识库：连接多个本地文件夹不打架', () => {
   });
   it('重新连接同一个文件夹：当作同步', () => {
     expect(relateFolder('公司资料', ['客户/王总.md', '新文件.md'], roots)).toEqual({ kind: 'same', root: '公司资料' });
+  });
+});
+
+describe('任务清单默认视图：现在轮到谁', () => {
+  it('等我确认、等我决定、停住的都归到「等我处理」；进行中归 AI；做完的归已完成', () => {
+    const g = groupByTurn([task(1, 'confirm', '2026-01-01'), task(2, 'decide', '2026-01-02'), task(3, 'paused', '2026-01-03'), task(4, 'running', '2026-01-04'), task(5, 'done', '2026-01-05')]);
+    expect(g.mine.map((t) => t.id)).toEqual([id(3), id(2), id(1)]);
+    expect(g.ai.map((t) => t.id)).toEqual([id(4)]);
+    expect(g.done.map((t) => t.id)).toEqual([id(5)]);
+  });
+  it('一件任务只出现在一段里，一件不少', () => {
+    const all = [task(1, 'confirm', 'a'), task(2, 'running', 'b'), task(3, 'done', 'c'), task(4, 'decide', 'd')];
+    const g = groupByTurn(all);
+    expect([...g.mine, ...g.ai, ...g.done].map((t) => t.id).sort()).toEqual(all.map((t) => t.id).sort());
+    expect(turnOf('paused')).toBe('mine');
+  });
+});
+
+describe('任务清单：画册、表格和 AI 的新建/删除方案', () => {
+  const rows = [
+    { ...task(1, 'running', '2026-12-03', { project: '内容获客', priority: 'low' }), title: '乙' },
+    { ...task(2, 'decide', '2026-12-01', { project: '', priority: 'high' }), title: '甲' },
+    { ...task(3, 'done', '2026-12-02', { project: '客户交付', priority: 'medium', horizon: 'long' }), title: '丙' },
+  ];
+  it('多层分组摊平成最里面一层，带一路的组名，一件任务不丢不重', () => {
+    const flat = flattenGroups(groupNested(rows, ['project', 'status'], []));
+    expect(flat.flatMap((g) => g.tasks.map((t) => t.id)).sort()).toEqual(rows.map((t) => t.id).sort());
+    expect(flat.every((g) => g.path.length === 2)).toBe(true);
+    expect(flat.at(-1)?.path[0]).toBe(UNGROUPED);
+  });
+  it('点列头排序：优先级高在前，倒序反过来；按项目排时未归类永远最后', () => {
+    expect(sortRows(rows, 'priority', false).map((t) => t.title)).toEqual(['甲', '丙', '乙']);
+    expect(sortRows(rows, 'priority', true).map((t) => t.title)).toEqual(['乙', '丙', '甲']);
+    expect(sortRows(rows, 'project', true).at(-1)?.title).toBe('甲');
+    expect(sortRows(rows, 'updated', true).map((t) => t.title)).toEqual(['乙', '丙', '甲']);
+  });
+  it('看法和列名写错时当作没写', () => { expect(parseMode('gallery')).toBe('gallery'); expect(parseMode('x')).toBeUndefined(); expect(parseCol('stage')).toBe('stage'); expect(parseCol('drop')).toBeUndefined(); });
+  it('AI 的方案只认清单里真有的任务；新建最多三件，太短的不算', () => {
+    const got = settleTaskProposal({ task_new: ['下周直播预告，写三条朋友圈', '好', '下周直播预告，写三条朋友圈', 'b 事情一件', 'c 事情一件', 'd 事情一件'], task_delete: [2, 2, 99, 0, 1.5] }, [id(1), id(2)]);
+    expect(got.create).toEqual(['下周直播预告，写三条朋友圈', 'b 事情一件', 'c 事情一件']);
+    expect(got.remove).toEqual([id(2)]);
   });
 });

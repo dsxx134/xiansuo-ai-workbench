@@ -37,7 +37,7 @@ use the editor.
 - `workbench-engine.ts` owns pure task transitions over generic steps/outputs/decisions; server mutations apply them with revision checks so multiple views cannot silently overwrite progress.
 - Browser-submitted actions use `userActionSchema`; AI-result actions (`claim`, `understood`, `output`, `fail`) are applied only by server AI routes, so output is never presented as AI work unless the model produced it.
 - AI steps are claimed first; failures pause the task and are never auto-retried (no duplicate spend), except one format repair in `model-harness.ts`.
-- All model calls go through `askJson` (`model.server.ts`); env `LLM_*` selects the own relay, else the preview Gateway.
+- All model calls go through `askJson` (`model.server.ts`); env `LLM_*` = owner's DeepSeek relay, preview too.
 - Shell images: `public/`, no CDN.
 - Store each task, result, material, workflow version, and event in owner-scoped Cloud tables; browser state is only transient UI state. Imports keep parsed text only, never file bytes.
 - All private functions require generated Cloud auth middleware; streaming routes validate the caller separately and consume Gateway SDK streams exactly once.
@@ -52,7 +52,7 @@ use the editor.
 - The client receives only the opening text of knowledge files; full text stays server-side and is searched with `searchKnowledge`.
 - Task grouping (project, priority, horizon) lives in columns outside task `state`/`revision`, with pure rules in `task-tree.ts`; reorganising never creates, deletes or edits tasks or results, so it cannot clash with execution progress.
 - Every layout change goes through one server path that snapshots the previous layout first (backups are restorable); the client queues layout saves so rapid changes apply in order.
-- One assistant route serves every board's side panel and only returns proposals; a proposal takes effect solely through a user-confirmed server function (knowledge proposals stay in `proposed_category`, SOP proposals become a new trial version).
+- Chat placement is per page, by owner decision: the task page is one flow with a floating dock (steps fold, decision card, chat box); SOP drafting chat lives in the SOP page (`SopChat`); the knowledge page has a right-side panel (`KnowledgeChat`, sheet on narrow screens). Never more than three columns. The assistant route only returns proposals; a proposal takes effect solely through a user-confirmed server function (knowledge proposals stay in `proposed_category`, SOP proposals become a new trial version).
 - Chat history is one owner-scoped thread shared across boards so context carries over; results have no board of their own and are reached through their task.
 - A real task starts only when it references the owner's own SOP with no unsaved step edits (`sopDirty`); only server `adoptSop` clears it, and it checks `similarSops` before creating — one reusable SOP per kind of work.
 - Step output = `items` (one object, one card, one result row); `content` is derived; confirmed outputs are also filed to the step's `outputPath` in the knowledge base, best-effort.
@@ -60,7 +60,7 @@ use the editor.
 - Store: `panel` = right panel, `returnTo` = way back.
 - Run mode = `AUTH_MODE` + `VITE_AUTH_MODE` (`cloud` | `wechat` | `local`); only `resolveCaller` decides the caller, and server functions use `requireUser`.
 - Outside `cloud`, data goes through `selfhost-db.server.ts` (role switch per transaction keeps row-level isolation); add a query shape there and in its test before using it.
-- Schema changes stay in `drizzle/migrations`; `selfhost/schema.sql` only adds what plain PostgreSQL lacks.
+- Schema: every change goes in both `drizzle/migrations` (Cloud line) and `electron/sql` (self-host line, the only one `selfhost-migrate.mjs` runs; numbering differs, never rename applied files); `selfhost/schema.sql` only adds what plain PostgreSQL lacks.
 - Logs: `log()`, one JSON line, no content or secrets; new events → `operations.md`.
 - Machine addresses: memory only.
 - Multi-table deletes: atomic owner-scoped SQL functions.
@@ -70,3 +70,9 @@ use the editor.
 - Production: private-repo commits via deploy scripts tracked in `scripts/deploy/` only (host paths, service names, domains and `VITE_PUBLIC_URL` live in host-local `env/build.env`, never in git).
 - External agents: `/mcp` (`src/lib/mcp/`), `agentCaller`; tools never confirm (`ax-design.md`).
 - **Unified supplement composer**: All user supplement / question-answering / single-card revise inputs reuse `src/components/workbench/SupplementComposer.tsx` so text, knowledge-base citations (`materialIds`), and compressed image attachments (`images`) stay consistent across task confirmation, decision boxes, and card edits.
+- Tuning notes = `workbench_memories` rows with `target`/`task_id`/`said` (`tuning.ts`); AI writes `pending` only (`/api/tune`); owner applies.
+- `back` reopens only the step right before the current one.
+- Knowledge conflicts: pure rules in `knowledge-conflict.ts`, stored in `settings.kb.conflicts`; the model only points at two quotes, a conflict counts only if both quotes exist in the files, and which side wins is set only by the owner (`settleKnowledgeConflict`); each file is checked once per change, never auto-retried.
+- Understanding picks an existing own SOP as-is (`keepOwn`); it never proposes a new version at that step.
+- Source marks: `Understanding.refs` / `OutputItem.refs` hold only material ids the server actually sent to the model.
+- Owner remarks, question gate, per-step tuning, drafts: see `src/lib/AGENTS.md`.

@@ -38,6 +38,13 @@ describe('本机版模型密钥配置规则', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('公众号登录方式下模型配置不全就停住，不改用平台模型', async () => {
+    process.env['AUTH_MODE'] = 'wechat';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await expect(askJson({ name: 'x', system: 's', user: {}, schema: {}, parse: (v: unknown) => v } as never)).rejects.toThrow('没有改用别的模型');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('纯规则校验接口地址、末位掩码和报错分类', () => {
     expect(normalizeBaseUrl('https://api.deepseek.com/v1/')).toBe('https://api.deepseek.com/v1');
     expect(() => normalizeBaseUrl('ftp://example.com')).toThrow('仅支持 http:// 或 https://');

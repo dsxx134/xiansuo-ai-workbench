@@ -97,3 +97,54 @@ export async function agentCreateTask({ db, userId }: Caller, input: string) {
   if (r.error) fail('没有建成，请重试');
   return taskBrief(r.data!);
 }
+
+// 机主的 Skill：账号里保存的，加上本机版接入的文件夹（只读名称与说明，不返回正文）。
+export async function agentListSkills({ db }: Caller) {
+  const { serverAuthMode } = await import('./hosting');
+  const rows = await db.from('workbench_skills').select('id,name,description').order('created_at', { ascending: false }).limit(100);
+  const saved = (rows.data ?? []).map((s) => ({ id: s.id, name: s.name, description: s.description }));
+  if (serverAuthMode() !== 'local') return { available: true, saved, dirs: [] };
+  const { kbShape } = await import('./settings-shape');
+  const { listSkills } = await import('./skills.server');
+  const st = await db.from('workbench_settings').select('kb').maybeSingle();
+  const dirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
+  return { available: true, saved, dirs: await Promise.all(dirs.map(async (dir) => ({ dir, skills: (await listSkills(dir)).map((s) => ({ name: s.name, title: s.title, description: s.description })) }))) };
+}
+
+// 外部 Agent 只能看到有哪些连接器、各开放了哪些动作，不能通过这里执行任何动作，也看不到连接状态和凭据。
+export async function agentListConnectors(_caller: Caller) {
+  const { FEISHU } = await import('./connectors/connector');
+  return { connectors: [FEISHU].map((c) => ({ id: c.id, title: c.title, actions: c.actions.filter((a) => a.risk !== 'setup').map((a) => ({ id: a.id, title: a.title, risk: a.risk })) })), note: 'Read-only listing. Connector actions can only be run by the owner inside the workbench.' };
+}
+
+// 外部 Agent 读机主提过的调优意见（只读）：内外 Agent 读同一份记录。不能通过这里确认、修改或删除任何一条。
+export async function agentListTuning({ db }: Caller, input: { status?: string; target?: string }) {
+  const { tuneStage } = await import('./tuning');
+  const rows = await db.from('workbench_memories').select('id,rule,said,rationale,status,target,category,playbook_title,step_title,task_id,source,remark_id,updated_at').order('updated_at', { ascending: false }).limit(200);
+  if (rows.error) throw new Error('没有读到调优记录');
+  return (rows.data ?? [])
+    .filter((m) => (!input.status || m.status === input.status) && (!input.target || m.target === input.target))
+    .map((m) => ({ id: m.id, rule: m.rule, owner_said: m.said, why: m.rationale, status: m.status, status_text: tuneStage(m.status), target: m.target, category: m.category, sop: m.playbook_title, step: m.step_title, task_id: m.task_id, source: m.source, from_remark: m.remark_id, updated_at: m.updated_at }));
+}
+
+// 外部 Agent 读机主在各件事里说过的原话（只读），带前后关联：内外 Agent 读同一份。
+export async function agentListRemarks({ db }: Caller, input: { taskId?: string; kind?: string }) {
+  let q = db.from('workbench_remarks').select('id,task_id,step_id,step_title,kind,said,asked,parent_id,status,created_at').order('created_at', { ascending: false }).limit(200);
+  if (input.taskId) q = q.eq('task_id', input.taskId);
+  if (input.kind) q = q.eq('kind', input.kind);
+  const rows = await q;
+  if (rows.error) throw new Error('没有读到记录');
+  return (rows.data ?? []).map((r) => ({ id: r.id, task_id: r.task_id, step: r.step_title, kind: r.kind, ai_asked: r.asked, owner_said: r.said, parent_id: r.parent_id, status: r.status, status_text: r.status === 'raw' ? '还没整理' : r.status === 'sorted' ? '已整理成调优意见' : '只管那一次', at: r.created_at }));
+}
+
+// 外部 Agent 读知识库里互相打架的地方（只读）。还没对齐的不许自己挑一边，要问机主。
+export async function agentListConflicts({ db }: Caller, input: { status: 'open' | 'resolved' | 'all' }) {
+  const { kbShape } = await import('./settings-shape');
+  const st = await db.from('workbench_settings').select('kb').maybeSingle();
+  if (st.error) throw new Error('没有读到记录');
+  const all = kbShape.parse(st.data?.kb ?? {}).conflicts.filter((c) => c.status !== 'ignored');
+  return all.filter((c) => input.status === 'all' || (input.status === 'open' ? c.status === 'open' : c.status === 'resolved')).map((c) => ({
+    id: c.id, topic: c.topic, why: c.why, status: c.status, status_text: c.status === 'open' ? '机主还没对齐，不要自己挑一边' : `机主已定：以《${c.keep === 'b' ? c.b.title : c.a.title}》为准`,
+    a: { file_id: c.a.id, title: c.a.title, quote: c.a.quote }, b: { file_id: c.b.id, title: c.b.title, quote: c.b.quote }, owner_note: c.note, at: c.at,
+  }));
+}

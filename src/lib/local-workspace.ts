@@ -233,8 +233,3 @@ export async function writeIndex(files: { path: string; category: string; title:
   const w = await file.createWritable(); await w.write(JSON.stringify(index, null, 2)); await w.close();
   return index;
 }
-export function downloadIndex(files: { path: string; category: string; title: string }[]) {
-  const blob = new Blob([JSON.stringify(makeIndex(files, new Date().toISOString()), null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob); const a = document.createElement('a');
-  a.href = url; a.download = INDEX_NAME; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-}

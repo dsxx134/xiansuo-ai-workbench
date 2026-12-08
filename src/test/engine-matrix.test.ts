@@ -1,11 +1,11 @@
 // 任务的“每种状态 × 每种操作”全量枚举：每一格写明允许（ok）、原样不动（same）还是拒绝（no），
 // 并对所有格子检查不变量。新增状态或操作时，这张表必须跟着补，否则测试会失败。
 import { describe, expect, it } from 'vitest';
-import { applyAction, initialTask, systemActionSchema, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
+import { applyAction, initialTask, systemActionSchema, upgradeState, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
 
 const SOP = '11111111-1111-4111-8111-111111111111';
 const M = '22222222-2222-4222-8222-222222222222';
-const step = (id: string, o: Partial<WorkflowStep> = {}): WorkflowStep => ({ id, title: `步骤${id}`, detail: '', kind: 'work', requiresConfirmation: false, pauseOnQuestion: false, needs: [], output: '文档', ask: '', outputName: '', outputPath: '', ...o });
+const step = (id: string, o: Partial<WorkflowStep> = {}): WorkflowStep => ({ id, title: `步骤${id}`, detail: '', kind: 'work', requiresConfirmation: false, pauseOnQuestion: false, needs: [], output: '文档', ask: '', outputName: '', outputPath: '', skill: null, ...o });
 // a：要人确认的一步（多张卡）；b：开始前要人补充；p：发布类；c：普通一步。
 const STEPS = [step('a', { requiresConfirmation: true }), step('b', { ask: '补充今天的素材' }), step('p', { kind: 'publish' }), step('c')];
 const understood = (o: Record<string, unknown> = {}): TaskAction => ({ type: 'understood', payload: { goal: '目标', materials: [], deliverables: ['成果'], question: null, questionWhy: '', options: [], basis: '', materialIds: [], steps: STEPS, playbookId: SOP, playbookVersion: 1, playbookTitle: '我的 SOP', sopSource: 'own', ...o } });
@@ -41,6 +41,7 @@ const sampleFresh = initialTask('示例', { sample: true });
 const sampleReady = run(sampleFresh, { type: 'sample' }, { type: 'answer', value: '第一款' });
 const sampleRun = run(sampleReady, { type: 'start' }, { type: 'tick' });
 
+const PIC = { name: '配图.png', dataUrl: 'data:image/png;base64,AAAA' };
 const STATES: Record<string, TaskState> = { fresh, understanding, ready, asked, noSop, dirty, doingA, workingA, pausedA, failedA, waitA, askB, doingB, beforeP, riskP, afterP, done, heldH, waitK, wrapH, stopQ, sampleFresh, sampleReady, sampleRun };
 
 // 每种操作都对着“当前这一步”提交一份合法的内容。
@@ -60,7 +61,9 @@ const ACTIONS: Record<string, (s: TaskState) => TaskAction> = {
   edit: (s) => ({ type: 'edit', stepId: current(s), content: '人改的' }),
   editItem: (s) => ({ type: 'editItem', stepId: current(s), itemId: `${current(s)}-1`, body: '人改的一条' }),
   checkItem: (s) => ({ type: 'checkItem', stepId: current(s), itemId: `${current(s)}-1`, ok: true }),
+  itemImages: (s) => ({ type: 'itemImages', stepId: current(s), itemId: `${current(s)}-1`, images: [PIC] }),
   redo: (s) => ({ type: 'redo', stepId: current(s), note: '再口语一点' }),
+  back: () => ({ type: 'back' }),
   sample: () => ({ type: 'sample' }),
   claim: (s) => ({ type: 'claim', target: s.status === 'confirming' ? 'understand' : current(s) }),
   understood: () => understood(),
@@ -92,17 +95,17 @@ const ALLOWED: Record<string, string> = {
   workingA: 'attach tick= pause resume output fail',
   pausedA: 'attach tick= pause resume',
   failedA: 'attach tick= pause resume',
-  waitA: 'attach tick= resolve edit editItem checkItem redo',
-  askB: 'attach tick= resolve',
-  doingB: 'attach tick= pause resume claim',
-  beforeP: 'attach tick pause resume',
-  riskP: 'attach tick= resolve',
+  waitA: 'attach tick= resolve edit editItem checkItem itemImages redo',
+  askB: 'attach tick= resolve back',
+  doingB: 'attach tick= pause resume back claim',
+  beforeP: 'attach tick pause resume back',
+  riskP: 'attach tick= resolve back',
   afterP: 'attach tick pause resume',
   done: 'tick=',
-  heldH: 'attach tick pause resume',
-  waitK: 'attach tick= resolve edit editItem checkItem redo',
-  wrapH: 'attach tick= resolve edit editItem checkItem',
-  stopQ: 'attach tick= resolve edit editItem checkItem redo',
+  heldH: 'attach tick pause resume back',
+  waitK: 'attach tick= resolve edit editItem checkItem itemImages redo back',
+  wrapH: 'attach tick= resolve edit editItem checkItem itemImages back',
+  stopQ: 'attach tick= resolve edit editItem checkItem itemImages redo',
   sampleFresh: 'answer materials reunderstand supplement tick= sample claim understood',
   sampleReady: 'answer understanding materials reunderstand supplement start tick= sample=',
   sampleRun: 'attach tick= pause resume sample claim',
@@ -137,16 +140,29 @@ describe('任务状态 × 操作 全量枚举', () => {
       // 已确认的成果不会被之后的操作改写。
       for (const x of s.steps.filter((x) => x.status === 'done' && !s.outputs.find((o) => o.stepId === x.id)?.held)) expect(next.outputs.find((o) => o.stepId === x.id), `${at}：已确认的 ${x.id} 被改写`).toEqual(s.outputs.find((o) => o.stepId === x.id));
       // 先占位的成果在人确认之前不算数：只有“确认”类的决定能放行。
-      for (const o of s.outputs.filter((o) => o.held)) if (name !== 'resolve') expect(next.outputs.find((y) => y.stepId === o.stepId)?.held, `${at}：占位成果未经确认就放行`).toBe(true);
+      for (const o of s.outputs.filter((o) => o.held)) if (name === 'back') { const y = next.outputs.find((z) => z.stepId === o.stepId); if (y && !y.held) expect(next.steps.find((z) => z.id === o.stepId)?.status, `${at}：占位成果未经确认就放行`).toBe('doing'); } else if (name !== 'resolve') expect(next.outputs.find((y) => y.stepId === o.stepId)?.held, `${at}：占位成果未经确认就放行`).toBe(true);
       // 还有占位成果没看过的任务不会结束。
       if (next.status === 'done') expect(next.outputs.some((o) => o.held), `${at}：带着没看过的占位成果结束`).toBe(false);
-      // 步骤只会往前走，不会从完成退回去。
-      for (const x of s.steps.filter((x) => x.status === 'done')) expect(next.steps.find((y) => y.id === x.id)?.status, `${at}：${x.id} 从完成退回`).toBe('done');
+      // 步骤只会往前走；只有你自己点“回到上一步”时，紧挨着的上一步重新打开等你确认，再往前的不动。
+      const wasDone = s.steps.filter((x) => x.status === 'done');
+      for (const [i, x] of wasDone.entries()) expect(next.steps.find((y) => y.id === x.id)?.status, `${at}：${x.id} 从完成退回`).toBe(name === 'back' && i === wasDone.length - 1 ? 'doing' : 'done');
       // 有待你决定的事时，任务一定停在“等你”。
       if (next.decisions.some((d) => !d.resolved)) expect(next.status, `${at}：有待决定却没有停下`).toBe('waiting');
       // 全部完成的任务不会再变。
       if (s.status === 'done') expect(next.status, `${at}：完成的任务被改了状态`).toBe('done');
     }
+  });
+
+  it('回到上一步：现在这一步作废重来，上一步的成果留着等你再确认；AI 在做或没有上一步时不行', () => {
+    const backed = run(doneB, { type: 'tick' }, { type: 'back' });
+    expect(backed.status).toBe('waiting');
+    expect(backed.steps.map((x) => x.status)).toEqual(['done', 'doing', 'todo', 'todo']);
+    expect(backed.outputs.map((o) => o.stepId)).toEqual(['a', 'b']);
+    expect(backed.decisions.filter((d) => !d.resolved).map((d) => d.id)).toEqual(['confirm-b']);
+    const again = run(backed, { type: 'resolve', id: 'confirm-b', option: 'confirm' });
+    expect(again.steps[1]?.status).toBe('done');
+    expect(() => run(waitA, { type: 'back' })).toThrow('前面没有可以回去的一步');
+    expect(() => run(run(doingB, { type: 'claim', target: 'b' }), { type: 'back' })).toThrow('AI 正在做');
   });
 
   it('AI 才能做的操作，浏览器提交不了', () => {
@@ -184,4 +200,75 @@ describe('任务状态 × 操作 全量枚举', () => {
     expect(supp.images).toEqual([IMG]);
     expect(supp.understanding.ready).toBe(false);
   });
+});
+
+describe('外部调用记录（本机 Skill）', () => {
+  it('AI 产出带的 Skill 调用记录保存在这一步的成果里', () => {
+    const call = { kind: 'skill' as const, name: 'pdf', at: '2026-12-07T00:00:00.000Z', ok: true, chars: 12 };
+    const out = run(workingA, { type: 'output', payload: { stepId: 'a', title: 'A', summary: '', content: 'ok', items: [], questions: [], calls: [call] } });
+    expect(out.outputs.find((o) => o.stepId === 'a')?.calls).toEqual([call]);
+  });
+  it('没有调用时成果里不带记录', () => {
+    expect(waitA.outputs.find((o) => o.stepId === 'a')?.calls).toBeUndefined();
+  });
+});
+
+describe('轮到机主本人去做的步骤', () => {
+  it('发布类步骤停下来时，说的是「轮到你了」，按钮写明「我已发完」，带一句备注确认后接着往下', () => {
+    const d = riskP.decisions.find((x) => x.id === 'confirm-p');
+    expect(riskP.status).toBe('waiting');
+    expect(d?.title).toBe('轮到你了：步骤p');
+    expect(d?.options[0]?.label).toBe('我已发完，继续下一步');
+    const after = run(riskP, { type: 'resolve', id: 'confirm-p', option: 'confirm', note: '第二条没发' });
+    expect(after.steps.find((s) => s.id === 'p')?.status).toBe('done');
+    expect(after.supplements).toContain('第二条没发');
+  });
+  it('发布前可以给已确认的成稿配图：最多 9 张，不动正文、不算改稿，去掉也行', () => {
+    const withPic = run(riskP, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [PIC] });
+    const item = withPic.outputs.find((o) => o.stepId === 'a')?.items.find((it) => it.id === 'a-1');
+    expect(item?.images).toEqual([PIC]);
+    expect(item?.body).toBe(riskP.outputs.find((o) => o.stepId === 'a')?.items[0]?.body);
+    expect(item?.edited).toBe(false);
+    expect(withPic.status).toBe('waiting');
+    expect(applyAction(withPic, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [PIC] })).toBe(withPic);
+    const cleared = run(withPic, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [] });
+    expect(cleared.outputs.find((o) => o.stepId === 'a')?.items[0]?.images).toBeUndefined();
+    expect(userActionSchema.safeParse({ type: 'itemImages', stepId: 'a', itemId: 'a-1', images: Array(9).fill(PIC) }).success).toBe(true);
+    expect(userActionSchema.safeParse({ type: 'itemImages', stepId: 'a', itemId: 'a-1', images: Array(10).fill(PIC) }).success).toBe(false);
+    expect(() => applyAction(done, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [PIC] })).toThrow();
+  });
+  it('配了图再改正文：图留着，并标成等你确认；说“继续用”后不再问', () => {
+    const withPic = run(waitA, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [PIC] });
+    const edited = run(withPic, { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '改过的定稿' });
+    const item = edited.outputs.find((o) => o.stepId === 'a')?.items[0];
+    expect(item?.images).toEqual([PIC]);
+    expect(item?.imagesAsk).toBe(true);
+    const kept = run(edited, { type: 'itemImages', stepId: 'a', itemId: 'a-1', images: [PIC] });
+    const after = kept.outputs.find((o) => o.stepId === 'a')?.items[0];
+    expect(after?.images).toEqual([PIC]);
+    expect(after?.imagesAsk).toBeUndefined();
+    expect(after?.body).toBe('改过的定稿');
+  });
+  it('整步重做：原来的配图挂回新稿的同一条上，并等你确认还用不用', () => {
+    const withPic = run(waitA, { type: 'itemImages', stepId: 'a', itemId: 'a-2', images: [PIC] });
+    const redone = run(withPic, { type: 'redo', stepId: 'a', note: '再口语一点' }, { type: 'claim', target: 'a' }, output('a'));
+    const items = redone.outputs.find((o) => o.stepId === 'a')?.items ?? [];
+    expect(items[0]?.images).toBeUndefined();
+    expect(items[1]?.images).toEqual([PIC]);
+    expect(items[1]?.imagesAsk).toBe(true);
+    expect(redone.keptImages).toBeUndefined();
+  });
+});
+
+describe('对齐理解一次问几个问题', () => {
+  it('最关键的问题之外可以再带两个；没有主问题或已经有补充说明时不带', () => {
+    const many = run(fresh, understood({ question: '重点推哪一款？', more: ['预算多少？', '什么时候要？'] }));
+    expect(many.understanding.more).toEqual(['预算多少？', '什么时候要？']);
+    expect(run(fresh, understood({ question: null, more: ['预算多少？'] })).understanding.more).toBeUndefined();
+    expect(systemActionSchema.safeParse(understood({ question: '重点推哪一款？', more: ['1', '2', '3'] })).success).toBe(false);
+    expect(() => run(many, { type: 'start' })).toThrow();
+    const answered = run(many, { type: 'answer', value: '我的回答：\n1. 重点推哪一款？ → 乌龙' });
+    expect(answered.answer).toContain('乌龙');
+  });
+  it('旧任务没有这一项，照常读出来', () => { expect(upgradeState(JSON.parse(JSON.stringify(asked))).understanding.more).toBeUndefined(); });
 });

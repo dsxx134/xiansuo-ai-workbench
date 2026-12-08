@@ -14,6 +14,7 @@ import { Toaster } from "../components/ui/sonner";
 import { WorkbenchProvider } from "../lib/workbench-store";
 import { AuthProvider } from "../lib/auth-context";
 import { LoginDialog } from "../components/workbench/LoginDialog";
+import { DuplicateDialog } from "../components/workbench/DuplicateDialog";
 import { AppShell } from "../components/workbench/AppShell";
 
 import appCss from "../styles.css?url";
@@ -130,7 +131,7 @@ function RootComponent() {
   return (
     <QueryClientProvider client={queryClient}>
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-      <AuthProvider><WorkbenchProvider><AppShell><Outlet /></AppShell><Toaster /></WorkbenchProvider><LoginDialog /></AuthProvider>
+      <AuthProvider><WorkbenchProvider><AppShell><Outlet /></AppShell><DuplicateDialog /><Toaster /></WorkbenchProvider><LoginDialog /></AuthProvider>
     </QueryClientProvider>
   );
 }

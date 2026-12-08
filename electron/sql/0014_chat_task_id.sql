@@ -1,0 +1,2 @@
+ALTER TABLE public.workbench_chat_messages ADD COLUMN IF NOT EXISTS task_id uuid REFERENCES public.workbench_tasks(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS workbench_chat_messages_task_idx ON public.workbench_chat_messages(task_id, created_at) WHERE task_id IS NOT NULL;

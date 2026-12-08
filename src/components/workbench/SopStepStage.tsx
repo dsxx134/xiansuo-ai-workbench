@@ -5,6 +5,9 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OUTPUT_KINDS, stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
 import { CategoryPicker } from "./CategoryPicker";
+import { useLocalSkills } from "./LocalSkillsCard";
+import { useSavedSkills } from "./SkillsBoard";
+import { skillRefKey, type SkillRef } from "@/lib/skills";
 
 const RISKY = ["publish", "contact", "spend"];
 const KIND_TEXT: Record<WorkflowStep["kind"], string> = { work: "AI 来做", publish: "对外发布（只能你确认）", contact: "联系客户（只能你确认）", spend: "花钱（只能你确认）" };
@@ -26,6 +29,14 @@ interface Props {
 export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch, onMove, onRemove, onSelect }: Props) {
   const [moreOpen, setMoreOpen] = useState(false);
   const risky = RISKY.includes(step.kind);
+  const { data: skillData } = useLocalSkills();
+  const { data: savedSkills } = useSavedSkills();
+  const skillOptions: { key: string; ref: SkillRef; title: string }[] = [
+    ...(savedSkills ?? []).map((k) => { const ref = { id: k.id, name: k.name }; return { key: skillRefKey(ref), ref, title: k.name }; }),
+    ...(skillData?.dirs ?? []).flatMap((d) => d.skills.map((k) => { const ref = { dir: d.dir, name: k.name }; return { key: skillRefKey(ref), ref, title: `${k.title}（电脑文件夹）` }; })),
+  ];
+  const skillKey = skillRefKey(step.skill);
+  const skillLabel = step.skill ? (skillOptions.find((o) => o.key === skillKey)?.title ?? step.skill.name) : "";
 
   const toggleNeed = (key: (typeof NEEDS)[number][0]) => {
     const on = step.needs.includes(key);
@@ -98,7 +109,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} className="flex w-full items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground hover:text-foreground">
                 {moreOpen ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
                 <span className="font-medium text-foreground">更多设置</span>
-                <span className="truncate text-[11px]">谁来做（{KIND_TEXT[step.kind]}）· 外部 Skill / 连接器</span>
+                <span className="truncate text-[11px]">谁来做（{KIND_TEXT[step.kind]}）· 引用 Skill</span>
               </button>
               {moreOpen && (
                 <div className="space-y-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
@@ -107,7 +118,14 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                       {Object.entries(KIND_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                     </select>
                   </label>
-                  <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground"><Wrench className="size-3 shrink-0" />调用的 Skill / 连接器：当前默认使用工作台内置 AI（本机连接器接入后可在此按步绑定）</p>
+                  <label className="block text-muted-foreground">引用 Skill（只读其说明）
+                    <select aria-label={`第 ${idx + 1} 步引用 Skill`} value={skillKey} onChange={(e) => { const o = skillOptions.find((x) => x.key === e.target.value); onPatch(step.id, { skill: o ? o.ref : null }); }} className="mt-1 block h-8 w-full max-w-xs rounded-md border border-input bg-card px-2 text-xs text-foreground">
+                      <option value="">不引用</option>
+                      {step.skill && !skillOptions.some((o) => o.key === skillKey) && <option value={skillKey}>{step.skill.name}（现在找不到）</option>}
+                      {skillOptions.map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
+                    </select>
+                    {!skillOptions.length && <span className="mt-1 block text-[11px]">还没有 Skill，先到左侧「Skill」板块添加。</span>}
+                  </label>
                 </div>
               )}
             </div>
@@ -146,7 +164,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-dashed border-border/80 pt-2.5 text-[11px] text-muted-foreground">
                 <Wrench className="size-3 shrink-0 text-primary/70" />
                 <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">{risky ? "人工拍板门控" : "默认：工作台内置 AI"}</span>
-                <span>外部 Skill 待接入</span>
+                {step.skill ? <span className="rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">Skill：{skillLabel}</span> : <span>未引用 Skill</span>}
               </div>
             </div>
 

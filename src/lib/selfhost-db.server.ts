@@ -10,7 +10,7 @@ interface DbError { message: string; code: string }
 interface Result { data: unknown; error: DbError | null; count: number | null }
 type Bind = (value: unknown) => string;
 
-const TABLES = new Set(['workbench_tasks', 'workbench_results', 'workbench_playbooks', 'workbench_versions', 'workbench_events', 'workbench_rewrites', 'workbench_settings', 'workbench_materials', 'workbench_task_layout_backups', 'workbench_chat_messages', 'workbench_memories']);
+const TABLES = new Set(['workbench_tasks', 'workbench_results', 'workbench_playbooks', 'workbench_versions', 'workbench_events', 'workbench_rewrites', 'workbench_settings', 'workbench_materials', 'workbench_task_layout_backups', 'workbench_chat_messages', 'workbench_memories', 'workbench_skills', 'workbench_remarks']);
 const CONFLICT: Record<string, string> = { workbench_settings: 'owner_id' };
 // 这些参数是数据库数组（不是 JSON），原样传给数据库。
 const ARRAY_ARGS = new Set(['p_ids']);

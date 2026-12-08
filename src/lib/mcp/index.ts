@@ -6,9 +6,14 @@ import createTask from './tools/create-task';
 import deleteKnowledgeFile from './tools/delete-knowledge-file';
 import getSop from './tools/get-sop';
 import getTask from './tools/get-task';
+import listConnectors from './tools/list-connectors';
 import listResults from './tools/list-results';
+import listSkills from './tools/list-skills';
 import listSops from './tools/list-sops';
 import listTasks from './tools/list-tasks';
+import listTuning from './tools/list-tuning';
+import listRemarks from './tools/list-remarks';
+import listConflicts from './tools/list-conflicts';
 import readKnowledgeFile from './tools/read-knowledge-file';
 import readResult from './tools/read-result';
 import searchKnowledge from './tools/search-knowledge';
@@ -26,5 +31,5 @@ export default defineMcp({
   version: '0.1.0',
   instructions: 'Tools for the owner\'s AI workbench: read tasks, SOPs, results and the knowledge base, add a new task for the owner, and move knowledge files to the recycle bin (soft delete only, recoverable by the owner). Nothing here can confirm, publish, contact customers, spend money, or permanently destroy data: the owner approves every irreversible action inside the workbench.',
   ...(guard ? { auth: guard } : {}),
-  tools: [listTasks, getTask, listSops, getSop, searchKnowledge, readKnowledgeFile, deleteKnowledgeFile, listResults, readResult, createTask],
+  tools: [listTasks, getTask, listSops, getSop, searchKnowledge, readKnowledgeFile, deleteKnowledgeFile, listResults, readResult, createTask, listSkills, listConnectors, listTuning, listRemarks, listConflicts],
 });

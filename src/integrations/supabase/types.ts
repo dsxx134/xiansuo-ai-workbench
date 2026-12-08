@@ -23,6 +23,7 @@ export type Database = {
           role: string
           suggestions: NonNullable<Json>
           surface: string
+          task_id: string | null
         }
         ComputedFields: never
         Insert: {
@@ -33,6 +34,7 @@ export type Database = {
           role: string
           suggestions?: NonNullable<Json>
           surface: string
+          task_id?: string | null
         }
         Update: {
           content?: string
@@ -42,8 +44,17 @@ export type Database = {
           role?: string
           suggestions?: NonNullable<Json>
           surface?: string
+          task_id?: string | null
         }
-        Relationships: []
+        Relationships: [
+          {
+            foreignKeyName: "workbench_chat_messages_task_id_fkey"
+            columns: ["task_id"]
+            isOneToOne: false
+            referencedRelation: "workbench_tasks"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       workbench_events: {
         Row: {
@@ -81,76 +92,13 @@ export type Database = {
           },
         ]
       }
-      workbench_memories: {
-        Row: {
-          category: string
-          confirmed_at: string | null
-          created_at: string
-          enabled: boolean
-          evidence: NonNullable<Json>
-          evidence_count: number
-          id: string
-          owner_id: string
-          playbook_id: string | null
-          playbook_title: string
-          rationale: string
-          rule: string
-          source: string
-          status: string
-          step_id: string
-          step_title: string
-          updated_at: string
-          window_days: number
-        }
-        ComputedFields: never
-        Insert: {
-          category?: string
-          confirmed_at?: string | null
-          created_at?: string
-          enabled?: boolean
-          evidence?: NonNullable<Json>
-          evidence_count?: number
-          id?: string
-          owner_id?: string
-          playbook_id?: string | null
-          playbook_title?: string
-          rationale?: string
-          rule: string
-          source?: string
-          status?: string
-          step_id?: string
-          step_title?: string
-          updated_at?: string
-          window_days?: number
-        }
-        Update: {
-          category?: string
-          confirmed_at?: string | null
-          created_at?: string
-          enabled?: boolean
-          evidence?: NonNullable<Json>
-          evidence_count?: number
-          id?: string
-          owner_id?: string
-          playbook_id?: string | null
-          playbook_title?: string
-          rationale?: string
-          rule?: string
-          source?: string
-          status?: string
-          step_id?: string
-          step_title?: string
-          updated_at?: string
-          window_days?: number
-        }
-        Relationships: []
-      }
       workbench_materials: {
         Row: {
           alias: string
           category: string
           content: string
           created_at: string
+          deleted_at: string | null
           id: string
           kind: string
           owner_id: string
@@ -169,6 +117,7 @@ export type Database = {
           category?: string
           content?: string
           created_at?: string
+          deleted_at?: string | null
           id?: string
           kind?: string
           owner_id?: string
@@ -186,6 +135,7 @@ export type Database = {
           category?: string
           content?: string
           created_at?: string
+          deleted_at?: string | null
           id?: string
           kind?: string
           owner_id?: string
@@ -199,6 +149,96 @@ export type Database = {
           updated_at?: string
         }
         Relationships: []
+      }
+      workbench_memories: {
+        Row: {
+          category: string
+          confirmed_at: string | null
+          created_at: string
+          enabled: boolean
+          evidence: NonNullable<Json>
+          evidence_count: number
+          id: string
+          owner_id: string
+          playbook_id: string | null
+          playbook_title: string
+          rationale: string
+          remark_id: string | null
+          rule: string
+          said: string
+          source: string
+          status: string
+          step_id: string
+          step_title: string
+          target: string
+          target_ref: string
+          task_id: string | null
+          updated_at: string
+          used_in: NonNullable<Json>
+          window_days: number
+        }
+        ComputedFields: never
+        Insert: {
+          category?: string
+          confirmed_at?: string | null
+          created_at?: string
+          enabled?: boolean
+          evidence?: NonNullable<Json>
+          evidence_count?: number
+          id?: string
+          owner_id?: string
+          playbook_id?: string | null
+          playbook_title?: string
+          rationale?: string
+          remark_id?: string | null
+          rule: string
+          said?: string
+          source?: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          target?: string
+          target_ref?: string
+          task_id?: string | null
+          updated_at?: string
+          used_in?: NonNullable<Json>
+          window_days?: number
+        }
+        Update: {
+          category?: string
+          confirmed_at?: string | null
+          created_at?: string
+          enabled?: boolean
+          evidence?: NonNullable<Json>
+          evidence_count?: number
+          id?: string
+          owner_id?: string
+          playbook_id?: string | null
+          playbook_title?: string
+          rationale?: string
+          remark_id?: string | null
+          rule?: string
+          said?: string
+          source?: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          target?: string
+          target_ref?: string
+          task_id?: string | null
+          updated_at?: string
+          used_in?: NonNullable<Json>
+          window_days?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "workbench_memories_playbook_id_fkey"
+            columns: ["playbook_id"]
+            isOneToOne: false
+            referencedRelation: "workbench_playbooks"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       workbench_playbooks: {
         Row: {
@@ -234,6 +274,60 @@ export type Database = {
         }
         Relationships: []
       }
+      workbench_remarks: {
+        Row: {
+          about: NonNullable<Json>
+          asked: string
+          created_at: string
+          id: string
+          kind: string
+          owner_id: string
+          parent_id: string | null
+          said: string
+          status: string
+          step_id: string
+          step_title: string
+          task_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          about?: NonNullable<Json>
+          asked?: string
+          created_at?: string
+          id?: string
+          kind: string
+          owner_id?: string
+          parent_id?: string | null
+          said: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          task_id: string
+        }
+        Update: {
+          about?: NonNullable<Json>
+          asked?: string
+          created_at?: string
+          id?: string
+          kind?: string
+          owner_id?: string
+          parent_id?: string | null
+          said?: string
+          status?: string
+          step_id?: string
+          step_title?: string
+          task_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "workbench_remarks_task_fkey"
+            columns: ["task_id", "owner_id"]
+            isOneToOne: false
+            referencedRelation: "workbench_tasks"
+            referencedColumns: ["id", "owner_id"]
+          },
+        ]
+      }
       workbench_results: {
         Row: {
           business: string
@@ -244,6 +338,7 @@ export type Database = {
           material_id: string | null
           owner_id: string
           sample: boolean
+          step_id: string
           summary: string
           task_id: string | null
           title: string
@@ -258,6 +353,7 @@ export type Database = {
           material_id?: string | null
           owner_id?: string
           sample?: boolean
+          step_id?: string
           summary?: string
           task_id?: string | null
           title: string
@@ -271,6 +367,7 @@ export type Database = {
           material_id?: string | null
           owner_id?: string
           sample?: boolean
+          step_id?: string
           summary?: string
           task_id?: string | null
           title?: string
@@ -365,6 +462,37 @@ export type Database = {
           last_task_id?: string | null
           owner_id?: string
           sample_cleared?: boolean
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      workbench_skills: {
+        Row: {
+          content: string
+          created_at: string
+          description: string
+          id: string
+          name: string
+          owner_id: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          content: string
+          created_at?: string
+          description?: string
+          id?: string
+          name: string
+          owner_id?: string
+          updated_at?: string
+        }
+        Update: {
+          content?: string
+          created_at?: string
+          description?: string
+          id?: string
+          name?: string
+          owner_id?: string
           updated_at?: string
         }
         Relationships: []

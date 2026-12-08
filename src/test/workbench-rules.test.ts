@@ -36,7 +36,7 @@ describe('底座流转规则', () => {
     expect(() => applyAction(s, { type: 'resolve', id: 'confirm-a', option: 'nope' })).toThrow();
     const confirmed = applyAction(s, { type: 'resolve', id: 'confirm-a', option: 'confirm' });
     expect(confirmed.steps[0]?.status).toBe('done');
-    expect(resultsFor(s, confirmed)).toEqual([{ title: '成果a', business: '测试 SOP', kind: '文档', summary: '摘要', content: '正文', sample: false, name: '', path: '' }]);
+    expect(resultsFor(s, confirmed)).toEqual([{ title: '成果a', business: '测试 SOP', kind: '文档', summary: '摘要', content: '正文', sample: false, name: '', path: '', step_id: 'a' }]);
   });
 
   it('不用确认的一步资料不足：先占位往下走，不停；一点都交不出来才当场停', () => {
