@@ -1,7 +1,13 @@
 // 跨设备 CLI 桥的服务端函数（浏览器端经 requireUser 调用，绝不泄露密钥或让未登录访客调度）。
 import { createServerFn } from '@tanstack/react-start';
 import { z } from 'zod';
-import { BRIDGE_DEVICE_ROLES, BRIDGE_RECORD_SEC_MAX, BRIDGE_RECORD_SEC_MIN } from './device-bridge';
+import {
+  BRIDGE_CONCURRENCY_MAX,
+  BRIDGE_CWD_MODES,
+  BRIDGE_DEVICE_ROLES,
+  BRIDGE_RECORD_SEC_MAX,
+  BRIDGE_RECORD_SEC_MIN,
+} from './device-bridge';
 import { requireUser } from './require-user';
 
 export const getBridgeStateFn = createServerFn({ method: 'GET' })
@@ -25,6 +31,23 @@ export const registerBridgeDeviceFn = createServerFn({ method: 'POST' })
   .handler(async ({ data, context }) => {
     const { registerBridgeDevice } = await import('./bridge.server');
     return registerBridgeDevice({ db: context.supabase, userId: context.userId }, data);
+  });
+
+export const updateBridgeDeviceFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        id: z.string().uuid(),
+        maxConcurrency: z.number().int().min(1).max(BRIDGE_CONCURRENCY_MAX).optional(),
+        maxLoadAvg: z.number().nonnegative().max(128).optional(),
+        minFreeMemMb: z.number().int().nonnegative().max(262144).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { updateBridgeDevice } = await import('./bridge.server');
+    return updateBridgeDevice({ db: context.supabase, userId: context.userId }, data);
   });
 
 export const revokeBridgeDeviceFn = createServerFn({ method: 'POST' })
@@ -56,6 +79,9 @@ export const dispatchTaskStepFn = createServerFn({ method: 'POST' })
         agentId: z.string().min(1).max(80),
         agentLabel: z.string().max(120).optional(),
         cwd: z.string().max(300).optional(),
+        cwdMode: z.enum(BRIDGE_CWD_MODES).optional(),
+        resumeConversationId: z.string().max(120).optional(),
+        allowOfflineQueue: z.boolean().optional(),
         prompt: z.string().max(8000).optional(),
         recordSeconds: z.number().int().min(BRIDGE_RECORD_SEC_MIN).max(BRIDGE_RECORD_SEC_MAX).optional(),
       })

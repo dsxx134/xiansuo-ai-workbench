@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEVICE_ONLINE_TTL_MS,
+  DEVICE_RECONNECTING_TTL_MS,
   activeJobForStep,
+  computeJobQueueReason,
+  deviceConnectionStatus,
   executorKey,
   executorLabel,
   formatBridgeToken,
+  formatInstallToken,
   isDeviceExecutor,
   isDeviceOnline,
+  latestConversationForTask,
   parseBridgeToken,
+  parseInstallToken,
+  runtimeStatusOf,
   stripBridgeSecrets,
   type BridgeState,
 } from '@/lib/device-bridge';
@@ -17,14 +24,17 @@ import {
   completeBridgeJob,
   dispatchProbeJob,
   dispatchTaskStepToDevice,
+  exchangeInstallToken,
   failBridgeJob,
   getPublicBridgeState,
   recordDeviceHeartbeat,
   registerBridgeDevice,
   reportBridgeProgress,
   revokeBridgeDevice,
+  updateBridgeDevice,
   verifySecretHash,
 } from '@/lib/bridge.server';
+import { agentSubmitStepOutput } from '@/lib/agent-task-exec.server';
 import { kbShape } from '@/lib/settings-shape';
 import { diffSteps, restoreSteps, type DraftStep } from '@/lib/sop-match';
 import { applyAction, initialTask, normalizeSteps, stepSchema, upgradeState, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
@@ -127,6 +137,14 @@ describe('device-bridge pure rules', () => {
           agents: [],
           tokenHash: 'secret_sha256_hash_must_never_leak',
           tokenLast4: 'UvWx',
+          installTokenHash: 'install_hash_must_never_leak',
+          installTokenExpiresAt: '',
+          maxConcurrency: 1,
+          maxLoadAvg: 0,
+          minFreeMemMb: 0,
+          defaultCwd: '',
+          sidecarMode: false,
+          recentDirs: [],
           sessionVersion: 1,
           createdAt: '2026-12-08T00:00:00Z',
           lastSeenAt: '2026-12-08T00:00:10Z',
@@ -137,14 +155,24 @@ describe('device-bridge pure rules', () => {
     };
     const stripped = stripBridgeSecrets(parsed);
     expect(JSON.stringify(stripped)).not.toContain('secret_sha256_hash_must_never_leak');
+    expect(JSON.stringify(stripped)).not.toContain('install_hash_must_never_leak');
     expect(stripped.devices[0]?.tokenLast4).toBe('UvWx');
   });
 
   it('evaluates online status within TTL and rejects revoked or stale devices', () => {
     const now = Date.parse('2026-12-08T12:00:00.000Z');
+    expect(deviceConnectionStatus({ lastSeenAt: '', revokedAt: '' }, now)).toBe('pending');
     expect(isDeviceOnline({ lastSeenAt: new Date(now - 5000).toISOString(), revokedAt: '' }, now)).toBe(true);
+    expect(deviceConnectionStatus({ lastSeenAt: new Date(now - DEVICE_ONLINE_TTL_MS - 1000).toISOString(), revokedAt: '' }, now)).toBe('reconnecting');
+    expect(deviceConnectionStatus({ lastSeenAt: new Date(now - DEVICE_RECONNECTING_TTL_MS - 1000).toISOString(), revokedAt: '' }, now)).toBe('offline');
     expect(isDeviceOnline({ lastSeenAt: new Date(now - DEVICE_ONLINE_TTL_MS - 1000).toISOString(), revokedAt: '' }, now)).toBe(false);
     expect(isDeviceOnline({ lastSeenAt: new Date(now - 1000).toISOString(), revokedAt: '2026-12-08T11:59:59Z' }, now)).toBe(false);
+    expect(runtimeStatusOf({ available: true })).toBe('available');
+    expect(runtimeStatusOf({ available: false, status: 'unauthenticated' })).toBe('unauthenticated');
+
+    const inst = formatInstallToken(USER, '22222222-2222-4222-8222-222222222222', 'AbCdEfGhIjKlMnOpQrStUvWx');
+    expect(inst.startsWith('xbi_')).toBe(true);
+    expect(parseInstallToken(inst)?.deviceId).toBe('22222222-2222-4222-8222-222222222222');
   });
 
   it('keeps old SOP steps compatible and strips device executor on risky steps', () => {
@@ -153,7 +181,7 @@ describe('device-bridge pure rules', () => {
     expect(isDeviceExecutor(legacy.executor)).toBe(false);
     expect(executorLabel(legacy.executor)).toBe('工作台内置 AI');
 
-    const exec = { mode: 'device' as const, deviceId: '22222222-2222-4222-8222-222222222222', deviceName: '测试机', agentId: 'screen-record', agentLabel: '录屏', cwd: '' };
+    const exec = { mode: 'device' as const, deviceId: '22222222-2222-4222-8222-222222222222', deviceName: '测试机', agentId: 'screen-record', agentLabel: '录屏', cwd: '', cwdMode: 'direct' as const };
     const normalized = normalizeSteps([
       { ...legacy, id: 's1', kind: 'work', executor: exec },
       { ...legacy, id: 's2', kind: 'publish', executor: exec },
@@ -186,7 +214,7 @@ describe('device-bridge pure rules', () => {
   });
 
   it('preserves and compares step executor in sop-match', () => {
-    const exec = { mode: 'device' as const, deviceId: '22222222-2222-4222-8222-222222222222', deviceName: '开发机', agentId: 'deepseek', agentLabel: 'DeepSeek', cwd: '/app' };
+    const exec = { mode: 'device' as const, deviceId: '22222222-2222-4222-8222-222222222222', deviceName: '开发机', agentId: 'deepseek', agentLabel: 'DeepSeek', cwd: '/app', cwdMode: 'direct' as const };
     const base: DraftStep[] = [
       { title: '自动化执行', detail: '跑脚本', kind: 'work', requiresConfirmation: false, pauseOnQuestion: false, needs: [], ask: '', output: '文档', outputName: '', outputPath: '', skill: null, executor: exec },
     ];
@@ -263,9 +291,12 @@ describe('bridge.server lifecycle', () => {
       await recordDeviceHeartbeat(auth, {
         platform: 'win32-x64',
         hostname: 'win-test-01',
+        sidecarMode: false,
+        defaultCwd: '',
+        recentDirs: [],
         agents: [
-          { id: 'deepseek', label: 'DeepSeek', kind: 'agent', available: true, detail: 'dsh' },
-          { id: 'screen-record', label: '录屏', kind: 'recorder', available: true, detail: 'gdigrab' },
+          { id: 'deepseek', label: 'DeepSeek', kind: 'agent', available: true, detail: 'dsh', loginHint: '', version: '', supportsResume: false },
+          { id: 'screen-record', label: '录屏', kind: 'recorder', available: true, detail: 'gdigrab', loginHint: '', version: '', supportsResume: false },
         ],
       });
 
@@ -336,6 +367,126 @@ describe('bridge.server lifecycle', () => {
       expect(finalPub.devices).toHaveLength(0);
       expect(finalPub.jobs.find((j) => j.id === probe2.job.id)?.status).toBe('failed');
       expect(finalPub.jobs.find((j) => j.id === probe3.job.id)?.status).toBe('cancelled');
+    } finally {
+      if (prevAuth === undefined) delete process.env['AUTH_MODE'];
+      else process.env['AUTH_MODE'] = prevAuth;
+    }
+  });
+
+  it('exchanges one-time install token once, enforces concurrency & dir locks, and auto-syncs agy-app via MCP', async () => {
+    const prevAuth = process.env['AUTH_MODE'];
+    process.env['AUTH_MODE'] = 'local';
+    try {
+      const workStep: WorkflowStep = {
+        id: 's1',
+        title: '可见会话协作',
+        detail: '拉起 Antigravity 会话产出文案并经 MCP 回传',
+        kind: 'work',
+        requiresConfirmation: true,
+        pauseOnQuestion: false,
+        needs: [],
+        ask: '',
+        output: '文档',
+        outputName: '成稿',
+        outputPath: '',
+        skill: null,
+        executor: null,
+      };
+      let taskState = initialTask('v2 Sidecar 协作验证');
+      taskState = applyAction(taskState, {
+        type: 'understood',
+        payload: {
+          goal: '验证 Sidecar + MCP 闭环与队列锁',
+          materials: [],
+          deliverables: ['成稿'],
+          question: null,
+          questionWhy: '',
+          options: [],
+          basis: 'SOP',
+          materialIds: [],
+          steps: [workStep],
+          playbookId: SOP_ID,
+          playbookVersion: 1,
+          playbookTitle: 'v2 SOP',
+          sopSource: 'own',
+        },
+      });
+      taskState = applyAction(taskState, { type: 'start' });
+
+      const mock = makeMockDb(kbShape.parse({}), taskState);
+      const { device, installToken } = await registerBridgeDevice(mock.caller, { name: '开发机-Mac', role: 'dev' });
+      // 1. 一次性安装令牌只能换取一次长期凭据
+      const exchanged = await exchangeInstallToken(installToken, undefined, mock.caller.db);
+      expect(exchanged?.ok).toBe(true);
+      expect(exchanged?.token.startsWith('xsb_')).toBe(true);
+      // 重放同一 installToken 必须被拒绝
+      expect(await exchangeInstallToken(installToken, undefined, mock.caller.db)).toBeNull();
+
+      const auth = { caller: mock.caller, deviceId: device.id, deviceName: device.name };
+      await recordDeviceHeartbeat(auth, {
+        platform: 'darwin-arm64',
+        hostname: 'dev-mac-v2',
+        sidecarMode: true,
+        defaultCwd: '/repo/app',
+        recentDirs: ['/repo/app', '/repo/docs'],
+        loadAvg: 1.2,
+        freeMemMb: 8192,
+        agents: [
+          { id: 'agy-app', label: 'Antigravity App（可见会话）', kind: 'agent', available: true, status: 'available', detail: 'Sidecar', loginHint: '', version: '', supportsResume: true },
+          { id: 'codex', label: 'Codex', kind: 'agent', available: true, status: 'available', detail: 'codex', loginHint: '', version: '', supportsResume: false },
+          { id: 'claude', label: 'Claude Code', kind: 'agent', available: false, status: 'unauthenticated', detail: '未登录', loginHint: '运行 claude login', version: '', supportsResume: false },
+        ],
+      });
+
+      // 调并发上限为 2，但直接目录串行锁仍会拦截同一 cwd 的第二个 direct 任务
+      await updateBridgeDevice(mock.caller, { id: device.id, maxConcurrency: 2 });
+      const pDirect1 = await dispatchProbeJob(mock.caller, { deviceId: device.id, agentId: 'codex', cwd: '/repo/app', prompt: 'run 1' });
+      const pDirect2 = await dispatchProbeJob(mock.caller, { deviceId: device.id, agentId: 'codex', cwd: '/repo/app/', prompt: 'run 2' });
+      expect((await claimNextJobForDevice(auth))?.job.id).toBe(pDirect1.job.id);
+      // 同一目录直接运行中被锁，第二次 claim 必须跳过并给出排队原因
+      expect(await claimNextJobForDevice(auth)).toBeNull();
+      const midState = await getPublicBridgeState(mock.caller);
+      expect(midState.jobs.find((j) => j.id === pDirect2.job.id)?.queueReason).toContain('串行锁');
+
+      // 完成后自动解锁第 2 个
+      await completeBridgeJob(auth, { jobId: pDirect1.job.id, summary: 'done 1', items: [{ title: 'r', body: 'ok' }], questions: [], artifacts: [] });
+      expect((await claimNextJobForDevice(auth))?.job.id).toBe(pDirect2.job.id);
+      await completeBridgeJob(auth, { jobId: pDirect2.job.id, summary: 'done 2', items: [{ title: 'r', body: 'ok' }], questions: [], artifacts: [] });
+
+      // 派发真实步骤给 agy-app -> Sidecar 汇报 conversationId + mcp_async -> 经 MCP submit_step_output 自动完结 bridge job
+      const { job: stepJob } = await dispatchTaskStepToDevice(mock.caller, {
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: 1,
+        deviceId: device.id,
+        agentId: 'agy-app',
+      });
+      const claimed = await claimNextJobForDevice(auth);
+      expect(claimed?.job.id).toBe(stepJob.id);
+      const revClaimed = mock.getTaskRow()!.revision;
+      await reportBridgeProgress(auth, {
+        jobId: stepJob.id,
+        conversationId: '44444444-4444-4444-8444-444444444444',
+        deliveryMode: 'mcp_async',
+        progress: '已在 App 拉起可见会话',
+      });
+
+      const subRes = await agentSubmitStepOutput(mock.caller, {
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: revClaimed,
+        stepId: 's1',
+        title: '可见会话成稿',
+        summary: '已通过 MCP 交回',
+        items: [{ title: '文案正文', body: '真实产出正文' }],
+        agentName: 'Antigravity App',
+      });
+      expect(subRes.status).toBe('waiting');
+
+      const afterMcp = await getPublicBridgeState(mock.caller);
+      const synced = afterMcp.jobs.find((j) => j.id === stepJob.id);
+      expect(synced?.status).toBe('done');
+      expect(synced?.conversationId).toBe('44444444-4444-4444-8444-444444444444');
+      expect(latestConversationForTask(afterMcp.jobs, '33333333-3333-4333-8333-333333333333')?.id).toBe(stepJob.id);
+      expect(computeJobQueueReason({ maxConcurrency: 1, maxLoadAvg: 0, minFreeMemMb: 0, lastSeenAt: new Date().toISOString(), revokedAt: '' }, [], 0, { cwd: '', cwdMode: 'worktree' })).toContain('等待');
     } finally {
       if (prevAuth === undefined) delete process.env['AUTH_MODE'];
       else process.env['AUTH_MODE'] = prevAuth;

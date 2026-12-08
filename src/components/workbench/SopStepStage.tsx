@@ -8,7 +8,7 @@ import { CategoryPicker } from "./CategoryPicker";
 import { useLocalSkills } from "./LocalSkillsCard";
 import { useSavedSkills } from "./SkillsBoard";
 import { useBridgeState } from "./DeviceBridgeCard";
-import { BRIDGE_AGENT_PRESETS, BRIDGE_ROLE_LABEL, executorLabel, isDeviceExecutor } from "@/lib/device-bridge";
+import { BRIDGE_AGENT_PRESETS, BRIDGE_CWD_MODES, BRIDGE_CWD_MODE_LABEL, BRIDGE_ROLE_LABEL, BRIDGE_RUNTIME_STATUS_LABEL, executorLabel, isDeviceExecutor, runtimeStatusOf, type BridgeAgent, type BridgeCwdMode } from "@/lib/device-bridge";
 import { skillRefKey, type SkillRef } from "@/lib/skills";
 
 const RISKY = ["publish", "contact", "spend"];
@@ -37,15 +37,27 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
   const bridgeDevices = bridgeData?.devices ?? [];
   const execIsDevice = !risky && isDeviceExecutor(step.executor);
   const pickedDevice = execIsDevice ? bridgeDevices.find((d) => d.id === step.executor?.deviceId) : bridgeDevices[0];
-  const agentOptionsFor = (deviceId: string) => {
+  const agentOptionsFor = (deviceId: string): BridgeAgent[] => {
     const dev = bridgeDevices.find((d) => d.id === deviceId);
-    const merged = [...(dev?.agents ?? [])];
+    const merged: BridgeAgent[] = [...(dev?.agents ?? [])];
     for (const p of BRIDGE_AGENT_PRESETS) {
-      if (!merged.some((x) => x.id === p.id)) merged.push({ id: p.id, label: p.label, kind: p.kind, available: false, detail: p.hint });
+      if (!merged.some((x) => x.id === p.id)) {
+        merged.push({
+          id: p.id,
+          label: p.label,
+          kind: p.kind,
+          available: false,
+          status: "missing",
+          detail: p.hint,
+          loginHint: "",
+          version: "",
+          supportsResume: p.id === "agy-app" || p.id === "agy",
+        });
+      }
     }
     return merged;
   };
-  const setDeviceExec = (deviceId: string, agentId?: string, cwd?: string) => {
+  const setDeviceExec = (deviceId: string, agentId?: string, cwd?: string, cwdMode?: BridgeCwdMode) => {
     if (!deviceId) {
       onPatch(step.id, { executor: null });
       return;
@@ -62,6 +74,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
         agentId: chosenId,
         agentLabel: chosen?.label || step.executor?.agentLabel || chosenId,
         cwd: (cwd ?? step.executor?.cwd ?? "").slice(0, 300),
+        cwdMode: cwdMode ?? step.executor?.cwdMode ?? "direct",
       },
     });
   };
@@ -162,21 +175,33 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                       >
                         {agentOptionsFor(step.executor!.deviceId).map((a) => (
                           <option key={a.id} value={a.id}>
-                            {a.label}{a.available ? "" : "（待检查）"}
+                            {a.label}{a.available ? "" : `（${BRIDGE_RUNTIME_STATUS_LABEL[runtimeStatusOf(a)]}）`}
                           </option>
                         ))}
                       </select>
                     )}
                   </div>
                   {execIsDevice && (
-                    <Input
-                      aria-label={`第 ${idx + 1} 步工作目录`}
-                      value={step.executor?.cwd ?? ""}
-                      maxLength={300}
-                      onChange={(e) => setDeviceExec(step.executor!.deviceId, step.executor!.agentId, e.target.value)}
-                      placeholder="设备工作目录 cwd（可选，留空用设备默认目录）"
-                      className="h-8 bg-card text-xs text-foreground"
-                    />
+                    <div className="flex flex-wrap gap-2">
+                      <Input
+                        aria-label={`第 ${idx + 1} 步工作目录`}
+                        value={step.executor?.cwd ?? ""}
+                        maxLength={300}
+                        onChange={(e) => setDeviceExec(step.executor!.deviceId, step.executor!.agentId, e.target.value)}
+                        placeholder="设备工作目录 cwd（可选，留空用设备默认目录）"
+                        className="h-8 min-w-44 flex-1 bg-card text-xs text-foreground"
+                      />
+                      <select
+                        aria-label={`第 ${idx + 1} 步目录模式`}
+                        value={step.executor?.cwdMode ?? "direct"}
+                        onChange={(e) => setDeviceExec(step.executor!.deviceId, step.executor!.agentId, step.executor?.cwd, e.target.value as BridgeCwdMode)}
+                        className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                      >
+                        {BRIDGE_CWD_MODES.map((m) => (
+                          <option key={m} value={m}>{BRIDGE_CWD_MODE_LABEL[m]}</option>
+                        ))}
+                      </select>
+                    </div>
                   )}
                 </div>
               )}
