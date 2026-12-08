@@ -79,8 +79,14 @@ export const getRemarkThread = createServerFn({ method: 'GET' }).middleware([req
   return { lines: threadOf(all.data ?? [], data.remarkId).map((r) => ({ id: r.id, kind: r.kind, stepTitle: r.step_title, asked: r.asked, said: r.said, status: r.status, at: r.created_at })) };
 });
 
-// 一件事聊天框里的对话（刷新后还在）。只读这件事自己的，最近 40 句，按时间正序。
+// 一件事聊天框里的对话（刷新后还在）。只读这件事自己的，最近 120 句，按时间正序。
 export const getTaskChat = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ taskId: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_chat_messages').select('id,role,content,created_at').eq('task_id', data.taskId).order('created_at', { ascending: false }).limit(40);
-  return { messages: (r.data ?? []).reverse().map((m) => ({ id: m.id, role: m.role === 'user' ? 'me' as const : 'ai' as const, text: m.content })) };
+  const r = await context.supabase.from('workbench_chat_messages').select('id,role,content,created_at').eq('task_id', data.taskId).order('created_at', { ascending: false }).limit(120);
+  return { messages: (r.data ?? []).reverse().map((m) => ({ id: m.id, role: m.role === 'user' ? 'me' as const : 'ai' as const, text: m.content, created_at: m.created_at })) };
+});
+
+// 一件事里机主说过的话（回答问题 / 补充 / 重做意见），用于对话栏吸附层里按「意见 → 调优」上下级展示。
+export const getTaskRemarks = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ taskId: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
+  const r = await context.supabase.from('workbench_remarks').select('id,step_id,step_title,kind,said,asked,status,created_at').eq('task_id', data.taskId).order('created_at', { ascending: false }).limit(80);
+  return { remarks: (r.data ?? []).map((x) => ({ id: x.id, stepId: x.step_id, stepTitle: x.step_title, kind: x.kind, said: x.said, asked: x.asked, status: x.status, at: x.created_at })) };
 });

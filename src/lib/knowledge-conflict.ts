@@ -26,11 +26,12 @@ export const scannable = (d: ConflictDoc) => (d.kind === 'knowledge' || d.kind =
 export const pendingDocs = (docs: ConflictDoc[], checked: Record<string, string>) => docs.filter((d) => scannable(d) && checked[d.id] !== d.updatedAt);
 
 const grams = (d: ConflictDoc) => { const t = normalizeText(`${d.title}${d.content.slice(0, 1200)}`); const out = new Set<string>(); for (let i = 0; i + 1 < t.length; i += 1) out.add(t.slice(i, i + 2)); return out; };
-// 和这份资料讲同一类事的其他资料（按用词重合度），只有讲同一件事才可能冲突。
-export function relatedDocs(doc: ConflictDoc, all: ConflictDoc[], k = RELATED): ConflictDoc[] {
+// 和这份资料讲同一类事的其他资料（按用词重合度），只有讲同一件事才可能冲突；被机主标记「以后别再提醒」的资料对直接跳过。
+export function relatedDocs(doc: ConflictDoc, all: ConflictDoc[], k = RELATED, mutedPairs: readonly string[] = []): ConflictDoc[] {
   const mine = grams(doc);
   if (!mine.size) return [];
-  return all.filter((d) => d.id !== doc.id && scannable(d)).map((d) => { const g = grams(d); let n = 0; for (const x of g) if (mine.has(x)) n += 1; return { d, score: g.size ? n / Math.sqrt(g.size * mine.size) : 0 }; })
+  const muted = new Set(mutedPairs);
+  return all.filter((d) => d.id !== doc.id && scannable(d) && !muted.has(pairKey(doc.id, d.id))).map((d) => { const g = grams(d); let n = 0; for (const x of g) if (mine.has(x)) n += 1; return { d, score: g.size ? n / Math.sqrt(g.size * mine.size) : 0 }; })
     .filter((x) => x.score >= 0.08).sort((x, y) => y.score - x.score || x.d.id.localeCompare(y.d.id)).slice(0, k).map((x) => x.d);
 }
 
@@ -55,12 +56,14 @@ const has = (content: string, quote: string) => { const q = normalizeText(quote)
 // 同一对资料、引的是同一句话，就是同一处冲突（不管这次 AI 怎么起名）。
 export const sameConflict = (x: Conflict, y: Conflict) => pairKey(x.a.id, x.b.id) === pairKey(y.a.id, y.b.id) && [x.a.quote, x.b.quote].some((q) => [y.a.quote, y.b.quote].some((p) => normalizeText(p) === normalizeText(q)));
 
-// AI 找到的冲突里哪些算数：两份不同的资料、两句原话都真的在各自的资料里、两句不一样、以前没提过（含机主说过“不算冲突”的）。
-export function acceptFound(found: FoundConflict[], shown: ConflictDoc[], existing: Conflict[], now: string): Conflict[] {
+// AI 找到的冲突里哪些算数：两份不同的资料、两句原话都真的在各自的资料里、两句不一样、不在「不再提醒」名单里、以前没提过（含机主说过“不算冲突”或已忽略的）。
+export function acceptFound(found: FoundConflict[], shown: ConflictDoc[], existing: Conflict[], now: string, mutedPairs: readonly string[] = []): Conflict[] {
   const out: Conflict[] = [];
+  const muted = new Set(mutedPairs);
   for (const f of found) {
     const a = shown[f.a - 1]; const b = shown[f.b - 1];
     if (!a || !b || a.id === b.id) continue;
+    if (muted.has(pairKey(a.id, b.id))) continue;
     // 给 AI 看的是全文里挑出来的段落，所以原话只要真的在这份资料的全文里就算数。
     if (!has(a.content, f.a_quote) || !has(b.content, f.b_quote)) continue;
     if (normalizeText(f.a_quote) === normalizeText(f.b_quote)) continue;
@@ -83,10 +86,33 @@ export function pruneConflicts(existing: Conflict[], docs: ConflictDoc[]): Confl
 
 export const openConflicts = (list: Conflict[]) => list.filter((c) => c.status === 'open');
 
-// 机主对齐：以哪份为准（resolved），或者两句都对、不算冲突（ignored）。
-export function settleConflict(list: Conflict[], id: string, verdict: 'a' | 'b' | 'both' | 'reopen', note: string, now: string): Conflict[] {
-  if (!list.some((c) => c.id === id)) throw new Error('没找到这处冲突，可能资料已经改过了');
-  return list.map((c) => c.id !== id ? c : verdict === 'reopen' ? { ...c, status: 'open' as const, keep: null, note: '', at: now } : verdict === 'both' ? { ...c, status: 'ignored' as const, keep: null, note: note.trim().slice(0, 300), at: now } : { ...c, status: 'resolved' as const, keep: verdict, note: note.trim().slice(0, 300), at: now });
+export type ConflictVerdict = 'a' | 'b' | 'both' | 'ignore' | 'mute_pair' | 'reopen';
+export const conflictPairKey = (c: Pick<Conflict, 'a' | 'b'>) => pairKey(c.a.id, c.b.id);
+
+// 机主对齐：以哪份为准（resolved），两句都对 / 忽略 / 这两份以后不再提醒（ignored），或重新打开。
+export function settleConflict(list: Conflict[], id: string, verdict: ConflictVerdict, note: string, now: string): Conflict[] {
+  const hit = list.find((c) => c.id === id);
+  if (!hit) throw new Error('没找到这处冲突，可能资料已经改过了');
+  if (verdict === 'mute_pair') {
+    const pk = conflictPairKey(hit);
+    return list.map((c) => conflictPairKey(c) === pk && c.status === 'open'
+      ? { ...c, status: 'ignored' as const, keep: null, note: note.trim().slice(0, 300) || '这两份资料以后不再提醒', at: now }
+      : c);
+  }
+  return list.map((c) => c.id !== id ? c
+    : verdict === 'reopen' ? { ...c, status: 'open' as const, keep: null, note: '', at: now }
+    : verdict === 'both' ? { ...c, status: 'ignored' as const, keep: null, note: note.trim().slice(0, 300), at: now }
+    : verdict === 'ignore' ? { ...c, status: 'ignored' as const, keep: null, note: note.trim().slice(0, 300) || '已忽略', at: now }
+    : { ...c, status: 'resolved' as const, keep: verdict, note: note.trim().slice(0, 300), at: now });
+}
+
+export function addMutedPair(mutedPairs: readonly string[], c: Pick<Conflict, 'a' | 'b'>): string[] {
+  const pk = conflictPairKey(c);
+  return mutedPairs.includes(pk) ? [...mutedPairs] : [...mutedPairs, pk].slice(-200);
+}
+
+export function removeMutedPair(mutedPairs: readonly string[], pk: string): string[] {
+  return mutedPairs.filter((x) => x !== pk);
 }
 
 // 写稿时带上：这件事用到的资料里，机主已经对齐的口径，和还没对齐的冲突（没对齐的不许 AI 自己挑一边）。

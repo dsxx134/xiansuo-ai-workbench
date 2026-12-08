@@ -9,8 +9,37 @@ const B = '22222222-2222-4222-8222-222222222222';
 describe.skipIf(!url)('自己服务器的数据层', () => {
   let dbA: Awaited<ReturnType<typeof load>>; let dbB: Awaited<ReturnType<typeof load>>;
   async function load(userId: string) { const { selfDb } = await import('@/lib/selfhost-db.server'); return selfDb(userId); }
-  beforeAll(async () => { process.env['DATABASE_URL'] = url; dbA = await load(A); dbB = await load(B); });
-  afterAll(async () => { const { pool } = await import('@/lib/selfhost-db.server'); await pool().query('DELETE FROM public.workbench_skills; DELETE FROM public.workbench_results; DELETE FROM public.workbench_events; DELETE FROM public.workbench_chat_messages; DELETE FROM public.workbench_task_layout_backups; DELETE FROM public.workbench_tasks; DELETE FROM public.workbench_materials; DELETE FROM public.workbench_settings; DELETE FROM public.workbench_versions; DELETE FROM public.workbench_playbooks;'); await pool().end(); });
+  beforeAll(async () => {
+    process.env['DATABASE_URL'] = url;
+    const { pool } = await import('@/lib/selfhost-db.server');
+    const tables = ['workbench_materials', 'workbench_tasks', 'workbench_playbooks', 'workbench_settings'] as const;
+    for (const t of tables) {
+      const hit = await pool().query(`SELECT 1 FROM public.${t} WHERE owner_id NOT IN ($1, $2) LIMIT 1`, [A, B]);
+      if (hit.rowCount && hit.rowCount > 0) {
+        throw new Error(`安全中止：${t} 中存在真实用户数据，禁止把正在使用的开发库作为测试库！请使用 npm run test:db 跑在隔离临时库上。`);
+      }
+    }
+    dbA = await load(A); dbB = await load(B);
+  });
+  afterAll(async () => {
+    const { pool } = await import('@/lib/selfhost-db.server');
+    const scopedTables = [
+      'workbench_skills',
+      'workbench_results',
+      'workbench_events',
+      'workbench_chat_messages',
+      'workbench_task_layout_backups',
+      'workbench_tasks',
+      'workbench_materials',
+      'workbench_settings',
+      'workbench_versions',
+      'workbench_playbooks',
+    ] as const;
+    for (const t of scopedTables) {
+      await pool().query(`DELETE FROM public.${t} WHERE owner_id IN ($1, $2)`, [A, B]);
+    }
+    await pool().end();
+  });
 
   it('一个人建的任务，另一个人读不到、改不了、删不掉', async () => {
     const made = await dbA.from('workbench_tasks').insert({ owner_id: A, title: '甲的任务', state: { steps: [] } }).select('*').single();

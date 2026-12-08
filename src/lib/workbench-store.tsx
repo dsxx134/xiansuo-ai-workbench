@@ -1,5 +1,6 @@
 import type { RemarkInput } from './remark-graph';
 import type { Conflict } from './knowledge-conflict';
+import type { ChatSessionRecord } from './chat-sessions';
 import { Component, createContext, useContext, useEffect, useRef, useState, Suspense, type ReactNode } from 'react';
 import { useLocation, useParams } from '@tanstack/react-router';
 import { useMutation, useSuspenseQuery, useQueryClient } from '@tanstack/react-query';
@@ -7,7 +8,7 @@ import { useServerFn } from '@tanstack/react-start';
 import { toast } from 'sonner';
 import { PAST_RESULTS } from './mock/demo';
 import type { ResultItem } from './mock/types';
-import { aiStream } from './ai-stream';
+import { aiStream, isAbortError } from './ai-stream';
 import { isAuthError } from './preview-session';
 import type { ImportedMaterial } from './csv';
 import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask, resultsFor, upgradeState, type ImageRef, type TaskState, type UserAction } from './workbench-engine';
@@ -16,7 +17,10 @@ import { applyChanges, stageOf, turnOf, type Layout, type LayoutChange } from '.
 import { findKnowledgeDuplicates } from './knowledge-dedupe.functions';
 import { askDuplicates } from './duplicate-ask';
 import type { WorkflowStep } from './workbench-engine';
-import { MAX_CHARS, MAX_FILE_BYTES, UNSORTED, isReadable, knownPaths } from './knowledge';
+import { LEGACY_OFFICE_HINT, MAX_CHARS, MAX_FILE_BYTES, UNSORTED, cleanCategory, isImageFileName, isLegacyOfficeFile, isReadable, knownPaths } from './knowledge';
+import { parseDocumentBytes } from './doc-parser';
+import { isImageFile, readImageAttachment } from './image-upload';
+import { extractKnowledgeImageFn } from './ocr.functions';
 import type { MemoryCategory } from './memory-preferences';
 import { useAuth } from './auth-context';
 import type { Json, Tables } from '@/integrations/supabase/types';
@@ -29,7 +33,8 @@ export type SaveMemoryInput = { id?: string; playbookId?: string | null; playboo
 export type SettleMemoryInput = { id: string; status?: 'pending' | 'confirmed' | 'dismissed'; enabled?: boolean; rule?: string; category?: MemoryCategory };
 export type AdoptMemoryInput = { id: string; playbookId?: string; rule?: string; category?: MemoryCategory };
 export type MaterialDraft = { id?: string; kind: 'business' | 'client'; category: string; title: string; content: string; alias: string; real_name: string };
-export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[] }
+export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[]; conflictMutedPairs: string[]; chatSessions: ChatSessionRecord[] }
+export interface ChatHandoff { target: 'sop' | 'knowledge' | 'tasks'; title: string; prompt: string; taskId?: string; playbookId?: string | null }
 export const materialName = (m: Material, demo: boolean) => (demo && m.kind === 'client' ? m.alias || '客户' : m.title);
 export const materialGroup = (m: Material) => (m.kind === 'client' ? '客户资料' : m.kind === 'business' ? `我的业务${m.category ? ` · ${m.category}` : ''}` : `知识库 · ${m.category || '未分类'}`);
 // 一份资料在知识库这棵树里的位置。
@@ -46,17 +51,19 @@ interface Ctx {
   tasks: TaskRecord[]; results: ResultItem[]; playbooks: Workspace['playbooks']; versions: Workspace['versions']; materials: Material[]; trashedMaterials: Material[]; memories: MemoryItem[];
   composer: string; setComposer: (v: string) => void;
   busy: boolean; saveStatus: string; pendingCount: number; hasMore: boolean;
-  ai: { active: boolean; status: string; text: string };
+  ai: { active: boolean; status: string; text: string; trace: { text: string; at: string }[] };
   demoMode: boolean; setDemoMode: (on: boolean) => Promise<void>; mask: (text: string) => string;
   submit: (input: string, opts?: { playbookId?: string | null; sample?: boolean; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
   act: (action: UserAction, remarks?: RemarkInput[]) => Promise<boolean>;
   // 把确认页里的步骤定成你自己的 SOP；已有相近的一套时先返回它们，让你选并入还是新建。
   adoptSop: (o: { mode: 'new' | 'version' | 'original'; title?: string; targetId?: string; force?: boolean }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
   kbPaths: string[]; addFolder: (path: string) => Promise<boolean>;
-  // 跨板块办事时记住从哪件事过来的，顶部留一条“回到刚才那件事”。
+  // 跨板块办事时记住从哪件事过来的，顶部留一条“回到刚才那件事”；也可带着上下文在目标板块开专门会话。
   returnTo: { taskId: string; label: string; confirm: boolean } | null; setReturnTo: (r: Ctx['returnTo']) => void;
+  chatHandoff: ChatHandoff | null; setChatHandoff: (h: ChatHandoff | null) => void;
+  syncChatSessions: (sessions: ChatSessionRecord[]) => void;
   updateResult: (id: string, content: string) => Promise<boolean>;
-  kb: KbState; addFile: (file: File) => Promise<string | null>;
+  kb: KbState; addFile: (file: File, opts?: { allowTruncate?: boolean; category?: string }) => Promise<string | null>;
   saveMaterial: (m: MaterialDraft) => Promise<boolean>; removeMaterial: (id: string) => Promise<boolean>; importClients: (rows: ImportedMaterial[], source: string) => Promise<number>;
   saveMemory: (m: SaveMemoryInput) => Promise<boolean>;
   settleMemory: (m: SettleMemoryInput) => Promise<boolean>;
@@ -66,12 +73,14 @@ interface Ctx {
   removeTasks: (ids: string[], withFiles: boolean) => Promise<boolean>; removeResult: (id: string) => Promise<boolean>; removePlaybook: (id: string) => Promise<boolean>;
   removeMaterials: (ids: string[]) => Promise<boolean>; removeCategory: (path: string) => Promise<boolean>; wipeAll: () => Promise<boolean>;
   restoreMaterials: (ids: string[]) => Promise<boolean>; purgeMaterials: (ids: string[]) => Promise<boolean>; emptyTrash: () => Promise<boolean>;
-  createKnowledgeFile: (input: { title: string; content: string; category: string }) => Promise<boolean>;
+  createKnowledgeFile: (input: { title: string; content: string; category: string; source?: string; path?: string }) => Promise<boolean>;
   suggestKnowledgePlacement: (input: { title: string; content: string }) => Promise<{ category: string; isNewFolder: boolean; reason: string; alternatives: string[] } | null>;
   refresh: () => Promise<void>; loadMore: () => Promise<void>;
-  // 和 AI 的对话：各板块共用一段记录；方案先放在这里，等你点头才生效。
+  // 和 AI 的对话：统一右侧对话栏，按板块/任务分会话；支持打断和引用资料/图片；方案先放在这里，等你点头才生效。
   chat: ChatMessage[]; assistant: { busy: boolean; status: string; partial: string; pending: string };
-  ask: (surface: Surface, text: string, focus?: { taskId?: string | null; playbookId?: string | null }) => Promise<void>; resetChat: () => Promise<void>;
+  ask: (surface: Surface, text: string, focus?: { taskId?: string | null; playbookId?: string | null; sessionId?: string | null; sessionTitle?: string; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
+  stopAsk: () => void;
+  resetChat: () => Promise<void>;
   layoutProposal: LayoutChange[] | null; setLayoutProposal: (p: LayoutChange[] | null) => void;
   // AI 在任务清单里提的新建 / 删除方案：只是清单，逐项点了才做。
   taskPlan: { create: string[]; remove: string[] } | null; setTaskPlan: (p: { create: string[]; remove: string[] } | null) => void;
@@ -117,13 +126,15 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const [pageOffset, setPageOffset] = useState(50);
   const [saveStatus, setSaveStatus] = useState(userId ? '已保存到云端' : GUEST);
   const [demoMode, setDemo] = useState(initial.settings?.demo_mode ?? false);
-  const [ai, setAi] = useState({ active: false, status: '', text: '' });
+  const [ai, setAi] = useState<{ active: boolean; status: string; text: string; trace: { text: string; at: string }[] }>({ active: false, status: '', text: '', trace: [] });
   const [assistant, setAssistant] = useState({ busy: false, status: '', partial: '', pending: '' });
+  const assistantAbort = useRef<AbortController | null>(null);
   const [layoutProposal, setLayoutProposal] = useState<LayoutChange[] | null>(null);
   const [taskPlan, setTaskPlan] = useState<{ create: string[]; remove: string[] } | null>(null);
   const [sopProposal, setSopProposal] = useState<SopProposal | null>(null);
   const [sopDraft, setSopDraft] = useState<SopDraftSeed | null>(null);
   const [returnTo, setReturnTo] = useState<Ctx['returnTo']>(null);
+  const [chatHandoff, setChatHandoff] = useState<ChatHandoff | null>(null);
   const params = useParams({ strict: false }); const location = useLocation();
   const routeId = 'id' in params ? params.id : undefined;
   const inTask = location.pathname.startsWith('/tasks/');
@@ -139,6 +150,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const fileCreate = useServerFn(createKnowledgeFile); const placementSuggest = useServerFn(suggestKnowledgePlacement);
   const dupFind = useServerFn(findKnowledgeDuplicates);
   const matSave = useServerFn(saveMaterial); const matDelete = useServerFn(deleteMaterial); const matImport = useServerFn(importMaterials);
+  const imageExtract = useServerFn(extractKnowledgeImageFn);
   const memSave = useServerFn(saveMemory); const memSettle = useServerFn(settleMemory); const memAdopt = useServerFn(adoptMemoryToSop); const memDelete = useServerFn(deleteMemory);
   const qc = useQueryClient();
   const mutation = useMutation({ mutationFn: cloudMutate }); const create = useMutation({ mutationFn: cloudCreate });
@@ -175,14 +187,21 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   };
 
   const runAi = async (path: '/api/understand' | '/api/run-step', row: TaskRecord) => {
-    setAi({ active: true, status: 'AI 正在准备…', text: '' });
+    const nowTime = () => new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    setAi({ active: true, status: 'AI 正在准备…', text: '', trace: [{ text: 'AI 正在准备…', at: nowTime() }] });
     try {
-      const data = await aiStream(path, { id: row.id, revision: row.revision }, { status: (status) => setAi((a) => ({ ...a, status })), delta: (text) => setAi((a) => ({ ...a, text })) });
+      const data = await aiStream(path, { id: row.id, revision: row.revision }, {
+        status: (status) => setAi((a) => ({
+          ...a, status,
+          trace: a.trace[a.trace.length - 1]?.text === status ? a.trace : [...a.trace, { text: status, at: nowTime() }].slice(-20),
+        })),
+        delta: (text) => setAi((a) => ({ ...a, text })),
+      });
       const next = (data as { row: TaskRecord }).row;
       replaceTask(next);
       if (resultsFor(stateOf(row), stateOf(next)).length) await refresh();
     } catch (e) { if (!isAuthError(e)) { toast.error(e instanceof Error ? e.message : 'AI 这次没有完成'); await refresh().catch(() => undefined); } }
-    finally { setAi({ active: false, status: '', text: '' }); }
+    finally { setAi({ active: false, status: '', text: '', trace: [] }); }
   };
   const actRef = useRef(act); actRef.current = act; const aiRef = useRef(runAi); aiRef.current = runAi;
 
@@ -245,7 +264,13 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     // 红点只代表一件事：有几件任务等我处理（和任务清单第一段是同一个数）。
     pendingCount: workspace.tasks.filter((t) => turnOf(stageOf(stateOf(t))) === 'mine').length,
     hasMore: workspace.taskCount > workspace.tasks.length || workspace.resultCount > workspace.results.length,
-    submit, act, refresh, returnTo, setReturnTo,
+    submit, act, refresh, returnTo, setReturnTo, chatHandoff, setChatHandoff,
+    syncChatSessions: (chatSessions) => setWorkspace((w) => ({
+      ...w,
+      settings: w.settings
+        ? { ...w.settings, kb: plain({ ...((w.settings.kb ?? {}) as Record<string, unknown>), chatSessions }) }
+        : userId ? { owner_id: userId, last_task_id: null, sample_cleared: false, demo_mode: false, composer: '', updated_at: '', kb: plain({ chatSessions }) } : null,
+    })),
     adoptSop: async (o) => {
       const snap = live.current; const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
       if (!row || snap.busy || !userId) return { ok: false, similar: [] };
@@ -260,22 +285,46 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     kbPaths: knownPaths(workspace.materials.map(materialPath), ((workspace.settings?.kb ?? {}) as Partial<KbState>).folders ?? []),
     addFolder: (path) => guard(() => folderAdd({ data: { path } }), '没有建成功'),
     chat: workspace.chat, assistant, layoutProposal, setLayoutProposal, taskPlan, setTaskPlan, sopProposal, setSopProposal, sopDraft, setSopDraft,
+    stopAsk: () => { assistantAbort.current?.abort(); assistantAbort.current = null; },
     ask: async (surface, text, focus = {}) => {
       const message = text.trim();
-      if (!message || assistant.busy) return;
-      if (!userId) { askLogin('登录后才能和 AI 对话'); return; }
-      setAssistant({ busy: true, status: 'AI 正在准备…', partial: '', pending: message });
+      const hasAttach = (focus.materialIds?.length ?? 0) > 0 || (focus.images?.length ?? 0) > 0;
+      if ((!message && !hasAttach) || assistant.busy) return null;
+      if (!userId) { askLogin('登录后才能和 AI 对话'); return null; }
+      const ctrl = new AbortController();
+      assistantAbort.current = ctrl;
+      const pendingLabel = [message, focus.materialIds?.length ? `（引用了 ${focus.materialIds.length} 份资料）` : '', focus.images?.length ? `（附了 ${focus.images.length} 张图）` : ''].filter(Boolean).join(' ');
+      setAssistant({ busy: true, status: 'AI 正在准备…', partial: '', pending: pendingLabel });
       try {
-        const data = (await aiStream('/api/assistant', { surface, message, taskId: focus.taskId ?? null, playbookId: focus.playbookId ?? null }, { status: (status) => setAssistant((a) => ({ ...a, status })), delta: (partial) => setAssistant((a) => ({ ...a, partial })) })) as { messages: ChatMessage[]; layout: LayoutChange[]; sop: SopProposal | null; kbChanged: number; taskPlan?: { create: string[]; remove: string[] } };
-        setWorkspace((w) => ({ ...w, chat: [...w.chat, ...data.messages].slice(-80) }));
+        const data = (await aiStream('/api/assistant', {
+          surface,
+          message,
+          taskId: focus.taskId ?? null,
+          playbookId: focus.playbookId ?? null,
+          ...(focus.sessionId ? { sessionId: focus.sessionId } : {}),
+          ...(focus.sessionTitle ? { sessionTitle: focus.sessionTitle } : {}),
+          ...(focus.materialIds?.length ? { materialIds: focus.materialIds } : {}),
+          ...(focus.images?.length ? { images: focus.images } : {}),
+        }, { status: (status) => setAssistant((a) => ({ ...a, status })), delta: (partial) => setAssistant((a) => ({ ...a, partial })), signal: ctrl.signal })) as { messages: ChatMessage[]; layout: LayoutChange[]; sop: SopProposal | null; kbChanged: number; taskPlan?: { create: string[]; remove: string[] }; sessionId?: string; chatSessions?: ChatSessionRecord[] };
+        setWorkspace((w) => ({
+          ...w,
+          chat: [...w.chat, ...data.messages].slice(-200),
+          ...(data.chatSessions && w.settings ? { settings: { ...w.settings, kb: plain({ ...((w.settings.kb ?? {}) as Record<string, unknown>), chatSessions: data.chatSessions }) } } : {}),
+        }));
         if (data.layout.length) setLayoutProposal(data.layout);
         if (data.taskPlan && (data.taskPlan.create.length || data.taskPlan.remove.length)) setTaskPlan(data.taskPlan);
         if (data.sop) setSopProposal(data.sop);
         if (data.kbChanged) await refresh();
-      } catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : 'AI 这次没有回答成功'); }
-      finally { setAssistant({ busy: false, status: '', partial: '', pending: '' }); }
+        return data.sessionId ?? null;
+      } catch (e) {
+        if (!isAuthError(e) && !isAbortError(e)) toast.error(e instanceof Error ? e.message : 'AI 这次没有回答成功');
+        return null;
+      } finally {
+        if (assistantAbort.current === ctrl) assistantAbort.current = null;
+        setAssistant({ busy: false, status: '', partial: '', pending: '' });
+      }
     },
-    resetChat: async () => { if (!userId) return; try { await chatClear(); setWorkspace((w) => ({ ...w, chat: [] })); } catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '没有清空成功'); } },
+    resetChat: async () => { if (!userId) return; try { await chatClear(); setWorkspace((w) => ({ ...w, chat: [], ...(w.settings ? { settings: { ...w.settings, kb: plain({ ...((w.settings.kb ?? {}) as Record<string, unknown>), chatSessions: [] }) } } : {}) })); } catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '没有清空成功'); } },
     // 改任务的归属：先在页面上生效，后台存一份改动前的结构再保存；没存成功就退回去。
     changeLayout: async (changes, reason) => {
       if (!changes.length) return true;
@@ -296,18 +345,50 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
       try { const saved = await resultSave({ data: { id, content } }); setWorkspace((w) => ({ ...w, results: w.results.map((r) => (r.id === id ? saved : r)) })); return true; }
       catch (e) { if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '保存失败'); return false; }
     },
-    kb: (() => { const k = { roots: [] as string[], folders: [], workspace: '', chat: [], fixedAt: null, conflicts: [] as Conflict[], ...((workspace.settings?.kb ?? {}) as Partial<KbState>) }; return { ...k, roots: k.roots.length ? k.roots : k.workspace ? [k.workspace] : [] }; })(),
-    // 任务里直接传的文件：只读取文字存进知识库，返回这份资料的编号。
-    addFile: async (file) => {
+    kb: (() => { const k = { roots: [] as string[], folders: [], workspace: '', chat: [], fixedAt: null, conflicts: [] as Conflict[], conflictMutedPairs: [] as string[], chatSessions: [] as ChatSessionRecord[], ...((workspace.settings?.kb ?? {}) as Partial<KbState>) }; return { ...k, roots: k.roots.length ? k.roots : k.workspace ? [k.workspace] : [] }; })(),
+    // 直接上传文件或图片：文档在浏览器端抽出纯文字、图片走双轨识图，只保存文字入知识库。
+    addFile: async (file, opts) => {
       if (!userId) { askLogin('登录后才能上传资料'); return null; }
-      if (!isReadable(file.name)) { toast.error('目前只能读文字类文件：.txt .md .csv .json .html。Word、PDF、Excel 请先另存为文字或表格（csv）。'); return null; }
-      if (file.size > MAX_FILE_BYTES) { toast.error('这个文件太大了，请控制在 2 MB 以内'); return null; }
+      if (isLegacyOfficeFile(file.name)) { toast.error(LEGACY_OFFICE_HINT); return null; }
+      if (!isImageFile(file) && !isReadable(file.name)) { toast.error('暂不支持这种格式，请传 PNG/JPG/WebP 图片，或 HTML、PDF、DOCX、PPTX、XLSX、MD、TXT 文档'); return null; }
+      if (file.size > MAX_FILE_BYTES) { toast.error('这个文件超过 20 MB 上限，请先拆分或压缩后再传'); return null; }
       try {
-        const content = (await file.text()).replace(/\u0000/g, '').trim().slice(0, MAX_CHARS);
-        if (!content) { toast.error('这个文件里没有读到文字'); return null; }
-        const saved = await matSave({ data: { kind: 'knowledge', category: '', title: file.name.replace(/\.[^.]+$/, '').slice(0, 120) || '上传的文件', content, alias: '', real_name: '', source: `上传：${file.name}`.slice(0, 200) } });
+        let title = file.name.replace(/\.[^.]+$/, '').slice(0, 120) || '上传的资料';
+        let content = '';
+        const isImg = isImageFile(file) || isImageFileName(file.name);
+        const source = `${isImg ? '上传原图' : '上传文件'}：${file.name}`.slice(0, 200);
+        const path = file.name.slice(0, 300);
+        let okMsg = '已读取并存入知识库';
+        if (isImg) {
+          const img = await readImageAttachment(file, { preservePng: true, maxUrl: 900_000, maxDim: 1600 });
+          if (!img) return null;
+          const ocr = await imageExtract({ data: { image: img, note: '' } });
+          if (!ocr.content.trim()) {
+            toast.error(ocr.warnings[0] || '这张图片里没有识别到文字');
+            return null;
+          }
+          title = ocr.title.slice(0, 120) || title;
+          content = ocr.content.trim().slice(0, MAX_CHARS);
+          okMsg = ocr.engine === 'macos_vision'
+            ? `已读取「${file.name}」（macOS 本机 OCR）并存入知识库`
+            : `已读取「${file.name}」并存入知识库`;
+        } else {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const parsed = await parseDocumentBytes(file.name, bytes);
+          if (parsed.kind !== 'ok') {
+            toast.error('message' in parsed ? parsed.message : '这个文件里没有读到文字');
+            return null;
+          }
+          if (parsed.overCap && !opts?.allowTruncate) {
+            toast.error(`「${file.name}」约 ${(parsed.totalChars / 10000).toFixed(1)} 万字，超过了单份 4 万字上限；请先在知识库页导入引导或等大文件拆分后再切分`, { duration: 6000 });
+            return null;
+          }
+          content = parsed.text.slice(0, MAX_CHARS);
+          if (parsed.overCap) okMsg = '文件超过 4 万字，已按你的选择存入开头 4 万字';
+        }
+        const saved = await matSave({ data: { kind: 'knowledge', category: cleanCategory(opts?.category ?? ''), path, title, content, alias: '', real_name: '', source } });
         await refresh();
-        // 存进知识库后马上查重：有重复就问留哪份，返回留下来的那份。
+        toast.success(okMsg);
         const groups = await dupFind({ data: { ids: [saved.id] } }).catch(() => []);
         const moved = groups.length ? await askDuplicates(groups) : {};
         return moved[saved.id] ?? saved.id;

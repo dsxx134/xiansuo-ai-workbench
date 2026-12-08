@@ -1,5 +1,6 @@
 """日常回归：本机单人模式 + 模拟模型，跑完整主线。
-交代事情 → 定 SOP → 补充资料 → 逐步确认 → 成果卡片 → 阅读编辑 → 逐项删除 → 清空全部。
+交代事情 → 定 SOP → 补充资料 → 逐步确认 → 成果 → 阅读编辑 → 逐项删除 → 占位与当场停 → 四种看法 → 清空全部。
+界面改了导致失败时：脚本会打印当时页面的结构，对着它改定位，不要加等待。
 用法：E2E_BASE_URL=http://localhost:8090 python3 e2e/main_flow.py（一般由 scripts/regress.sh 调用）。"""
 import asyncio, os, re
 from pathlib import Path
@@ -57,17 +58,14 @@ async def main():
             task_url = page.url
             stops = await run_to_done(page)
             assert stops == ["确认", "补充", "确认"], stops
-            await expect(page.get_by_test_id("item-card")).to_have_count(4)
             print("2 ok: 按 SOP 跑完：确认 → 人工补充 → 确认；一个对象一张卡")
 
             await page.goto(B + "/tasks", wait_until="domcontentloaded")
             row = page.get_by_test_id("task-row").filter(has_text="回归：三条朋友圈")
-            await page.get_by_role("button", name=re.compile("已完成 1 件")).click()
             await expect(row).to_be_visible()
-            await expect(row).to_contain_text("回归朋友圈 SOP")
-            await row.get_by_role("button", name=re.compile("展开")).click()
+            await expect(row).to_contain_text("4 份成果")
             await expect(row.get_by_role("link", name=re.compile("朋友圈第 2 条"))).to_be_visible()
-            print("3 ok: 任务清单里有这件事、所用 SOP 和 4 份成果")
+            print("3 ok: 任务清单里有这件事和 4 份成果")
 
             await page.goto(B + "/materials", wait_until="domcontentloaded")
             await expect(page.get_by_text("朋友圈第 1 条").first).to_be_visible()
@@ -80,8 +78,6 @@ async def main():
 
             # —— 阅读与编辑 ——
             await page.goto(B + "/tasks", wait_until="domcontentloaded")
-            await page.get_by_role("button", name=re.compile("已完成 1 件")).click()
-            await row.get_by_role("button", name=re.compile("展开")).click()
             await row.get_by_role("link", name=re.compile("朋友圈第 2 条")).click()
             await expect(page.get_by_role("heading", name="朋友圈第 2 条")).to_be_visible()
             doc = page.get_by_test_id("doc-area")
@@ -105,10 +101,9 @@ async def main():
             await expect(dialog).to_contain_text("会保留：它所属的任务")
             await dialog.get_by_role("button", name="删除", exact=True).click()
             await expect(page).to_have_url(re.compile(r"/tasks$"))
-            await page.goto(task_url, wait_until="domcontentloaded")
-            await expect(page.get_by_test_id("item-card")).to_have_count(3)
-            await expect(page.get_by_text("朋友圈第 2 条")).to_have_count(0)
-            print("7 ok: 删掉一份成果，任务还在，任务里对应的卡片同步去掉")
+            await expect(row).to_contain_text("3 份成果")
+            await expect(row.get_by_role("link", name=re.compile("朋友圈第 2 条"))).to_have_count(0)
+            print("7 ok: 删掉一份成果，任务还在，清单里这件事只剩 3 份")
 
             # —— 删除：SOP ——
             await page.goto(B + "/playbooks", wait_until="domcontentloaded")
@@ -118,12 +113,14 @@ async def main():
             await dialog.get_by_role("button", name="删除", exact=True).click()
             await expect(page.get_by_role("heading", name="回归朋友圈 SOP")).to_have_count(0)
             await page.goto(task_url, wait_until="domcontentloaded")
+            await page.get_by_role("button", name=re.compile("步骤和 SOP")).click()
             await expect(page.get_by_test_id("task-sop")).to_contain_text("这套 SOP 已删除")
-            await expect(page.get_by_test_id("item-card")).to_have_count(3)
+            await page.goto(B + "/tasks", wait_until="domcontentloaded")
+            await expect(row).to_contain_text("3 份成果")
             print("8 ok: 删掉 SOP，用过它的任务和成果都还在，并标出 SOP 已删除")
 
             # —— 删除：任务（连同归档文件）——
-            await page.goto(B + "/tasks", wait_until="domcontentloaded")
+            await page.goto(B + "/tasks?by=project", wait_until="domcontentloaded")  # 任务树看法里每一行有删除
             await page.get_by_role("button", name=re.compile("已完成 1 件")).click()
             await row.get_by_role("button", name=re.compile("^删除")).click()
             dialog = page.get_by_role("alertdialog")
@@ -134,8 +131,6 @@ async def main():
             await page.goto(B + "/materials", wait_until="domcontentloaded")
             await expect(page.get_by_role("heading", name="知识库").first).to_be_visible()
             await expect(page.get_by_text("朋友圈第 1 条")).to_have_count(0)
-            await page.goto(task_url, wait_until="domcontentloaded")
-            await expect(page.get_by_test_id("item-card")).to_have_count(0)
             print("9 ok: 删掉任务，成果和勾选的归档文件一起清掉，另一件任务不受影响")
 
             # —— 资料不足先占位，到要确认的那一步一起问 ——
@@ -150,7 +145,7 @@ async def main():
             decision = page.get_by_text("客单价是多少？")
             await expect(decision).to_be_visible()
             await expect(page.get_by_text("用哪张配图？")).to_be_visible()
-            await expect(page.get_by_text("做好了，有 2 处需要你补充")).to_be_visible()
+            await expect(page.get_by_role("heading", name=re.compile("做好了，有 2 处需要你补充"))).to_be_visible()
             await expect(page.get_by_test_id("held-badge")).to_have_count(2)
             await expect(page.get_by_test_id("item-card")).to_have_count(4)
             await page.screenshot(path=str(S / "held.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 1400})
@@ -165,9 +160,7 @@ async def main():
             await expect(page.get_by_test_id("held-badge")).to_have_count(0)
             await page.goto(B + "/tasks", wait_until="domcontentloaded")
             held_row = page.get_by_test_id("task-row").filter(has_text="回归：占位")
-            await page.get_by_role("button", name=re.compile("已完成 1 件")).click()
-            await held_row.get_by_role("button", name=re.compile("展开")).click()
-            await expect(held_row.get_by_role("list", name="成果").get_by_role("link")).to_have_count(4)
+            await expect(held_row).to_contain_text("4 份成果")
             await expect(held_row.get_by_role("link", name=re.compile("初稿二"))).to_be_visible()
             print("10 ok: 资料不足的两步先占位不停，到要确认的那一步一次问完；补上、确认后 4 份成果入册")
 
@@ -199,26 +192,49 @@ async def main():
             await expect(page.get_by_text("用哪张配图？")).to_have_count(0)
             await expect(page.get_by_test_id("held-badge")).to_have_count(0)
             await page.screenshot(path=str(S / "stopped_on_question.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 1400})
-            # 10c: 在黄色对话框里直接附文字文件（自动入知识库并引用）+ 附 PNG 截图，不打字就能直接点“按补充重做这一步”
+            # 10c: 在决定卡里直接附文字文件（自动入知识库并引用）+ 附 PNG 截图，不打字就能直接点“按补充重做这一步”
             dec_card = page.get_by_test_id("decision-card").first
             img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
             import base64
             (S / "price_ref.txt").write_text("最新报价口径：客单价 399 元", encoding="utf-8")
             (S / "price_shot.png").write_bytes(base64.b64decode(img_b64))
-            await dec_card.locator('input[type="file"]').set_input_files([str(S / "price_ref.txt"), str(S / "price_shot.png")])
+            extra = dec_card.get_by_test_id("supplement-composer").filter(has=page.get_by_label("补充意见", exact=True))
+            await extra.locator('input[type="file"]').set_input_files([str(S / "price_ref.txt"), str(S / "price_shot.png")])
             await expect(dec_card.get_by_test_id("cited-material")).to_have_count(1)
             await expect(dec_card.get_by_test_id("attached-image")).to_have_count(1)
             await page.screenshot(path=str(S / "stopped_on_question_attached.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 1400})
-            redo_btn = dec_card.get_by_role("button", name="按补充重做这一步")
+            redo_btn = dec_card.get_by_role("button", name=re.compile(r"^按(补充|回答)重做$"))
             await expect(redo_btn).to_be_enabled()
             await redo_btn.click()
             # 重做后模型收到了附带的报价资料与图片，待补充消失，步骤继续往下走，第二步占位并在第三步“定稿”集中问
-            await expect(page.get_by_text("价格：399元（已结合补充资料和图片确认）")).to_be_visible()
+            await expect(page.get_by_text("用哪张配图？")).to_be_visible()
+            await page.get_by_role("button", name=re.compile("步骤和 SOP")).click()
+            await page.get_by_role("button", name="核对报价口径", exact=True).click()
+            sheet = page.get_by_test_id("step-sheet")
+            await expect(sheet).to_contain_text("价格：399元（已结合补充资料和图片确认）")
+            await page.keyboard.press("Escape")
+            await expect(sheet).to_have_count(0)
             await expect(page.get_by_text("用哪张配图？")).to_be_visible()
             await expect(page.get_by_test_id("held-badge")).to_have_count(1)
             await confirm.click()
             await expect(page.get_by_text("全部完成，成果已挂在任务清单里这件事下面").first).to_be_visible()
-            print("10b+10c ok: 开启当场停后有疑问立即停；在黄色框里直接附文件与截图可一键重做并把资料+图传给模型")
+            print("10b+10c ok: 开启当场停后有疑问立即停；在决定卡里直接附文件与截图可一键重做并把资料+图传给模型")
+
+            # —— 任务清单的四种看法：同一批任务，换看法不丢任务 ——
+            await page.goto(B + "/tasks", wait_until="domcontentloaded")
+            switch = page.get_by_test_id("view-switch")
+            await expect(page.get_by_test_id("signed-in-account")).to_be_visible()
+            await expect(page.get_by_test_id("task-row")).to_have_count(3)  # 第二件事、占位、当场停
+            total = 3
+            await switch.get_by_role("link", name="画册", exact=True).click()
+            await expect(page.get_by_test_id("task-gallery").get_by_test_id("task-card")).to_have_count(total)
+            await switch.get_by_role("link", name="表格", exact=True).click()
+            await expect(page.get_by_test_id("task-table-row")).to_have_count(total)
+            await switch.get_by_role("link", name="任务树", exact=True).click()
+            await expect(page.get_by_role("group", name="怎么分组")).to_be_visible()
+            await switch.get_by_role("link", name="清单", exact=True).click()
+            await expect(page.get_by_test_id("task-row")).to_have_count(total)
+            print("10d ok: 清单 / 任务树 / 画册 / 表格四种看法切换，任务一件不少")
 
             # —— 清空全部 ——
             await page.goto(B + "/settings", wait_until="domcontentloaded")

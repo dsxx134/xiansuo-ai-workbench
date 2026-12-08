@@ -3,13 +3,23 @@ export const INDEX_DIR = '.xiansuo';
 export const INDEX_NAME = 'knowledge-index.json';
 export const UNSORTED = '未分类';
 export const MAX_FILES = 5000;
-export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_UNPACKED_BYTES = 500 * 1024 * 1024;
 export const MAX_CHARS = 40000;
 // 预置的一级分类：资料先往这里归；不够用时和 AI 对话补充新的一级分类。
 export const PRESET_CATEGORIES = ['我的业务', '客户资料', '内容素材', '成交话术', '案例', '流程方法'] as const;
 
-export const isReadable = (name: string) => /\.(md|markdown|txt|csv|json|html?)$/i.test(name);
+export const isTextFile = (name: string) => /\.(md|markdown|txt|csv|json)$/i.test(name);
+export const isHtmlFile = (name: string) => /\.(html?)$/i.test(name);
+export const isOfficeFile = (name: string) => /\.(pdf|docx|pptx|xlsx)$/i.test(name);
+export const isImageFileName = (name: string) => /\.(png|jpe?g|webp|gif)$/i.test(name);
+export const isLegacyOfficeFile = (name: string) => /\.(doc|ppt|xls)$/i.test(name);
+export const isZipReadable = (name: string) => isTextFile(name) || isHtmlFile(name) || isOfficeFile(name);
+export const isReadable = (name: string) => isZipReadable(name) || isImageFileName(name);
+
+export const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif';
+export const KNOWLEDGE_ACCEPT = '.md,.markdown,.txt,.csv,.json,.html,.htm,.pdf,.docx,.pptx,.xlsx,.png,.jpg,.jpeg,.webp,text/*,image/png,image/jpeg,image/webp';
+export const LEGACY_OFFICE_HINT = '暂不支持旧版 2003 格式（.doc / .ppt / .xls），请先用办公软件「另存为」.docx / .pptx / .xlsx 或 .pdf 后再上传';
 // 分类写成“一级/二级/三级”，最多四层。
 export const cleanCategory = (c: string) => c.split(/[/／>]/).map((x) => x.trim().slice(0, 30)).filter(Boolean).slice(0, 4).join('/');
 

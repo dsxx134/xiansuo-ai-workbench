@@ -11,6 +11,10 @@ import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, type Layout
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database, Json } from '@/integrations/supabase/types';
 const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
+async function syncMirrorSafe(db: SupabaseClient<Database>, userId: string) {
+  const { mirrorIfLocal } = await import('./kb-mirror.server');
+  await mirrorIfLocal(db, userId);
+}
 const MATERIAL_COLUMNS = 'id,owner_id,kind,category,title,content,alias,real_name,source,path,proposed_category,task_id,created_at,updated_at,deleted_at';
 const MAX_MATERIAL_ROWS = MAX_FILES + 500;
 export type MaterialRow = {
@@ -28,7 +32,7 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
     db.from('workbench_versions').select('*').order('version', { ascending: false }).limit(200),
     db.from('workbench_settings').select('*').maybeSingle(),
     db.from('workbench_materials').select(MATERIAL_COLUMNS).is('deleted_at' as never, null).order('created_at', { ascending: true }).limit(MAX_MATERIAL_ROWS),
-    db.from('workbench_chat_messages').select('id,surface,role,content,suggestions,created_at').is('task_id', null).order('created_at', { ascending: false }).limit(60),
+    db.from('workbench_chat_messages').select('id,surface,role,content,suggestions,created_at').is('task_id', null).order('created_at', { ascending: false }).limit(200),
     db.from('workbench_memories').select('*').order('updated_at', { ascending: false }).limit(200),
     db.from('workbench_materials').select(MATERIAL_COLUMNS).not('deleted_at' as never, 'is', null).order('deleted_at' as never, { ascending: false }).limit(MAX_MATERIAL_ROWS),
   ]);
@@ -140,6 +144,7 @@ export const addKnowledgeFolder = createServerFn({ method: 'POST' }).middleware(
   if (kb.folders.length >= 200) throw new Error('手动加的分类太多了，先整理一下再加');
   const r = await context.supabase.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders: [...kb.folders, path] }) });
   if (r.error) throw new Error('没有建成功，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return { path };
 });
 
@@ -155,18 +160,20 @@ export const saveResult = createServerFn({ method: 'POST' }).middleware([require
   return r.data;
 });
 
-const materialInput = z.object({ kind: z.enum(['business', 'client', 'knowledge']), source: z.string().max(200).optional(), category: z.string().max(130).default(''), title: z.string().min(1).max(120), content: z.string().max(40000), alias: z.string().max(40).default(''), real_name: z.string().max(40).default('') });
+const materialInput = z.object({ kind: z.enum(['business', 'client', 'knowledge']), source: z.string().max(200).optional(), path: z.string().max(300).default(''), category: z.string().max(130).default(''), title: z.string().min(1).max(120), content: z.string().max(40000), alias: z.string().max(40).default(''), real_name: z.string().max(40).default('') });
 export const saveMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => materialInput.extend({ id: z.string().uuid().optional() }).parse(d)).handler(async ({ data, context }) => {
   const { id, source, ...values } = data;
   const r = id
     ? await context.supabase.from('workbench_materials').update({ ...values, updated_at: new Date().toISOString() }).eq('id', id).select(MATERIAL_COLUMNS).single()
     : await context.supabase.from('workbench_materials').insert({ ...values, owner_id: context.userId, source: source || '手动填写' }).select(MATERIAL_COLUMNS).single();
   if (r.error) throw new Error('资料没有保存成功，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return r.data as unknown as MaterialRow;
 });
 export const deleteMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
   const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).eq('id', data.id).is('deleted_at' as never, null);
   if (r.error) throw new Error('移入回收站失败，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return { ok: true };
 });
 export const importMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
@@ -175,6 +182,7 @@ export const importMaterials = createServerFn({ method: 'POST' }).middleware([re
 }).parse(d)).handler(async ({ data, context }) => {
   const r = await context.supabase.from('workbench_materials').insert(data.rows.map((row) => ({ ...row, raw: json(row.raw), kind: 'client', owner_id: context.userId, source: data.source }))).select('id');
   if (r.error) throw new Error('导入没有成功，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return { count: r.data.length };
 });
 export const getMaterialRaw = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
@@ -271,6 +279,7 @@ export const syncKnowledge = createServerFn({ method: 'POST' }).middleware([requ
     if (r.error) throw new Error('文件没有更新成功，请重试');
     updated += 1;
   }
+  await syncMirrorSafe(db, context.userId);
   return { added, updated };
 });
 // 记下连接了哪些本地文件夹（可以多个）。merge：新连接的是某个已连接文件夹的上一级时，把那一个并进来——
@@ -299,6 +308,7 @@ export const moveKnowledge = createServerFn({ method: 'POST' }).middleware([requ
   const category = cleanCategory(data.category) || UNSORTED;
   const r = await context.supabase.from('workbench_materials').update(data.proposal ? { proposed_category: category } : { category }).eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null);
   if (r.error) throw new Error('没有改成功，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return { ok: true };
 });
 // 固化（或放弃）AI 提出的分类方案。
@@ -322,6 +332,7 @@ export const settleKnowledge = createServerFn({ method: 'POST' }).middleware([re
   const kb = kbShape.parse(st.data?.kb ?? {});
   const saved = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, chat: data.accept ? kb.chat : [], fixedAt: data.accept ? new Date().toISOString() : kb.fixedAt }) });
   if (saved.error) throw new Error(saved.error.message);
+  if (data.accept) await syncMirrorSafe(db, context.userId);
   return { ok: true };
 });
 // 按文字搜索知识库（标题、路径、正文）。
@@ -382,6 +393,13 @@ export const restoreLayout = createServerFn({ method: 'POST' }).middleware([requ
 export const clearChat = createServerFn({ method: 'POST' }).middleware([requireUser]).handler(async ({ context }) => {
   const r = await context.supabase.from('workbench_chat_messages').delete().eq('owner_id', context.userId);
   if (r.error) throw new Error('没有清空成功，请重试');
+  const st = await context.supabase.from('workbench_settings').select('kb').maybeSingle();
+  if (!st.error && st.data?.kb) {
+    const kb = kbShape.parse(st.data.kb);
+    if (kb.chatSessions.length) {
+      await context.supabase.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, chatSessions: [] }) });
+    }
+  }
   return { ok: true };
 });
 
@@ -415,6 +433,7 @@ export const deletePlaybook = createServerFn({ method: 'POST' }).middleware([req
 export const deleteMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
   const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', data.ids).is('deleted_at' as never, null).select('id');
   if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试');
+  await syncMirrorSafe(context.supabase, context.userId);
   return { count: r.data.length };
 });
 // 删整个分类：这一类和它下面各层里的知识库文件移入回收站（可恢复），同时去掉空分类。
@@ -429,6 +448,7 @@ export const deleteCategory = createServerFn({ method: 'POST' }).middleware([req
   const st = await db.from('workbench_settings').select('kb').maybeSingle();
   const kb = kbShape.parse(st.data?.kb ?? {});
   if (kb.folders.some(inside)) { const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders: kb.folders.filter((f) => !inside(f)) }) }); if (r.error) throw new Error('文件已删除，但空分类没有去掉，请重试'); }
+  await syncMirrorSafe(db, context.userId);
   return { count: ids.length };
 });
 // 从回收站恢复资料/知识库文件；如果同名路径已被新导入占用，自动带前缀避免冲突。
@@ -455,6 +475,7 @@ export const restoreMaterials = createServerFn({ method: 'POST' }).middleware([r
     if (r.error) throw new Error('恢复失败，请重试');
     count += 1;
   }
+  await syncMirrorSafe(db, context.userId);
   return { count };
 });
 // 彻底删除回收站里的指定记录（不可恢复；保留电脑原文件与已生成的成果）。
@@ -474,6 +495,8 @@ export const createKnowledgeFile = createServerFn({ method: 'POST' }).middleware
   title: z.string().trim().min(1).max(120),
   content: z.string().trim().min(1).max(MAX_CHARS),
   category: z.string().max(130).default(''),
+  source: z.string().trim().max(200).default(''),
+  path: z.string().trim().max(300).default(''),
 }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
   const category = cleanCategory(data.category);
@@ -481,7 +504,7 @@ export const createKnowledgeFile = createServerFn({ method: 'POST' }).middleware
   if (!content) throw new Error('请填写文件内容');
   const r = await db.from('workbench_materials').insert({
     owner_id: context.userId, kind: 'knowledge', category, title: data.title.replace(/\u0000/g, '').trim(),
-    content, source: '手动新建', path: '',
+    content, source: data.source || '手动新建', path: data.path || '',
   }).select(MATERIAL_COLUMNS).single();
   if (r.error) throw new Error('文件没有保存成功，请重试');
   if (category) {
@@ -492,6 +515,7 @@ export const createKnowledgeFile = createServerFn({ method: 'POST' }).middleware
       await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders }) });
     }
   }
+  await syncMirrorSafe(db, context.userId);
   return r.data as unknown as MaterialRow;
 });
 // 根据标题与正文，让 AI 结合现有知识库文件夹给出归档位置建议（只提议，不自动写入）。
@@ -581,6 +605,7 @@ export const saveMaterialText = createServerFn({ method: 'POST' }).middleware([r
       await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders }) });
     }
   }
+  await syncMirrorSafe(db, context.userId);
   return { ok: true };
 });
 

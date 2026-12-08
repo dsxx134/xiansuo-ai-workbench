@@ -54,18 +54,28 @@ export async function agentGetSop({ db }: Caller, id: string) {
   return { id: p.data.id, title: p.data.title, status: p.data.status === 'fixed' ? 'fixed' : 'trial', purpose: p.data.purpose, version: p.data.current_version,
     steps: steps.map((s) => ({ id: s.id, title: s.title, detail: s.detail, kind: s.kind, needs_owner_confirmation: s.requiresConfirmation, pause_on_question: s.pauseOnQuestion, ask_owner_first: s.ask, output_name: s.outputName, output_folder: s.outputPath })) };
 }
+export async function agentListKnowledge({ db }: Caller, input: { folder?: string | undefined; limit?: number | undefined } = {}) {
+  const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
+  let q = db.from('workbench_materials').select('id,kind,title,category,path,source,content,updated_at').is('deleted_at' as never, null).order('updated_at', { ascending: false }).limit(limit);
+  if (input.folder?.trim()) q = q.eq('category', input.folder.trim());
+  const r = await q;
+  if (r.error) fail('读取知识库目录失败');
+  return (r.data ?? []).map((m) => ({
+    id: m.id, kind: m.kind, title: m.title, folder: m.category, path: m.path ?? '', source: m.source ?? '', chars: m.content.length, updated_at: m.updated_at,
+  }));
+}
 export async function agentSearchKnowledge({ db }: Caller, query: string) {
   const q = query.replace(/[,()%_\\"*]/g, ' ').trim();
   if (q.length < 2) return [];
-  const r = await db.from('workbench_materials').select('id,title,category,path,content').is('deleted_at' as never, null).or(`title.ilike.%${q}%,path.ilike.%${q}%,content.ilike.%${q}%`).limit(20);
+  const r = await db.from('workbench_materials').select('id,title,category,path,source,content').is('deleted_at' as never, null).or(`title.ilike.%${q}%,path.ilike.%${q}%,content.ilike.%${q}%`).limit(20);
   if (r.error) fail('搜索没有成功');
-  return (r.data ?? []).map((m) => { const at = m.content.indexOf(q); return { id: m.id, title: m.title, folder: m.category, path: m.path ?? '', snippet: (at >= 0 ? m.content.slice(Math.max(0, at - 60), at + 140) : m.content.slice(0, 200)).replace(/\s+/g, ' ') }; });
+  return (r.data ?? []).map((m) => { const at = m.content.indexOf(q); return { id: m.id, title: m.title, folder: m.category, path: m.path ?? '', source: m.source ?? '', snippet: (at >= 0 ? m.content.slice(Math.max(0, at - 60), at + 140) : m.content.slice(0, 200)).replace(/\s+/g, ' ') }; });
 }
 export async function agentReadKnowledge({ db }: Caller, id: string) {
-  const r = await db.from('workbench_materials').select('id,title,category,path,content,updated_at').eq('id', uuid(id)).is('deleted_at' as never, null).maybeSingle();
+  const r = await db.from('workbench_materials').select('id,title,category,path,source,content,updated_at').eq('id', uuid(id)).is('deleted_at' as never, null).maybeSingle();
   if (r.error) fail('读取资料失败');
   if (!r.data) return fail('没找到这份资料');
-  return { id: r.data.id, title: r.data.title, folder: r.data.category, path: r.data.path ?? '', content: r.data.content.slice(0, 60000), truncated: r.data.content.length > 60000, updated_at: r.data.updated_at };
+  return { id: r.data.id, title: r.data.title, folder: r.data.category, path: r.data.path ?? '', source: r.data.source ?? '', content: r.data.content.slice(0, 60000), truncated: r.data.content.length > 60000, updated_at: r.data.updated_at };
 }
 // 外部 Agent 删除知识库资料：只移入回收站（可恢复），绝不彻底销毁，也不碰电脑原文件。
 export async function agentTrashKnowledge({ db }: Caller, ids: string[]) {

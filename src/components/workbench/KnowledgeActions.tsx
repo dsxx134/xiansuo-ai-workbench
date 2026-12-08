@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
-import { BookOpen, FilePlus2, FolderPlus, Loader2, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { BookOpen, FilePlus2, FolderPlus, Loader2, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { ConfirmDelete } from './ConfirmDelete';
 import { FeishuImport, useFeishuState } from './FeishuImport';
-import { UNSORTED, cleanCategory } from '@/lib/knowledge';
+import { parseDocumentBytes } from '@/lib/doc-parser';
+import { isImageFile } from '@/lib/image-upload';
+import { KNOWLEDGE_ACCEPT, MAX_CHARS, MAX_FILE_BYTES, UNSORTED, cleanCategory, isImageFileName } from '@/lib/knowledge';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
 
 interface Suggestion { category: string; isNewFolder: boolean; reason: string; alternatives: string[] }
+interface OverCapPending { id: string; name: string; title: string; totalChars: number; truncatedText: string }
 
 // 知识库快捷工具栏：从零新建文件夹、新建文件（含 AI 归档建议）、回收站（恢复/彻底删除）。
 export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCategory, onPrefillConsumed }: { disabled: boolean; openTrash: boolean; onToggleTrash: () => void; prefillCategory?: string | null; onPrefillConsumed?: () => void }) {
@@ -22,7 +25,10 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
   const [suggesting, setSuggesting] = useState(false);
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState('');
+  const [overCapList, setOverCapList] = useState<OverCapPending[]>([]);
   const [feishuOpen, setFeishuOpen] = useState(false);
+  const uploadRef = useRef<HTMLInputElement>(null);
   const feishu = useFeishuState(!!wb.userId);
 
   useEffect(() => {
@@ -61,21 +67,129 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
     }
   };
 
+  const handleUploadPick = async (list: File[]) => {
+    if (!list.length || uploading) return;
+    if (!wb.userId) { wb.askLogin('登录后才能上传资料'); return; }
+    for (let i = 0; i < list.length; i += 1) {
+      const file = list[i]!;
+      setUploading(`正在读取 ${file.name}（${i + 1}/${list.length}）…`);
+      try {
+        if (isImageFile(file) || isImageFileName(file.name)) {
+          await wb.addFile(file, { category: cleanCategory(category) });
+          continue;
+        }
+        if (file.size > MAX_FILE_BYTES) {
+          toast.error(`「${file.name}」超过 20 MB 上限，将由大文件拆分功能处理`);
+          continue;
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const parsed = await parseDocumentBytes(file.name, bytes);
+        if (parsed.kind !== 'ok') {
+          toast.error('message' in parsed ? parsed.message : `「${file.name}」没有读出文字`);
+          continue;
+        }
+        const title = file.name.replace(/\.[^.]+$/, '').slice(0, 120) || '上传文档';
+        if (parsed.overCap) {
+          setOverCapList((prev) => [
+            ...prev,
+            {
+              id: `${Date.now()}-${i}`,
+              name: file.name,
+              title,
+              totalChars: parsed.totalChars,
+              truncatedText: parsed.text.slice(0, MAX_CHARS),
+            },
+          ]);
+          continue;
+        }
+        const ok = await wb.createKnowledgeFile({
+          title,
+          content: parsed.text,
+          category: cleanCategory(category),
+          source: `上传文件：${file.name}`.slice(0, 200),
+          path: file.name.slice(0, 300),
+        });
+        if (ok) toast.success(`已读取「${file.name}」并存入知识库`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : `「${file.name}」读取失败`);
+      }
+    }
+    setUploading('');
+  };
+
+  const saveTruncated = async (item: OverCapPending) => {
+    setSaving(true);
+    const ok = await wb.createKnowledgeFile({
+      title: item.title,
+      content: item.truncatedText,
+      category: '',
+      source: `上传文件（前4万字）：${item.name}`.slice(0, 200),
+      path: item.name.slice(0, 300),
+    });
+    setSaving(false);
+    if (ok) {
+      setOverCapList((prev) => prev.filter((x) => x.id !== item.id));
+      toast.success(`已暂存「${item.title}」的开头 4 万字`);
+    }
+  };
+
+  const onPasteImage = (e: React.ClipboardEvent) => {
+    const imgs = Array.from(e.clipboardData.items)
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => !!f);
+    if (!imgs.length) return;
+    e.preventDefault();
+    void handleUploadPick(imgs);
+  };
+
   return (
-    <div className="mb-4 space-y-3">
+    <div className="mb-4 space-y-3" onPaste={onPasteImage}>
+      <input
+        ref={uploadRef}
+        type="file"
+        multiple
+        accept={KNOWLEDGE_ACCEPT}
+        aria-label="上传知识库文档或图片"
+        className="sr-only"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.currentTarget.value = '';
+          void handleUploadPick(files);
+        }}
+      />
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" size="sm" variant={mode === 'file' ? 'default' : 'outline'} disabled={disabled} onClick={() => setMode(mode === 'file' ? 'none' : 'file')}>
+        <Button type="button" size="sm" variant={mode === 'file' ? 'default' : 'outline'} disabled={disabled || !!uploading} onClick={() => setMode(mode === 'file' ? 'none' : 'file')}>
           <FilePlus2 className="size-3.5" />新建文件
         </Button>
-        <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
+        <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => uploadRef.current?.click()} data-testid="kb-upload-btn" title="直接上传产品海报 PNG/JPG、PDF、Word、PPT、Excel、Markdown 等源文件，也支持直接 Ctrl+V / Cmd+V 粘贴截图">
+          {uploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+          {uploading ? uploading : '上传文档 / 图片'}
+        </Button>
+        <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled || !!uploading} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
           <FolderPlus className="size-3.5" />新建文件夹
         </Button>
-        {feishu.data?.available && <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setFeishuOpen(true)} data-testid="feishu-open"><BookOpen className="size-3.5" />从飞书读取</Button>}
+        {feishu.data?.available && <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => setFeishuOpen(true)} data-testid="feishu-open"><BookOpen className="size-3.5" />从飞书读取</Button>}
         {feishuOpen && <FeishuImport open onOpenChange={setFeishuOpen} />}
-        <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled} onClick={onToggleTrash} className="ml-auto">
+        <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled || !!uploading} onClick={onToggleTrash} className="ml-auto">
           <Trash2 className="size-3.5" />回收站{wb.trashedMaterials.length > 0 ? `（${wb.trashedMaterials.length}）` : ''}
         </Button>
       </div>
+
+      {overCapList.map((item) => (
+        <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-3.5 text-xs text-attention-foreground" role="status">
+          <div className="min-w-0 flex-1">
+            <p className="font-semibold">「{item.name}」约 {(item.totalChars / 10000).toFixed(1)} 万字，超过了单份 4 万字上限</p>
+            <p className="mt-0.5">为免悄悄丢失后半段，我们没有直接截断。你可以先只存开头 4 万字，或留待大文件拆分按主题切分。</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" disabled={saving} onClick={() => void saveTruncated(item)}>仅存前 4 万字</Button>
+            <Button type="button" size="sm" variant="outline" className="bg-card" disabled={saving} onClick={() => setOverCapList((prev) => prev.filter((x) => x.id !== item.id))}>
+              <X className="size-3.5" />暂不截断（留待拆分）
+            </Button>
+          </div>
+        </div>
+      ))}
 
       {mode === 'folder' && (
         <form className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-card p-3" onSubmit={(e) => { e.preventDefault(); void createFolder(); }}>

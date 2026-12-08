@@ -2,7 +2,7 @@ import { toast } from 'sonner';
 import type { ImageRef } from './workbench-engine';
 
 const ALLOWED = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-const MAX_RAW_BYTES = 8 * 1024 * 1024;
+const MAX_RAW_BYTES = 12 * 1024 * 1024;
 const MAX_DATA_URL = 380_000;
 const MAX_DIM = 1280;
 
@@ -18,14 +18,19 @@ function readAsDataUrl(file: Blob): Promise<string> {
 }
 
 // 浏览器端把图片压到合适大小，保证既能看清文字截图又不撑爆任务数据。
-export async function readImageAttachment(file: File, limit: { maxUrl?: number; maxDim?: number } = {}): Promise<ImageRef | null> {
-  const maxUrl = limit.maxUrl ?? MAX_DATA_URL; const maxDim = limit.maxDim ?? MAX_DIM;
+// 用于海报/知识库文字识图时可传 preservePng=true，优先保清晰 PNG 避免小字 JPEG 振铃模糊。
+export async function readImageAttachment(
+  file: File,
+  limit: { maxUrl?: number; maxDim?: number; preservePng?: boolean } = {},
+): Promise<ImageRef | null> {
+  const maxUrl = limit.maxUrl ?? (limit.preservePng ? 900_000 : MAX_DATA_URL);
+  const maxDim = limit.maxDim ?? (limit.preservePng ? 1600 : MAX_DIM);
   if (!isImageFile(file)) {
-    toast.error('目前支持 PNG、JPG、WebP、GIF 图片，或 .txt .md .csv .json .html 文字文件');
+    toast.error('目前支持 PNG、JPG、WebP、GIF 图片，以及 .html .pdf .docx .pptx .xlsx .md .txt 文档');
     return null;
   }
   if (file.size > MAX_RAW_BYTES) {
-    toast.error('这张图片超过 8MB，请先裁剪或压缩后再上传');
+    toast.error('这张图片超过 12MB，请先裁剪或压缩后再上传');
     return null;
   }
   const name = (file.name || '粘贴的图片.png').slice(0, 160);
@@ -40,7 +45,7 @@ export async function readImageAttachment(file: File, limit: { maxUrl?: number; 
       el.onerror = () => reject(new Error('无法解析这张图片'));
       el.src = rawUrl;
     });
-    // 先按最长边缩，再逐级降画质；还放不下就把边长再缩一档。
+    // 先按最长边缩；识图模式优先试保留 PNG，再逐级降 JPEG 画质；还放不下就再缩一档边长。
     for (const dim of [maxDim, Math.round(maxDim * 0.75), Math.round(maxDim * 0.55)]) {
       const scale = Math.min(1, dim / Math.max(img.width || 1, img.height || 1));
       const canvas = document.createElement('canvas');
@@ -50,7 +55,11 @@ export async function readImageAttachment(file: File, limit: { maxUrl?: number; 
       if (!ctx) { toast.error('这张图片太大，当前浏览器无法压缩'); return null; }
       ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      for (const q of [0.82, 0.65, 0.48]) {
+      if (limit.preservePng && /^data:image\/png/i.test(rawUrl)) {
+        const pngOut = canvas.toDataURL('image/png');
+        if (pngOut.length <= maxUrl) return { name, dataUrl: pngOut };
+      }
+      for (const q of [0.88, 0.74, 0.56]) {
         const out = canvas.toDataURL('image/jpeg', q);
         if (out.length <= maxUrl) return { name, dataUrl: out };
       }

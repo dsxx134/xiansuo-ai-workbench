@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { acceptFound, conflictExcerpt, CONFLICT_EXCERPT, openConflicts, pendingDocs, pruneConflicts, relatedDocs, rulingsFor, settleConflict, type ConflictDoc } from '@/lib/knowledge-conflict';
+import { acceptFound, addMutedPair, conflictExcerpt, conflictPairKey, CONFLICT_EXCERPT, openConflicts, pendingDocs, pruneConflicts, relatedDocs, removeMutedPair, rulingsFor, settleConflict, type ConflictDoc } from '@/lib/knowledge-conflict';
 
 const doc = (id: string, title: string, content: string, o: Partial<ConflictDoc> = {}): ConflictDoc => ({ id, title, content, updatedAt: '2026-12-01T00:00:00Z', kind: 'knowledge', source: '', ...o });
 const price1 = doc('a', '私教课介绍', '我们的一对一私教课每个月收费 3980 元，包含四次直播答疑和一次作业批改，适合刚起步的一人公司老板。');
@@ -52,5 +52,21 @@ describe('知识库冲突', () => {
     expect(shown.length).toBeLessThanOrEqual(CONFLICT_EXCERPT + 20);
     expect(conflictExcerpt(price1, [price2])).toBe(price1.content);
     expect(acceptFound([found], [long, price2], [], 'now')).toHaveLength(1);
+  });
+  it('忽略与「这两份以后不再提醒」生效，不再重复报，且可撤销', () => {
+    const got = acceptFound([found], [price1, price2], [], 'now');
+    const ignored = settleConflict(got, got[0]!.id, 'ignore', '', 'later');
+    expect(openConflicts(ignored)).toEqual([]);
+    expect(ignored[0]?.note).toBe('已忽略');
+    expect(acceptFound([found], [price1, price2], ignored, 'now')).toEqual([]);
+
+    const muted = settleConflict(got, got[0]!.id, 'mute_pair', '', 'later');
+    const mutedPairs = addMutedPair([], got[0]!);
+    expect(openConflicts(muted)).toEqual([]);
+    expect(relatedDocs(price1, [price1, price2, other], undefined, mutedPairs)).toEqual([]);
+    expect(acceptFound([found], [price1, price2], [], 'now', mutedPairs)).toEqual([]);
+
+    const restored = removeMutedPair(mutedPairs, conflictPairKey(got[0]!));
+    expect(relatedDocs(price1, [price1, price2, other], undefined, restored).map((d) => d.id)).toEqual(['b']);
   });
 });
