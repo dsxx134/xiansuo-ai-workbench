@@ -1,7 +1,16 @@
-// 设置里 kb 一栏的形状：知识库目录、手动分类、本机 Skill 文件夹、冲突与忽略名单、对话会话等；读不懂时按空读取。
+// 设置里 kb 一栏的形状：知识库目录、手动分类、本机 Skill 文件夹、冲突与忽略名单、对话会话、任务元信息与板块展示规则等；读不懂时按空读取。
 import { z } from 'zod';
+import { sopViewPrefSchema, skillViewPrefSchema } from './board-filters';
 import { CHAT_SESSION_LIMIT, chatSessionSchema } from './chat-sessions';
 import { CONFLICT_LIMIT, conflictSchema } from './knowledge-conflict';
+import { tasksViewPrefSchema, WORKFLOW_STATUSES } from './task-tree';
+
+export const viewPrefsSchema = z.object({
+  tasks: tasksViewPrefSchema.optional(),
+  playbooks: sopViewPrefSchema.optional(),
+  skills: skillViewPrefSchema.optional(),
+}).catch({}).default({});
+export type ViewPrefs = z.infer<typeof viewPrefsSchema>;
 
 export const kbShape = z.object({
   roots: z.array(z.string().max(200)).max(30).default([]),
@@ -18,4 +27,14 @@ export const kbShape = z.object({
   mirrorEnabled: z.boolean().catch(true).default(true),
   mirrorDir: z.string().max(400).catch('').default(''),
   mirrorSyncedAt: z.string().nullable().catch(null).default(null),
-}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null });
+  taskMeta: z.record(
+    z.string().max(80),
+    z.object({
+      parentId: z.string().uuid().nullable().optional(),
+      startAt: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
+      dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
+      workflowStatus: z.enum(WORKFLOW_STATUSES).nullable().optional(),
+    }),
+  ).catch({}).default({}),
+  viewPrefs: viewPrefsSchema,
+}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null, taskMeta: {}, viewPrefs: {} });

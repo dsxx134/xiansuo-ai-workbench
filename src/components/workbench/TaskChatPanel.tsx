@@ -416,7 +416,7 @@ export function ScrollToBottomButton() {
       data-testid="scroll-bottom-btn"
       aria-label="滚到最底部"
       onClick={() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' })}
-      className="fixed bottom-5 right-5 z-20 rounded-full bg-card/95 shadow-lg backdrop-blur xl:right-[384px] 2xl:right-[416px]"
+      className="fixed bottom-16 right-4 z-20 rounded-full bg-card/95 shadow-lg backdrop-blur xl:bottom-5 xl:right-[384px] 2xl:right-[416px]"
     >
       <ArrowDown className="size-3.5" />到底部
     </Button>

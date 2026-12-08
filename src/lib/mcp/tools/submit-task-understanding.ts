@@ -1,0 +1,77 @@
+import { defineTool } from '@lovable.dev/mcp-js';
+import { z } from 'zod';
+import { withCaller } from '../run';
+
+const stepDraftSchema = z.object({
+  title: z.string().min(1).max(120),
+  detail: z.string().max(2000),
+  kind: z.enum(['work', 'publish', 'contact', 'spend']).default('work'),
+  requiresConfirmation: z.boolean().default(false),
+  pauseOnQuestion: z.boolean().default(false),
+  needs: z.array(z.enum(['business', 'client', 'knowledge'])).max(3).default([]),
+  ask: z.string().max(500).default(''),
+  output: z.enum(['文档', '表格', '内容', '客户资料']).default('文档'),
+  outputName: z.string().max(120).default(''),
+  outputPath: z.string().max(130).default(''),
+});
+
+export default defineTool({
+  name: 'submit_task_understanding',
+  title: 'Submit task understanding',
+  description: 'Submit the structured understanding and SOP match for a task previously claimed via claim_task_understanding. The task remains in confirming status for the owner to approve.',
+  inputSchema: {
+    task_id: z.string().uuid().describe('Task id.'),
+    revision: z.number().int().nonnegative().describe('Task revision returned by claim_task_understanding.'),
+    title: z.string().min(1).max(40).describe('Short task title (<= 40 chars).'),
+    goal: z.string().min(1).max(5000).describe('Clear goal summary in owner language.'),
+    known: z.array(z.string().max(500)).max(30).describe('Facts already known from the request and materials.'),
+    deliverables: z.array(z.string().max(500)).max(30).describe('Concrete deliverables to hand over.'),
+    playbook: z.string().nullable().default(null).describe('Matched SOP id from own_sops/reference_sops, or null for new steps.'),
+    adapt: z.boolean().default(false).describe('True only when adapting a reference SOP with modified steps.'),
+    sop_why: z.string().max(500).default('').describe('Reason for the SOP choice.'),
+    steps: z.array(stepDraftSchema).max(20).default([]).describe('New or adapted steps (empty when keeping an existing SOP as-is).'),
+    material_ids: z.array(z.string().uuid()).max(100).default([]).describe('Relevant material ids from claim_task_understanding.'),
+    question: z.string().max(500).nullable().default(null).describe('Single most critical question for the owner, or null.'),
+    question_why: z.string().max(500).default('').describe('Why this question matters.'),
+    options: z.array(z.string().max(200)).max(4).default([]).describe('2-4 optional choices for question.'),
+    more_questions: z.array(z.string().max(500)).max(2).default([]).describe('Up to 2 additional brief questions.'),
+    project: z.string().max(40).default('').describe('Project name.'),
+    priority: z.enum(['high', 'medium', 'low']).default('medium').describe('Priority.'),
+    horizon: z.enum(['short', 'long']).default('short').describe('Horizon.'),
+    known_basis: z
+      .array(
+        z.object({
+          i: z.number().int().min(1),
+          from: z.enum(['material', 'said', 'guess']),
+          material_ids: z.array(z.string().uuid()).default([]),
+        }),
+      )
+      .default([])
+      .describe('Source basis for each item in known (1-based index i).'),
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  handler: (input, ctx) =>
+    withCaller(ctx, 'submit_task_understanding', (caller, api) =>
+      api.agentSubmitUnderstanding(caller, {
+        taskId: input.task_id,
+        revision: input.revision,
+        title: input.title,
+        goal: input.goal,
+        known: input.known,
+        deliverables: input.deliverables,
+        playbook: input.playbook,
+        adapt: input.adapt,
+        sop_why: input.sop_why,
+        steps: input.steps,
+        material_ids: input.material_ids,
+        question: input.question,
+        question_why: input.question_why,
+        options: input.options,
+        more_questions: input.more_questions,
+        project: input.project,
+        priority: input.priority,
+        horizon: input.horizon,
+        known_basis: input.known_basis,
+      }),
+    ),
+});

@@ -50,7 +50,7 @@ export function ChatSide({ open, onOpenChange, title, children }: { open: boolea
   }
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-md [&>button]:hidden">
+      <SheetContent side="right" className="flex h-[100dvh] w-full max-w-full flex-col gap-0 p-0 sm:max-w-md [&>button]:hidden">
         <SheetTitle className="sr-only">{title}</SheetTitle>
         <SheetDescription className="sr-only">和 AI 对话。AI 只提方案，你点了才生效。</SheetDescription>
         {children}
@@ -69,6 +69,41 @@ export function useChatOpen(wideDefault: boolean) {
     if (wideDefault && window.matchMedia(WIDE).matches) setOpen(true);
   }, [wideDefault]);
   return [open, setOpen] as const;
+}
+
+// 统一右下角「线索 AI」悬浮小气泡：各板块右侧对话栏收起后，以轻量品牌气泡常驻视口右下角。
+export function ChatBubbleTrigger({
+  onClick,
+  label = '和线索 AI 说',
+  testId,
+  busy = false,
+}: {
+  onClick: () => void;
+  label?: string | undefined;
+  testId?: string | undefined;
+  busy?: boolean | undefined;
+}) {
+  return (
+    <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex items-center gap-2.5 sm:bottom-6 sm:right-6">
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={label}
+        title={label}
+        data-testid={testId}
+        className="group pointer-events-auto relative flex size-12 items-center justify-center rounded-full border border-primary/25 bg-card/95 shadow-lg ring-4 ring-primary/8 backdrop-blur-md transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/50 hover:shadow-xl active:scale-95 sm:size-13"
+      >
+        <img src="/logo.png" alt="线索 AI" width={30} height={30} className="size-7.5 rounded-full object-contain" />
+        <span
+          aria-hidden
+          className={`absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full border-2 border-card ${busy ? 'animate-pulse bg-attention' : 'bg-primary'}`}
+        />
+        <span className="pointer-events-none absolute right-15 hidden whitespace-nowrap rounded-full border border-border/80 bg-card/95 px-3 py-1 text-xs font-medium text-foreground shadow-md backdrop-blur-sm group-hover:inline-flex">
+          {label}
+        </span>
+      </button>
+    </div>
+  );
 }
 
 export interface PanelMessage { id: string; role: 'user' | 'ai'; text: string; extra?: ReactNode }

@@ -13,8 +13,8 @@ export class StepOutputValidationError extends Error {
 export interface StepOutputCandidateItem {
   title: string;
   body: string;
-  materialIds?: string[];
-  sourceIndexes?: number[];
+  materialIds?: string[] | undefined;
+  sourceIndexes?: number[] | undefined;
 }
 
 export interface ValidateStepOutputInput {

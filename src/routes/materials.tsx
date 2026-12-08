@@ -1,8 +1,8 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
 import { KnowledgeChat } from "@/components/workbench/KnowledgeChat";
-import { ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
+import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { Brain, FolderOpen, FolderTree, Library, Sparkles } from "lucide-react";
+import { Brain, FolderOpen, FolderTree, Library } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -52,26 +52,25 @@ function MaterialsPage() {
   const openConflicts = wb.userId ? wb.kb.conflicts.filter((c) => c.status === "open").length : 0;
   const setTab = (tab: "files" | "memory") =>
     void navigate({ to: "/materials", search: tab === "memory" ? { tab, ...(search.sop ? { sop: search.sop } : {}) } : { tab }, replace: true });
-  const edit = (m: Material) => { setDraft({ id: m.id, kind: m.kind === "client" ? "client" : "business", category: m.category, title: m.title, content: m.content, alias: m.alias, real_name: m.real_name }); window.scrollTo({ top: 0 }); };
+  const edit = (m: Material) => { setDraft({ id: m.id, kind: m.kind === "client" ? "client" : "business", category: m.category, title: m.title, content: m.content, alias: m.alias, real_name: m.real_name, expectedUpdatedAt: m.updated_at }); window.scrollTo({ top: 0 }); };
 
   // 右侧对话栏：宽屏贴顶到底挂进 AppShell 第三列（可收起），窄屏从右边滑出。导航 + 内容 + 对话，最多三列。
   const canChat = !!wb.userId && !wb.demoMode && activeTab === "files";
   return (
-    <div className="mx-auto max-w-4xl min-w-0 px-5 pb-16 pt-6 md:px-8">
+    <div className="mx-auto max-w-4xl min-w-0 px-3.5 pb-24 pt-4 sm:px-5 sm:pt-6 md:px-8">
       <MaterialTools materials={wb.materials} />
       <PageHeader icon={Library} title="知识库" hint="资料与偏好记忆统一沉淀在这里，AI 只依据你确认过的内容做事。">
-        {canChat && !chatOpen && <Button variant="outline" size="sm" data-testid="kb-chat-open" onClick={() => setChatOpen(true)}><Sparkles className="size-4" />和 AI 说</Button>}
         {wb.userId && <Button asChild variant="outline" size="sm"><Link to="/settings"><FolderOpen className="size-4" />{wb.kb.roots.length ? `本地：${wb.kb.roots.slice(0, 2).join("、")}${wb.kb.roots.length > 2 ? ` 等 ${wb.kb.roots.length} 个` : ""}` : "连接本地文件夹"}</Link></Button>}
       </PageHeader>
       <TuningCard target="knowledge" />
 
-      <div className="mt-5 inline-flex rounded-2xl border border-border bg-muted/60 p-1 text-sm" role="tablist" aria-label="知识库板块">
-        <button type="button" role="tab" aria-selected={activeTab === "memory"} onClick={() => setTab("memory")} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 font-medium transition-colors ${activeTab === "memory" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
+      <div className="mt-5 inline-flex max-w-full flex-wrap rounded-2xl border border-border bg-muted/60 p-1 text-sm" role="tablist" aria-label="知识库板块">
+        <button type="button" role="tab" aria-selected={activeTab === "memory"} onClick={() => setTab("memory")} className={`inline-flex items-center gap-2 rounded-xl px-3 py-1.5 font-medium transition-colors sm:px-4 sm:py-2 ${activeTab === "memory" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
           <Brain className="size-4 text-primary" />
           <span>记忆与偏好</span>
           {pendingCount > 0 && <span className="rounded-full bg-attention-soft px-2 py-0.5 text-xs font-medium text-attention-foreground">{pendingCount} 待确认</span>}
         </button>
-        <button type="button" role="tab" aria-selected={activeTab === "files"} onClick={() => setTab("files")} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 font-medium transition-colors ${activeTab === "files" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
+        <button type="button" role="tab" aria-selected={activeTab === "files"} onClick={() => setTab("files")} className={`inline-flex items-center gap-2 rounded-xl px-3 py-1.5 font-medium transition-colors sm:px-4 sm:py-2 ${activeTab === "files" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}>
           <FolderTree className="size-4" />
           <span>资料与目录</span>
           {openConflicts > 0 && <span className="rounded-full bg-attention-soft px-2 py-0.5 text-xs font-medium text-attention-foreground">{openConflicts} 处冲突</span>}
@@ -92,6 +91,9 @@ function MaterialsPage() {
         <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 说知识库">
           <KnowledgeChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} />
         </ChatSide>
+      )}
+      {canChat && !chatOpen && (
+        <ChatBubbleTrigger testId="kb-chat-open" label="和线索 AI 说知识库" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
       )}
     </div>
   );

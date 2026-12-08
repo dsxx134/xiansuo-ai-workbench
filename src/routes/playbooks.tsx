@@ -1,9 +1,10 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
 import { SopChat } from "@/components/workbench/SopChat";
-import { ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
+import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
+import { CascadeGroupBar, FilterSelect, GroupSectionHeader, SaveViewButton, SortControl } from "@/components/workbench/BoardToolbar";
 import { createFileRoute } from "@tanstack/react-router";
-import { ArrowDownUp, BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, Sparkles, Table2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, Search, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "@/components/workbench/bits";
 import { useServerFn } from "@tanstack/react-start";
 import { useMutation } from "@tanstack/react-query";
@@ -12,7 +13,13 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
 import { aiStream } from "@/lib/ai-stream";
+import {
+  BOARD_MODE_LABEL, DEFAULT_SOP_VIEW_RULE, NO_SKILL_FILTER, SOP_GROUP_DIMS, SOP_GROUP_LABEL, SOP_SORT_KEYS, SOP_SORT_LABEL,
+  countSopFilters, filterSops, flattenBoardGroups, getSopViewRule, groupSopsNested, setSopViewRule, sortSops,
+  type BoardMode, type SingleSopViewRule, type SopFilter, type SopGroupDim, type SopRowMeta, type SopSortKey, type SopUsageFilter,
+} from "@/lib/board-filters";
 import { BUILTIN_PLAYBOOKS, type BuiltinPlaybook } from "@/lib/builtin-playbooks";
+import { skillRefKey, skillRefSchema } from "@/lib/skills";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { SopEditor } from "@/components/workbench/SopEditor";
 import { ReferenceDraftGrid, SopGalleryGrid, SopTableView } from "@/components/workbench/SopGallery";
@@ -42,6 +49,17 @@ const STAGES = [
 const newStep = (): WorkflowStep => ({ id: crypto.randomUUID(), title: "新的一步", detail: "", kind: "work", requiresConfirmation: true, pauseOnQuestion: false, needs: [], output: "文档", ask: "", outputName: "", outputPath: "" });
 const copySteps = (steps: WorkflowStep[]) => steps.map((s) => ({ ...s, id: crypto.randomUUID() }));
 
+function normalizeSopFilter(f: SopFilter): SopFilter {
+  const out: SopFilter = {};
+  if (f.q?.trim()) out.q = f.q.trim();
+  if (f.status && f.status !== "all") out.status = f.status;
+  if (f.usage && f.usage !== "all") out.usage = f.usage;
+  if (f.skill) out.skill = f.skill;
+  if (f.onlyTunable) out.onlyTunable = true;
+  if (f.onlyFixable) out.onlyFixable = true;
+  return out;
+}
+
 function PlaybooksPage() {
   const wb = useWorkbench();
   const fn = useServerFn(changePlaybook);
@@ -53,9 +71,36 @@ function PlaybooksPage() {
   const [note, setNote] = useState("");
   const [flow, setFlow] = useState("");
   const [drafting, setDrafting] = useState("");
-  const [view, setView] = useState<"gallery" | "table">("gallery");
-  const [filter, setFilter] = useState<"all" | "fixed" | "trial">("all");
-  const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
+  const savedPref = wb.kb.viewPrefs?.playbooks;
+  const [view, setView] = useState<BoardMode>("gallery");
+  const savedRule = getSopViewRule(savedPref, view);
+  const [groupDims, setGroupDims] = useState<SopGroupDim[]>(() => savedRule?.by ?? []);
+  const [groupDesc, setGroupDesc] = useState<SopGroupDim[]>(() => savedRule?.desc ?? []);
+  const [sortKey, setSortKey] = useState<SopSortKey>(() => savedRule?.sortKey ?? "smart");
+  const [sortDesc, setSortDesc] = useState(() => savedRule?.sortDesc ?? false);
+  const [filter, setFilter] = useState<SopFilter>(() => savedRule?.filter ?? {});
+  const [showFilters, setShowFilters] = useState(() => countSopFilters(savedRule?.filter ?? {}) > 0);
+  const [savingPref, setSavingPref] = useState(false);
+  const hydratedViewsRef = useRef<Set<BoardMode>>(new Set(savedPref ? [view] : []));
+  const applySopRule = (rule: SingleSopViewRule | null) => {
+    const r = rule ?? DEFAULT_SOP_VIEW_RULE;
+    setGroupDims(r.by);
+    setGroupDesc(r.desc);
+    setSortKey(r.sortKey);
+    setSortDesc(r.sortDesc);
+    setFilter(r.filter ?? {});
+    setShowFilters(countSopFilters(r.filter ?? {}) > 0);
+  };
+  useEffect(() => {
+    if (savedPref === undefined || hydratedViewsRef.current.has(view)) return;
+    hydratedViewsRef.current.add(view);
+    if (savedRule) applySopRule(savedRule);
+  }, [savedPref, savedRule, view]);
+  const switchView = (nextView: BoardMode) => {
+    setView(nextView);
+    if (savedPref !== undefined) hydratedViewsRef.current.add(nextView);
+    applySopRule(getSopViewRule(savedPref, nextView));
+  };
   const [showCreateBox, setShowCreateBox] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState<boolean | null>(null);
   const [chatOpen, setChatOpen] = useChatOpen(true);
@@ -113,10 +158,77 @@ function PlaybooksPage() {
   const activePlaybook = editing && editing !== "new" ? (wb.playbooks.find((x) => x.id === editing) ?? null) : null;
   const activeRuns = activePlaybook ? cleanRuns(states, activePlaybook.id, activePlaybook.current_version) : 0;
   const activeVersions = activePlaybook ? wb.versions.filter((v) => v.playbook_id === activePlaybook.id) : [];
-  const visiblePlaybooks = wb.playbooks
-    .filter((p) => filter === "all" || (filter === "fixed" ? p.status === "fixed" : p.status !== "fixed"))
-    .slice()
-    .sort((a, b) => sortBy === "title" ? a.title.localeCompare(b.title, "zh") : b.created_at.localeCompare(a.created_at));
+  const pbById = new Map(wb.playbooks.map((p) => [p.id, p]));
+  const sopMetaList: SopRowMeta[] = useMemo(() => wb.playbooks.map((p) => {
+    const list = stepsOf(p.id, p.current_version);
+    const verUpdated = wb.versions.find((v) => v.playbook_id === p.id && v.version === p.current_version)?.created_at;
+    const relatedTasks = states.filter((s) => s.playbookId === p.id);
+    const runs = cleanRuns(states, p.id, p.current_version);
+    const activeTasks = relatedTasks.filter((s) => s.status !== "done").length;
+    const pendingTuning = wb.memories.filter((m) => m.status === "pending" && m.target === "sop" && (m.playbook_id === p.id || m.target_ref === p.id || m.playbook_title === p.title)).length;
+    const skillKeys: string[] = [];
+    const skillNames: string[] = [];
+    for (const st of list) {
+      const ref = skillRefSchema.safeParse(st.skill);
+      if (!ref.success) continue;
+      skillKeys.push(skillRefKey(ref.data));
+      if (ref.data.name) skillNames.push(ref.data.name);
+    }
+    return {
+      id: p.id,
+      title: p.title,
+      purpose: p.purpose,
+      status: p.status === "fixed" ? "fixed" : "trial",
+      currentVersion: p.current_version,
+      updatedAt: verUpdated || p.created_at,
+      stepCount: list.length,
+      runs,
+      activeTasks,
+      totalTasks: relatedTasks.length,
+      pendingTuning,
+      skillKeys: [...new Set(skillKeys)],
+      skillNames: [...new Set(skillNames)],
+    };
+  }), [wb.playbooks, wb.versions, wb.memories, states]);
+  const allSkillNames = useMemo(
+    () => [...new Set(sopMetaList.flatMap((x) => x.skillNames))].sort((a, b) => a.localeCompare(b, "zh")),
+    [sopMetaList],
+  );
+  const filterCount = countSopFilters(filter);
+  const filteredMeta = sortSops(filterSops(sopMetaList, filter), sortKey, sortDesc);
+  const visiblePlaybooks = filteredMeta.map((m) => pbById.get(m.id)).filter((p): p is NonNullable<typeof p> => !!p);
+  const groupedSections = groupDims.length > 0
+    ? flattenBoardGroups(groupSopsNested(filteredMeta, groupDims, groupDesc)).map((g) => ({
+        key: g.key,
+        path: g.path,
+        playbooks: g.items.map((m) => pbById.get(m.id)).filter((p): p is NonNullable<typeof p> => !!p),
+      }))
+    : null;
+  const currentRule: SingleSopViewRule = {
+    by: groupDims,
+    desc: groupDesc.filter((d) => groupDims.includes(d)),
+    sortKey,
+    sortDesc,
+    filter: normalizeSopFilter(filter),
+  };
+  const normalizedSaved: SingleSopViewRule | null = savedRule
+    ? { ...savedRule, desc: savedRule.desc.filter((d) => savedRule.by.includes(d)), filter: normalizeSopFilter(savedRule.filter ?? {}) }
+    : null;
+  const prefDirty = !normalizedSaved || JSON.stringify(currentRule) !== JSON.stringify(normalizedSaved);
+  const handleSaveView = async () => {
+    setSavingPref(true);
+    const nextPref = setSopViewRule(savedPref, view, currentRule);
+    const ok = await wb.saveViewPref("playbooks", nextPref);
+    setSavingPref(false);
+    if (ok) toast.success(`已保存业务 SOP「${BOARD_MODE_LABEL[view]}」规则（不影响其他视图）`);
+  };
+  const handleResetView = async () => {
+    setSavingPref(true);
+    const nextPref = setSopViewRule(savedPref, view, null);
+    const ok = await wb.saveViewPref("playbooks", nextPref);
+    setSavingPref(false);
+    if (ok) toast.success(`已清除业务 SOP「${BOARD_MODE_LABEL[view]}」的保存规则`);
+  };
   const showDrafts = draftsOpen ?? wb.playbooks.length === 0;
 
   const rollbackVersion = async (version: number, oldSteps: WorkflowStep[]) => {
@@ -159,15 +271,16 @@ function PlaybooksPage() {
             <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} initialPlaybookId={activePlaybook?.id ?? null} />
           </ChatSide>
         )}
+        {wb.userId && !chatOpen && (
+          <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
+        )}
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-5 pb-12 pt-5 md:px-8">
-      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。">
-        {wb.userId && !chatOpen && <Button variant="outline" size="sm" data-testid="sop-chat-open" onClick={() => setChatOpen(true)}><Sparkles className="size-4" />和 AI 商量 SOP</Button>}
-      </PageHeader>
+    <div className="mx-auto max-w-5xl px-3.5 pb-24 pt-4 sm:px-5 sm:pt-5 md:px-8">
+      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。" />
       <ol className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" aria-label="一套 SOP 是怎么定下来的">
         {STAGES.map(([name, text, Icon], i) => (
           <li key={name} title={text} className="inline-flex cursor-help items-center gap-1">
@@ -180,35 +293,149 @@ function PlaybooksPage() {
       {wb.userId && <TuningCard target="sop" />}
       {!wb.userId && <p className="mt-4 text-sm"><button type="button" onClick={() => wb.askLogin("登录后可以保存自己的 SOP 和版本")} className="text-primary hover:underline">登录</button>后可以保存自己的 SOP 和版本。</p>}
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5 border-b border-border pb-3">
-        <div className="flex items-center gap-1 rounded-xl border border-border bg-muted/50 p-1 text-xs" role="tablist" aria-label="视图切换">
-          <button type="button" role="tab" aria-selected={view === "gallery"} onClick={() => setView("gallery")} className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition-colors ${view === "gallery" ? "bg-card text-primary shadow-xs" : "text-muted-foreground hover:text-foreground"}`}><LayoutGrid className="size-3.5" />画册</button>
-          <button type="button" role="tab" aria-selected={view === "table"} onClick={() => setView("table")} className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition-colors ${view === "table" ? "bg-card text-primary shadow-xs" : "text-muted-foreground hover:text-foreground"}`}><Table2 className="size-3.5" />表格</button>
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+        <div className="inline-flex rounded-xl border border-border bg-card p-0.5 text-sm" role="tablist" aria-label="视图切换" data-testid="sop-view-switch">
+          <button type="button" role="tab" aria-selected={view === "gallery"} onClick={() => switchView("gallery")} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${view === "gallery" ? "bg-primary-soft text-primary" : "text-muted-foreground hover:text-foreground"}`}><LayoutGrid className="size-3.5" />画册</button>
+          <button type="button" role="tab" aria-selected={view === "table"} onClick={() => switchView("table")} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${view === "table" ? "bg-primary-soft text-primary" : "text-muted-foreground hover:text-foreground"}`}><Table2 className="size-3.5" />表格</button>
         </div>
-        {wb.playbooks.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <div className="inline-flex rounded-lg border border-border bg-card p-0.5" role="group" aria-label="按状态筛选">
-              {([["all", "全部"], ["fixed", "已固化"], ["trial", "试跑中"]] as const).map(([k, label]) => (
-                <button key={k} type="button" onClick={() => setFilter(k)} className={`rounded-md px-2.5 py-1 transition-colors ${filter === k ? "bg-primary-soft font-medium text-primary" : "text-muted-foreground hover:text-foreground"}`}>{label}</button>
-              ))}
-            </div>
-            <button type="button" onClick={() => setSortBy((s) => s === "recent" ? "title" : "recent")} className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1.5 text-muted-foreground hover:text-foreground">
-              <ArrowDownUp className="size-3.5" />{sortBy === "recent" ? "最近更新" : "按名称"}
-            </button>
-          </div>
-        )}
-        {wb.userId && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="sm"><Plus className="size-4" />新建 SOP<ChevronDown className="size-3.5 opacity-75" /></Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => setShowCreateBox(true)}><Sparkles className="size-4 text-primary" />粘贴做法，AI 拆步骤</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => openNew("", [newStep()], "")}><PenLine className="size-4" />自己从头写</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {wb.playbooks.length > 0 && (
+            <>
+              <SortControl
+                value={sortKey}
+                options={SOP_SORT_KEYS}
+                labels={SOP_SORT_LABEL}
+                desc={sortDesc}
+                onChangeKey={setSortKey}
+                onToggleDesc={() => setSortDesc((v) => !v)}
+              />
+              <button
+                type="button"
+                aria-pressed={filter.status === "fixed"}
+                onClick={() => setFilter((f) => ({ ...f, status: f.status === "fixed" ? "all" : "fixed" }))}
+                className={`h-8 rounded-xl border px-2.5 transition-colors ${filter.status === "fixed" ? "border-primary bg-primary-soft font-medium text-primary" : "border-border bg-card text-muted-foreground hover:text-foreground"}`}
+              >
+                仅已固化
+              </button>
+              <button
+                type="button"
+                aria-expanded={showFilters}
+                data-testid="sop-filter-toggle"
+                onClick={() => setShowFilters((v) => !v)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 transition-colors ${showFilters || filterCount > 0 ? "border-primary bg-primary-soft font-medium text-primary" : "border-border bg-card text-muted-foreground hover:text-foreground"}`}
+              >
+                <SlidersHorizontal className="size-3.5" />
+                <span>筛选{filterCount > 0 ? ` · ${filterCount}` : ""}</span>
+              </button>
+              <SaveViewButton
+                hasSaved={!!normalizedSaved}
+                dirty={prefDirty}
+                saving={savingPref}
+                viewLabel={BOARD_MODE_LABEL[view]}
+                testId="playbooks-save-view"
+                onSave={() => void handleSaveView()}
+                onReset={() => void handleResetView()}
+              />
+            </>
+          )}
+          {wb.userId && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" className="h-8 rounded-xl"><Plus className="size-4" />新建 SOP<ChevronDown className="size-3.5 opacity-75" /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setShowCreateBox(true)}><Sparkles className="size-4 text-primary" />粘贴做法，AI 拆步骤</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => openNew("", [newStep()], "")}><PenLine className="size-4" />自己从头写</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
       </div>
+
+      {wb.playbooks.length > 0 && showFilters && (
+        <section aria-label="业务 SOP 筛选条件" data-testid="sop-filter-panel" className="mt-3 space-y-2.5 rounded-2xl border border-border bg-card/80 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="relative w-full min-w-0 sm:min-w-48 sm:flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+              <input
+                aria-label="搜索 SOP"
+                value={filter.q ?? ""}
+                onChange={(e) => setFilter((f) => ({ ...f, q: e.target.value }))}
+                placeholder="搜 SOP 名称、适用情况或所引 Skill…"
+                className="h-8 w-full rounded-xl border border-input bg-background pl-8 pr-2.5 text-xs outline-none focus:border-primary"
+              />
+            </label>
+            <button
+              type="button"
+              aria-pressed={!!filter.onlyTunable}
+              onClick={() => setFilter((f) => ({ ...f, onlyTunable: !f.onlyTunable }))}
+              className={`h-8 rounded-xl border px-2.5 transition-colors ${filter.onlyTunable ? "border-primary bg-primary-soft font-medium text-primary" : "border-border bg-background text-muted-foreground hover:text-foreground"}`}
+            >
+              仅看有待调优
+            </button>
+            <button
+              type="button"
+              aria-pressed={!!filter.onlyFixable}
+              onClick={() => setFilter((f) => ({ ...f, onlyFixable: !f.onlyFixable }))}
+              className={`h-8 rounded-xl border px-2.5 transition-colors ${filter.onlyFixable ? "border-primary bg-primary-soft font-medium text-primary" : "border-border bg-background text-muted-foreground hover:text-foreground"}`}
+            >
+              仅看可固化
+            </button>
+            {filterCount > 0 && (
+              <button type="button" onClick={() => setFilter({})} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1" role="group" aria-label="按 SOP 状态筛选">
+              <span className="mr-0.5 text-muted-foreground">状态：</span>
+              {([["all", "全部"], ["fixed", "已固化"], ["trial", "试跑中"]] as const).map(([k, label]) => {
+                const on = (filter.status ?? "all") === k;
+                return (
+                  <button key={k} type="button" aria-pressed={on} onClick={() => setFilter((f) => ({ ...f, status: k }))} className={`rounded-full border px-2.5 py-1 transition-colors ${on ? "border-primary bg-primary-soft font-medium text-primary" : "border-border bg-background text-muted-foreground hover:text-foreground"}`}>
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <FilterSelect
+              ariaLabel="按使用情况筛选"
+              value={filter.usage ?? "all"}
+              onValueChange={(v) => setFilter((f) => ({ ...f, usage: v as SopUsageFilter }))}
+              options={[
+                { value: "all", label: "使用情况：全部" },
+                { value: "active", label: "有任务正在用" },
+                { value: "ran", label: "完整跑完过" },
+                { value: "unused", label: "暂未使用" },
+              ]}
+            />
+            <FilterSelect
+              ariaLabel="按关联 Skill 筛选"
+              value={filter.skill ?? ""}
+              onValueChange={(v) => setFilter((f) => ({ ...f, skill: v }))}
+              className="max-w-56"
+              options={[
+                { value: "", label: "关联 Skill：全部" },
+                ...allSkillNames.map((n) => ({ value: n, label: n })),
+                { value: NO_SKILL_FILTER, label: "未引用 Skill" },
+              ]}
+            />
+          </div>
+        </section>
+      )}
+
+      {wb.playbooks.length > 0 && (
+        <div className="mt-3">
+          <CascadeGroupBar
+            dims={groupDims}
+            allDims={SOP_GROUP_DIMS}
+            desc={groupDesc}
+            labels={SOP_GROUP_LABEL}
+            onChangeDims={setGroupDims}
+            onChangeDesc={setGroupDesc}
+            right={<span className="text-xs text-muted-foreground">已固化 {wb.playbooks.filter((p) => p.status === "fixed").length} · 试跑中 {wb.playbooks.filter((p) => p.status !== "fixed").length}</span>}
+          />
+        </div>
+      )}
 
       {wb.userId && showCreateBox && (
         <section className="mt-3 rounded-2xl border border-primary/40 bg-card p-4">
@@ -231,10 +458,30 @@ function PlaybooksPage() {
         {wb.playbooks.length > 0 && <span className="text-xs text-muted-foreground">点击任意画册卡片展开编辑</span>}
       </div>
       {visiblePlaybooks.length === 0 ? (
-        <div className="mt-3 rounded-2xl border border-dashed border-border bg-card/60 p-5 text-sm text-muted-foreground">
+        <div className="mt-3 flex flex-col items-center rounded-2xl border border-dashed border-border bg-card/60 p-6 text-center text-sm text-muted-foreground">
           {wb.playbooks.length === 0
-            ? "你还没有保存过自己的 SOP。可以在上面的对话框让 AI 帮你起草一套，或者点下方任意参考草稿卡片复制来审定。"
-            : "当前筛选条件下没有 SOP。"}
+            ? "你还没有保存过自己的 SOP。可以在右下角的线索 AI 气泡里让 AI 帮你起草一套，或者点下方任意参考草稿卡片复制来审定。"
+            : (
+              <>
+                <p>当前筛选条件下没有 SOP。</p>
+                {filterCount > 0 && (
+                  <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => setFilter({})}>清空筛选看全部</Button>
+                )}
+              </>
+            )}
+        </div>
+      ) : groupedSections ? (
+        <div className="mt-4 space-y-6">
+          {groupedSections.map((sec) => (
+            <section key={sec.key} aria-label={sec.path.join(" · ")}>
+              <GroupSectionHeader path={sec.path} count={sec.playbooks.length} />
+              {view === "gallery" ? (
+                <SopGalleryGrid playbooks={sec.playbooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
+              ) : (
+                <SopTableView playbooks={sec.playbooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
+              )}
+            </section>
+          ))}
         </div>
       ) : view === "gallery" ? (
         <SopGalleryGrid playbooks={visiblePlaybooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
@@ -262,6 +509,9 @@ function PlaybooksPage() {
         <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
           <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} />
         </ChatSide>
+      )}
+      {wb.userId && !chatOpen && (
+        <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
       )}
     </div>
   );

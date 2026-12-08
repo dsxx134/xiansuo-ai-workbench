@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { PlaceholderText } from "./DocArea";
 import { SupplementComposer } from "./SupplementComposer";
 import { plainText } from "@/lib/doc-text";
-import { HUMAN_TEXT, splitDeliverable, type HumanKind } from "@/lib/human-step";
+import { HUMAN_TEXT, partitionDeliverableNotes, splitDeliverable, type HumanKind } from "@/lib/human-step";
 import { ItemImages } from "./ItemImages";
 import type { ImageRef, StepOutput } from "@/lib/workbench-engine";
 import { useWorkbench } from "@/lib/workbench-store";
@@ -34,6 +34,10 @@ export function HumanStepView({ kind, decisionId, option, output, from }: { kind
         <ul className="mt-3 space-y-4">
           {items.map((it) => {
             const { text, notes } = splitDeliverable(wb.mask(it.body));
+            const { visible, folded } = partitionDeliverableNotes(notes);
+            const foldSummary = folded.length === 1
+              ? `查看${folded[0]!.label}`
+              : `查看 ${folded.map((n) => n.label).join(" · ")}（${folded.length} 项）`;
             return (
               <li key={it.id} className="rounded-2xl border border-border bg-card p-5" data-testid="deliverable-card">
                 <div className="flex items-start justify-between gap-3">
@@ -42,13 +46,23 @@ export function HumanStepView({ kind, decisionId, option, output, from }: { kind
                 </div>
                 <p className="mt-3 whitespace-pre-wrap text-base leading-relaxed" data-testid="deliverable-text"><PlaceholderText text={text} /></p>
                 {it.item && output && <ItemImages stepId={output.stepId} itemId={it.id} title={wb.mask(it.title)} images={it.images} ask={it.ask} />}
-                {notes.filter((n) => !n.long).map((n) => <p key={n.label} className="mt-3 whitespace-pre-wrap rounded-lg bg-muted px-3 py-2 text-sm leading-relaxed"><span className="font-medium">{n.label}：</span>{n.text}</p>)}
-                {notes.filter((n) => n.long).map((n) => (
-                  <details key={n.label} className="mt-3 text-xs text-muted-foreground">
-                    <summary className="cursor-pointer">{n.label}</summary>
-                    <p className="mt-1.5 whitespace-pre-wrap leading-relaxed"><PlaceholderText text={n.text} /></p>
+                {visible.length > 0 && (
+                  <div className="mt-3 space-y-1.5 rounded-xl bg-muted/55 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground" data-testid="deliverable-visible-notes">
+                    {visible.map((n) => (
+                      <p key={n.label} className="whitespace-pre-wrap"><span className="font-medium text-foreground/85">{n.label}：</span>{n.text}</p>
+                    ))}
+                  </div>
+                )}
+                {folded.length > 0 && (
+                  <details className="mt-2.5 text-xs text-muted-foreground" data-testid="deliverable-folded-notes">
+                    <summary className="cursor-pointer select-none py-0.5 transition-colors hover:text-foreground">{foldSummary}</summary>
+                    <div className="mt-1.5 space-y-1.5 rounded-xl border border-border/60 bg-muted/35 px-3 py-2.5 leading-relaxed">
+                      {folded.map((n) => (
+                        <p key={n.label} className="whitespace-pre-wrap"><span className="font-medium text-foreground/80">{n.label}：</span><PlaceholderText text={n.text} /></p>
+                      ))}
+                    </div>
                   </details>
-                ))}
+                )}
               </li>
             );
           })}

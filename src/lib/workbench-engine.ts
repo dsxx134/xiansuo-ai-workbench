@@ -170,7 +170,7 @@ export const userActionSchema = z.discriminatedUnion('type', [
   // 开始之后随时补充资料、图片或说明。
   z.object({ type: z.literal('attach'), ids: z.array(z.string().uuid()).max(100), note: z.string().max(2000).default(''), images: imagesOpt }),
   z.object({ type: z.literal('supplement'), value: z.string().max(5000).default(''), materialIds: materialIdsOpt, images: imagesOpt }),
-  z.object({ type: z.literal('start') }), z.object({ type: z.literal('tick') }), z.object({ type: z.literal('pause') }), z.object({ type: z.literal('resume') }),
+  z.object({ type: z.literal('start'), note: z.string().max(2000).optional(), materialIds: materialIdsOpt, images: imagesOpt }), z.object({ type: z.literal('tick') }), z.object({ type: z.literal('pause') }), z.object({ type: z.literal('resume') }),
   z.object({ type: z.literal('resolve'), id: z.string(), option: z.string(), note: z.string().max(2000).optional(), materialIds: materialIdsOpt, images: imagesOpt }),
   z.object({ type: z.literal('edit'), stepId: z.string(), content: z.string().max(60000) }),
   // 只改成果里的某一个对象，或单独标记它看过了。
@@ -350,11 +350,57 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       // 只有 AI 正在处理的那一次才会失败；没有在处理时不接受，免得给已完成或没开始的事记上错误。
       if (s.working === null) throw new Error('现在没有正在处理的内容');
       return record({ ...s, working: null, error: action.message, paused: s.status === 'running' ? true : s.paused }, `没有完成：${action.message}`);
-    case 'start':
+    case 'start': {
       if (s.status !== 'confirming' || !s.understanding.ready || !s.steps.length || (s.understanding.question && !s.answer)) throw new Error('请先回答问题并确认理解');
       // 先定 SOP，再产出：真实的事必须引用一套你自己的 SOP，且步骤的改动已经存回去。
       if (!s.sample && (!s.playbookId || s.sopDirty)) throw new Error('先把这几步定成你的 SOP，再开始做');
-      return record({ ...s, status: 'running', paused: false }, s.sample ? '你确认了任务，开始示例演示' : '你确认了理解，AI 开始做');
+      const note = action.note?.trim() ?? '';
+      const added = (action.materialIds ?? []).filter((x) => !s.materialIds.includes(x));
+      const imgs = (action.images ?? []).filter((im) => !s.images.some((x) => x.dataUrl === im.dataUrl));
+      if (s.materialIds.length + added.length > 100) throw new Error('一件事最多用 100 份资料');
+      const hasPrefill = !!note || added.length > 0 || imgs.length > 0 || (action.materialIds?.length ?? 0) > 0;
+      const nextMaterialIds = [...s.materialIds, ...added];
+      const nextImages = imgs.length ? [...s.images, ...imgs].slice(-6) : s.images;
+      const extraLine = note || [added.length ? `补充了 ${added.length} 份资料` : '', imgs.length ? `附上了 ${imgs.length} 张图` : ''].filter(Boolean).join('，');
+      const nextSupplements = extraLine ? [...s.supplements, extraLine] : s.supplements;
+      let nextSteps = s.steps;
+      let nextStepMaterials = s.stepMaterials;
+      let nextDecisions = s.decisions;
+      const first = s.steps[0];
+      if (hasPrefill && first && first.status === 'todo' && !isRisky(first.kind) && first.ask.trim()) {
+        nextSteps = s.steps.map((x, idx) => (idx === 0 ? { ...x, status: 'doing' as const } : x));
+        if (action.materialIds?.length) {
+          const merged = [...new Set([...(s.stepMaterials[first.id] ?? []), ...action.materialIds])];
+          nextStepMaterials = { ...s.stepMaterials, [first.id]: merged };
+        }
+        nextDecisions = [
+          ...s.decisions,
+          {
+            id: `input-${first.id}`,
+            kind: 'input',
+            title: `开始「${first.title}」前，需要你补充`,
+            context: first.ask.trim(),
+            options: [{ id: 'provided', label: '补充好了，开始做' }],
+            resolved: 'provided',
+            ...(extraLine ? { note: extraLine } : {}),
+          },
+        ];
+      }
+      return record(
+        {
+          ...s,
+          status: 'running',
+          paused: false,
+          materialIds: nextMaterialIds,
+          images: nextImages,
+          supplements: nextSupplements,
+          steps: nextSteps,
+          stepMaterials: nextStepMaterials,
+          decisions: nextDecisions,
+        },
+        s.sample ? '你确认了任务，开始示例演示' : hasPrefill && first?.ask.trim() ? `你已补充第 1 步「${first.title}」所需内容，AI 开始做` : '你确认了理解，AI 开始做',
+      );
+    }
     case 'pause':
     case 'resume':
       if (s.status !== 'running') throw new Error('当前不能继续执行');

@@ -14,7 +14,7 @@ import { HORIZONS, PRIORITIES, STAGE_LABEL, UNGROUPED, cleanProject, settleTaskP
 import { MATERIAL_KINDS, MAX_MORE_QUESTIONS, MAX_STEP_QUESTIONS, OUTPUT_KINDS, applyAction, imageRefSchema, needsUnderstanding, normalizeSteps, pendingWork, resultsFor, scopeSupplements, stepSchema, upgradeState, type TaskAction, type TaskState, type UnderstoodPayload, type WorkflowStep } from './workbench-engine';
 import { validateAndBuildStepOutput } from './step-output-validator';
 import { kbShape } from './settings-shape';
-import { TARGET_LABEL, TUNE_ITEM_LIMIT, TUNE_TARGETS, fallbackItem, recordUse, settleTarget, tuneItemSchema, tuneOutputSchema } from './tuning';
+import { TARGET_LABEL, TUNE_ITEM_LIMIT, TUNE_TARGETS, fallbackItem, isNewSopRef, recordUse, settleTarget, tuneItemSchema, tuneOutputSchema } from './tuning';
 import { KIND_LABEL as REMARK_KIND_LABEL, threadsOfTask } from './remark-graph';
 import { isSavedSkill, truncateSkill, type ExternalCall } from './skills';
 import { serverAuthMode } from './hosting';
@@ -962,8 +962,8 @@ const tuneJson = {
   required: ['kind', 'reply', 'items'], additionalProperties: false,
 };
 const TUNE_RULES = `去向怎么判断（target）：
-- sop：这套做法本身要改——某一步该先问清什么、多一步少一步、某一步的固定要求或验收标准。step_title 填要改的那一步的名称。
-- skill：某个 Skill 的写法说明要改（写作方法、结构公式、范例怎么取）。ref_name 填 Skill 名称，只能从“已有的Skill”里选；没有合适的就不要选 skill。
+- sop：做法流程要改，或需要沉淀一套新流程。先智能判断「基于已有 SOP 调优」还是「新建为增量 SOP」：若属于当前 SOP 或「我的全部SOP」中某套已有 SOP 的步骤、提问或验收标准微调，ref_name 填该已有 SOP 的准确名称、step_title 填要改的步骤名；若属于独立新业务场景或全新流程、硬塞进旧 SOP 会混杂，ref_name 填 new:<建议的新SOP名称>，並在 rationale 写明为何适合单建增量 SOP。
+- skill：方法论/写作规范/结构公式/核对框架要调或要新建。先智能判断「基于已有 Skill 调优」还是「新建为增量 Skill」：若属于「已有的Skill」的细化补充，ref_name 填该已有 Skill 的准确名称；若是独立的新方法论/风格规范/核对清单、放进已有 Skill 会串味，ref_name 填 new:<建议的新Skill名称>，并在 rationale 写明为何值得单建增量 Skill。
 - knowledge：是一条以后要反复查的事实或资料（产品信息、客户情况、口径、案例），不是写法。ref_name 填建议放进知识库的哪个分类，尽量用“知识库分类”里已有的。
 - preference：老板个人的表达习惯（语气、用词、长度、开头结尾），换哪套 SOP 都适用。
 rule 写成下次可以直接照做的一句话，用老板的口吻，不写“更自然”“提高质量”这类空话。said 填老板的原话（没有原话就留空）。category 从 ${MEMORY_CATEGORIES.join('、')} 里选。rationale 一句话说明依据。
@@ -1041,19 +1041,40 @@ export async function tuneResponse(request: Request): Promise<Response> {
       const state = upgradeState(taskRes.data.state);
       if (state.sample) throw new Error('示例任务不做调优');
       await (await import('./remarks.server')).ensureBackfilled(c.db, c.userId, { id: taskRes.data.id, created_at: taskRes.data.created_at }, state);
-      const [pbRes, verRes, memRes, skillRes, matRes] = await Promise.all([
+      const [pbRes, verRes, memRes, skillRes, matRes, allPbsRes] = await Promise.all([
         state.playbookId ? c.db.from('workbench_playbooks').select('id,title,current_version').eq('id', state.playbookId).maybeSingle() : Promise.resolve({ data: null, error: null }),
         state.playbookId ? c.db.from('workbench_versions').select('playbook_id,version,steps').eq('playbook_id', state.playbookId).order('version', { ascending: false }).limit(20) : Promise.resolve({ data: [], error: null }),
         c.db.from('workbench_memories').select('id,rule,status,playbook_id').neq('status', 'dismissed').limit(200),
         c.db.from('workbench_skills').select('id,name,description').limit(50),
         c.db.from('workbench_materials').select('category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(400),
+        c.db.from('workbench_playbooks').select('id,title,purpose').order('created_at', { ascending: false }).limit(50),
       ]);
       const playbook = pbRes.data ?? null;
+      const allPlaybooks = (allPbsRes.data ?? []).map((p) => ({ id: p.id, title: p.title, purpose: p.purpose }));
       const version = playbook ? (verRes.data ?? []).find((v) => v.version === playbook.current_version) : null;
       const steps = version ? z.array(stepSchema).catch([]).parse(version.steps) : state.steps.map(({ status: _s, ...s }) => s);
       const skills = (skillRes.data ?? []).map((s) => ({ id: s.id, name: s.name, description: s.description }));
       const categories = [...new Set((matRes.data ?? []).map((m) => m.category).filter(Boolean))].slice(0, 60);
       const existing = (memRes.data ?? []).filter((m) => m.playbook_id === null || m.playbook_id === playbook?.id);
+      const resolveRowDest = (it: z.infer<typeof tuneItemSchema>) => {
+        const where = settleTarget(it, { playbook: !!playbook, playbooks: allPlaybooks, skills });
+        if (where.target === 'sop' && isNewSopRef(where.ref)) {
+          return { target: 'sop' as const, targetRef: where.ref, playbookId: null, playbookTitle: '', stepId: '', stepTitle: '' };
+        }
+        if (where.target === 'sop' && /^[0-9a-f-]{36}$/i.test(where.ref) && where.ref !== playbook?.id) {
+          const hitPb = allPlaybooks.find((p) => p.id === where.ref);
+          return { target: 'sop' as const, targetRef: '', playbookId: hitPb?.id ?? null, playbookTitle: hitPb?.title ?? '', stepId: '', stepTitle: it.step_title.trim().slice(0, 120) };
+        }
+        const matchedStep = steps.find((x) => it.step_title && (x.title === it.step_title || x.title.includes(it.step_title) || it.step_title.includes(x.title)));
+        return {
+          target: where.target,
+          targetRef: where.target === 'sop' ? '' : where.ref,
+          playbookId: playbook?.id ?? null,
+          playbookTitle: playbook?.title ?? '',
+          stepId: matchedStep?.id ?? '',
+          stepTitle: matchedStep?.title ?? '',
+        };
+      };
 
       // 主动检查：这一步刚确认，把机主在这一步里说过、还没整理的话过一遍，看哪些值得沉淀、该去哪。没说过话就不花模型。
       if (input.mode === 'step') {
@@ -1070,6 +1091,7 @@ export async function tuneResponse(request: Request): Promise<Response> {
           user: {
             这件事: taskRes.data.title, 刚确认的这一步: state.steps.find((st) => st.id === input.stepId)?.title ?? '',
             用的SOP: playbook ? playbook.title : '没有用固定的 SOP',
+            我的全部SOP: allPlaybooks.map((p) => ({ 名称: p.title, 用途: p.purpose.slice(0, 100) })),
             SOP步骤: steps.map((st, i) => ({ 序号: i + 1, 名称: st.title, 要求: st.detail.slice(0, 300) })),
             已有的Skill: skills.map((s) => ({ 名称: s.name, 说明: s.description.slice(0, 120) })),
             知识库分类: categories,
@@ -1087,14 +1109,13 @@ export async function tuneResponse(request: Request): Promise<Response> {
           const src = sources[0];
           if (!rule || !key || seen.has(key) || !src) continue;
           seen.add(key); sources.forEach((x) => used.add(x.id));
-          const where = settleTarget(it, { playbook: !!playbook, skills });
-          const st = steps.find((x) => it.step_title && (x.title === it.step_title || x.title.includes(it.step_title) || it.step_title.includes(x.title)));
+          const dest = resolveRowDest(it);
           rows.push({
-            owner_id: c.userId, playbook_id: playbook?.id ?? null, playbook_title: playbook?.title ?? '',
-            step_id: st?.id ?? '', step_title: st?.title ?? '', category: normalizeCategory(it.category), rule,
+            owner_id: c.userId, playbook_id: dest.playbookId, playbook_title: dest.playbookTitle,
+            step_id: dest.stepId, step_title: dest.stepTitle, category: normalizeCategory(it.category), rule,
             rationale: it.rationale.trim().slice(0, 600), status: 'pending', enabled: true,
             source: 'task_step', evidence_count: sources.length, evidence: json([]), window_days: 7,
-            target: where.target, target_ref: where.ref, task_id: input.taskId, remark_id: src.id,
+            target: dest.target, target_ref: dest.targetRef, task_id: input.taskId, remark_id: src.id,
             said: sources.map((x) => (x.asked ? `问：${x.asked}\n答：${x.said}` : x.said)).join('\n').slice(0, 2000),
             created_at: now, updated_at: now,
           });
@@ -1123,13 +1144,11 @@ export async function tuneResponse(request: Request): Promise<Response> {
       send('status', { message: input.mode === 'say' ? '正在想这句话该记到哪、需不需要帮你操作这一页…' : '正在从你的修改和补充里找可以沉淀的…' });
       let sayCited: { 标题: string; 内容: string }[] = [];
       let sayHistory: { 谁: string; 内容: string }[] = [];
-      let sayOwnSops: string[] = [];
       if (input.mode === 'say') {
-        const [citedRes, chatRes, stRes, allPbs] = await Promise.all([
+        const [citedRes, chatRes, stRes] = await Promise.all([
           input.materialIds.length ? c.db.from('workbench_materials').select('title,content').is('deleted_at' as never, null).in('id', input.materialIds) : Promise.resolve({ data: [], error: null }),
           c.db.from('workbench_chat_messages').select('id,role,content').eq('task_id', input.taskId).order('created_at', { ascending: false }).limit(40),
           c.db.from('workbench_settings').select('kb').maybeSingle(),
-          c.db.from('workbench_playbooks').select('title').order('created_at', { ascending: false }).limit(30),
         ]);
         let budget = 16000;
         sayCited = (citedRes.data ?? []).map((m) => { const content = m.content.slice(0, Math.min(5000, Math.max(0, budget))); budget -= content.length; return { 标题: m.title, 内容: content }; }).filter((m) => m.内容);
@@ -1139,7 +1158,6 @@ export async function tuneResponse(request: Request): Promise<Response> {
         const rawHist = chatRes.data ?? [];
         const pickedHist = input.sessionId ? (sRec ? rawHist.filter((m) => sRec.messageIds.includes(m.id)).slice(0, 10) : []) : rawHist.slice(0, 10);
         sayHistory = [...pickedHist].reverse().map((m) => ({ 谁: m.role === 'user' ? '老板' : '你', 内容: m.content.slice(0, 400) }));
-        sayOwnSops = (allPbs.data ?? []).map((p) => p.title);
       }
       const doingStep = state.steps.find((s) => s.status === 'doing');
       const doingAt = state.steps.findIndex((s) => s.status === 'doing');
@@ -1156,7 +1174,7 @@ export async function tuneResponse(request: Request): Promise<Response> {
             当前阶段: state.status === 'confirming' ? '对齐理解' : state.status === 'done' ? '已完成' : `正在处理第 ${doingAt >= 0 ? doingAt + 1 : state.steps.length} 步「${doingStep?.title ?? ''}」`,
             能否回到上一步: canBackNow,
             用的SOP: playbook ? playbook.title : '没有用固定的 SOP',
-            我的全部SOP: sayOwnSops,
+            我的全部SOP: allPlaybooks.map((p) => ({ 名称: p.title, 用途: p.purpose.slice(0, 100) })),
             SOP步骤: steps.map((st, i) => ({ 序号: i + 1, 名称: st.title, 要求: st.detail.slice(0, 300) })),
             已有的Skill: skills.map((s) => ({ 名称: s.name, 说明: s.description.slice(0, 120) })),
             知识库分类: categories,
@@ -1186,6 +1204,7 @@ export async function tuneResponse(request: Request): Promise<Response> {
           user: {
             这件事: taskRes.data.title,
             用的SOP: playbook ? playbook.title : '没有用固定的 SOP',
+            我的全部SOP: allPlaybooks.map((p) => ({ 名称: p.title, 用途: p.purpose.slice(0, 100) })),
             SOP步骤: steps.map((st, i) => ({ 序号: i + 1, 名称: st.title, 要求: st.detail.slice(0, 300) })),
             已有的Skill: skills.map((s) => ({ 名称: s.name, 说明: s.description.slice(0, 120) })),
             知识库分类: categories,
@@ -1204,14 +1223,13 @@ export async function tuneResponse(request: Request): Promise<Response> {
         const rule = it.rule.trim().slice(0, 600); const key = dedupeRuleKey(rule);
         if (!rule || !key || seen.has(key)) continue;
         seen.add(key);
-        const where = settleTarget(it, { playbook: !!playbook, skills });
-        const step = steps.find((st) => it.step_title && (st.title === it.step_title || st.title.includes(it.step_title) || it.step_title.includes(st.title)));
+        const dest = resolveRowDest(it);
         rows.push({
-          owner_id: c.userId, playbook_id: playbook?.id ?? null, playbook_title: playbook?.title ?? '',
-          step_id: step?.id ?? '', step_title: step?.title ?? '', category: normalizeCategory(it.category), rule,
+          owner_id: c.userId, playbook_id: dest.playbookId, playbook_title: dest.playbookTitle,
+          step_id: dest.stepId, step_title: dest.stepTitle, category: normalizeCategory(it.category), rule,
           rationale: it.rationale.trim().slice(0, 600), status: 'pending', enabled: true,
           source: input.mode === 'say' ? 'chat' : 'task_tune', evidence_count: 1, evidence: json([]), window_days: 7,
-          target: where.target, target_ref: where.ref, task_id: input.taskId,
+          target: dest.target, target_ref: dest.targetRef, task_id: input.taskId,
           said: (input.mode === 'say' ? input.message : it.said).trim().slice(0, 2000),
           created_at: now, updated_at: now,
         });
