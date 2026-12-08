@@ -12,6 +12,10 @@ import { copyText } from "@/lib/clipboard";
 import { MCP_PATH, PUBLIC_ORIGIN } from "@/lib/hosting";
 
 const NAME = "workbench";
+const COLLAB_PROMPT = `每次连接本工作台干活时，必须严格走完以下三步闭环：
+1. 动手前先读：查 list_skills、list_sops、list_tuning_notes 和 search_knowledge，按我已有的资料、Skill 规矩和偏好来做，不瞎猜。
+2. 出了定稿立刻存：任务步骤用 submit_step_output 交回；独立产出（文案、公告、方案、链接汇总等）立刻用 create_knowledge_file / update_knowledge_file 存进知识库对应目录。
+3. 每步有产出或收到我改稿/纠偏后，强制反问一次 WHY（“我为什么要这么写 / 为什么机主这么改？”）：先用 list_skills 和 list_tuning_notes 查重，再调用 propose_tuning_note 把可复用的规矩、写法或避坑点提议成待确认记录（target 选 skill / preference / sop / knowledge，rationale 写清 WHY，said 保留我的原话），留给我自己在工作台一键采纳固化；绝不未经确认直接覆盖我已有的 Skill 或代点确认。`;
 const TOOLS = [
   { id: "claude", label: "Claude Code", lines: (url: string) => [`claude mcp add --transport http ${NAME} ${url}`], after: "然后在 Claude Code 里输入 /mcp，选中它完成登录。" },
   { id: "codex", label: "Codex", lines: (url: string) => [`codex mcp add ${NAME} --url ${url}`, `codex mcp login ${NAME}`], after: "两条依次执行。" },
@@ -50,6 +54,16 @@ export function AgentConnectCard() {
         <Button size="sm" variant="secondary" className="absolute right-2 top-2" aria-label="复制命令" onClick={() => void copy(command, "cmd")}>{copied === "cmd" ? <Check className="size-4" /> : <Copy className="size-4" />}</Button>
       </div>
       <p className="mt-2 text-xs text-muted-foreground">{current.after} {mode === "local" ? "本机单人模式不用登录，连上就能用。" : mode === "wechat" ? "第一次连接会打开浏览器，用公众号验证码登录后点“同意连接”。" : "第一次连接会打开浏览器，登录后点同意。"}</p>
+      <div className="mt-4 border-t border-border pt-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-medium">强制协作提示词（建议粘进 Agent 全局规则）</h3>
+            <p className="text-xs text-muted-foreground">让外部 Agent 每次交完产出后主动存进知识库，并反问一次 WHY 沉淀进 Skill 或记忆偏好。</p>
+          </div>
+          <Button size="sm" variant="outline" aria-label="复制协作提示词" onClick={() => void copy(COLLAB_PROMPT, "prompt")}>{copied === "prompt" ? <Check className="size-4" /> : <Copy className="size-4" />}</Button>
+        </div>
+        <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-xl bg-muted p-3 text-xs leading-relaxed text-foreground" data-testid="agent-collab-prompt">{COLLAB_PROMPT}</pre>
+      </div>
       {mode === "wechat" && (
         <div className="mt-4 border-t border-border pt-4">
           <h3 className="text-sm font-medium">已连接的工具</h3>

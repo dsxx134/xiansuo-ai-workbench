@@ -3,7 +3,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { DocArea, PlaceholderText } from "@/components/workbench/DocArea";
 import { plainText } from "@/lib/doc-text";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
-import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
+import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, LayoutGrid, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
@@ -26,7 +26,9 @@ import { useDraft } from "@/hooks/use-draft";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { aiStream } from "@/lib/ai-stream";
 import { placeholders, type ImageRef, type OutputItem, type StepOutput } from "@/lib/workbench-engine";
-import { useWorkbench } from "@/lib/workbench-store";
+import { WorkflowStatusPicker } from "@/components/workbench/bits";
+import { stageOf } from "@/lib/task-tree";
+import { layoutOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/tasks/$id/")({
   head: () => ({
@@ -267,9 +269,23 @@ function TaskPage() {
   return (
     <div className="@container flex min-h-[calc(100vh-2.75rem)] flex-col">
     {/* 一件事：中间看产出与进度，右侧统一 AI 对话栏（含吸附层与人工处理气泡页）。全屏最多三列。 */}
-      <section data-testid="task-flow" className="mx-auto w-full max-w-4xl flex-1 px-4 py-6 md:px-8">
+      <section data-testid="task-flow" className="mx-auto w-full max-w-4xl flex-1 px-3.5 pb-24 pt-4 sm:px-4 sm:pt-6 md:px-8">
         <div className="flex flex-wrap items-center gap-2">
           <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
+          <Link to="/tasks" search={{ card: id }} className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary" data-testid="task-to-card"><LayoutGrid className="size-3.5" />任务卡</Link>
+          {(() => {
+            const row = wb.tasks.find((x) => x.id === id);
+            const curLayout = row ? layoutOf(row, wb.kb.taskMeta) : null;
+            return (
+              <WorkflowStatusPicker
+                compact
+                status={curLayout?.workflowStatus}
+                stage={stageOf(t)}
+                disabled={wb.busy || !row}
+                onChange={(ws) => { void wb.changeLayout([{ id, workflowStatus: ws }]); }}
+              />
+            );
+          })()}
           <ConfirmDelete title={`删除「${wb.mask(title)}」？`} trigger={<button type="button" title="删除这件任务" aria-label="删除这件任务" className="inline-flex items-center rounded-full border border-border bg-card p-1.5 text-muted-foreground transition-colors hover:border-destructive hover:text-destructive"><Trash2 className="size-3.5" /></button>}
             onConfirm={async () => { const ok = await wb.removeTasks([id], false); if (ok) { toast.success("已删除这件任务"); void navigate({ to: "/tasks" }); } return ok; }}>
             <p>会一起删掉：这件任务的步骤进度、过程记录和名下的 {wb.results.filter((r) => r.taskId === id).length} 份成果。删除后不能恢复。</p>
@@ -285,7 +301,7 @@ function TaskPage() {
 
         {/* 换步骤像切卡片：往前从右边滑进来，回到上一步从左边滑进来。 */}
         <div key={doing?.id ?? t.status} className={`animate-in fade-in duration-300 ${slide}`}>
-        <div id="flow-now" className="mt-6 flex scroll-mt-4 items-start justify-between gap-4">
+        <div id="flow-now" className="mt-6 flex scroll-mt-4 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="min-w-0">
             <p className="text-xs text-muted-foreground">现在</p>
             <h2 className="text-xl font-semibold tracking-tight" aria-live="polite">{headline}</h2>

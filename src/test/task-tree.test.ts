@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { UNGROUPED, flattenGroups, parseCol, parseMode, settleTaskProposal, sortRows, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
+import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, isTerminalWorkflowStatus, parseCol, parseMode, resolveWorkflowStatus, setTaskViewRule, settleTaskProposal, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
 import { PRESET_CATEGORIES, buildTree, relateFolder, withPresets } from '@/lib/knowledge';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -144,5 +144,239 @@ describe('任务清单：画册、表格和 AI 的新建/删除方案', () => {
     const got = settleTaskProposal({ task_new: ['下周直播预告，写三条朋友圈', '好', '下周直播预告，写三条朋友圈', 'b 事情一件', 'c 事情一件', 'd 事情一件'], task_delete: [2, 2, 99, 0, 1.5] }, [id(1), id(2)]);
     expect(got.create).toEqual(['下周直播预告，写三条朋友圈', 'b 事情一件', 'c 事情一件']);
     expect(got.remove).toEqual([id(2)]);
+  });
+});
+
+describe('任务清单：6 层母子级联、日期分桶与多维排序筛选', () => {
+  it('母子级联最多支持 6 层：允许挂到第 6 层，第 7 层、自挂和成环均被拒绝', () => {
+    const chain: Layout[] = Array.from({ length: 7 }, (_, i) => ({
+      id: id(i + 1),
+      project: '行动营',
+      priority: 'medium',
+      horizon: 'short',
+      ...(i > 0 && i < 5 ? { parentId: id(i) } : {}),
+    }));
+    // 当前 1->2->3->4->5 共 5 层，把 6 挂到 5 下面（第 6 层）允许
+    expect(canReparent(chain, id(6), id(5)).ok).toBe(true);
+    const six = applyChanges(chain, [{ id: id(6), parentId: id(5) }]);
+    expect(six.find((t) => t.id === id(6))?.parentId).toBe(id(5));
+    // 把 7 挂到 6 下面（第 7 层）拒绝
+    expect(canReparent(six, id(7), id(6)).ok).toBe(false);
+    // 把 带子树的 4（高度=3: 4->5->6）挂到 2（深度=2）会 2+3=5 <= 6（允许）；挂到 5 会成环（拒绝）
+    expect(canReparent(six, id(4), id(5)).ok).toBe(false);
+    expect(canReparent(six, id(4), id(4)).ok).toBe(false);
+    // 尝试非法第 7 层改动时原状保留，不丢任务
+    const rejected = applyChanges(six, [{ id: id(7), parentId: id(6) }]);
+    expect(rejected.find((t) => t.id === id(7))?.parentId).toBeUndefined();
+    expect(MAX_TASK_DEPTH).toBe(6);
+  });
+
+  it('构建母子森林与祖先路径，筛选隐藏父任务时子任务自动提升为可见根节点', () => {
+    const rows: (TreeTask & { title: string })[] = [
+      { ...task(1, 'running', '2026-12-08', { project: '直播', priority: 'high' }), title: 'Day 2 直播' },
+      { ...task(2, 'done', '2026-12-08', { project: '直播', parentId: id(1) }), title: 'PPT 制作' },
+      { ...task(3, 'decide', '2026-12-08', { project: '直播', parentId: id(2) }), title: '氛围组话术' },
+    ];
+    const forest = buildTaskForest(rows);
+    expect(forest).toHaveLength(1);
+    expect(forest[0]?.stats).toEqual({ total: 2, done: 1, mine: 1 });
+    expect(forest[0]?.children[0]?.children[0]?.depth).toBe(3);
+
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    expect(ancestorPath(byId, id(3))).toEqual(['Day 2 直播', 'PPT 制作']);
+
+    // 只传子节点也绝不丢失
+    const partialForest = buildTaskForest([rows[2]!]);
+    expect(partialForest).toHaveLength(1);
+    expect(partialForest[0]?.depth).toBe(1);
+  });
+
+  it('日期分桶区分已逾期/今天/明天/本周/更晚/往期已完成/未排期，倒序时未排期始终垫底', () => {
+    const today = '2026-12-08'; // 周二
+    expect(dateBucketOf('2026-12-07', 'running', today)).toBe('overdue');
+    expect(dateBucketOf('2026-12-07', 'done', today)).toBe('past');
+    expect(dateBucketOf('2026-12-08', 'confirm', today)).toBe('today');
+    expect(dateBucketOf('2026-12-09', 'running', today)).toBe('tomorrow');
+    expect(dateBucketOf('2026-12-13', 'running', today)).toBe('week');
+    expect(dateBucketOf('2026-12-20', 'running', today)).toBe('later');
+    expect(dateBucketOf(null, 'running', today)).toBe('none');
+
+    const rows: TreeTask[] = [
+      task(1, 'running', '2026-12-08', { dueDate: '2026-12-08' }),
+      task(2, 'running', '2026-12-08', { dueDate: '2026-12-07' }),
+      task(3, 'running', '2026-12-08'),
+    ];
+    expect(groupTasks(rows, 'date', today).map((g) => g.key)).toEqual(['overdue', 'today', 'none']);
+    expect(groupOrdered(rows, 'date', true, today).map((g) => g.key)).toEqual(['today', 'overdue', 'none']);
+  });
+
+  it('统一排序与多维筛选：按计划日期排序未排期永远垫底；支持日期/SOP/隐藏已完成/层级组合过滤', () => {
+    const today = '2026-12-08';
+    const rows: TreeTask[] = [
+      { ...task(1, 'running', '2026-12-08T10:00:00Z', { project: '直播', priority: 'low', dueDate: '2026-12-10' }), title: '后发', sop: 'SOP-A', done: 1, total: 4 },
+      { ...task(2, 'decide', '2026-12-08T08:00:00Z', { project: '直播', priority: 'high', dueDate: '2026-12-08', parentId: id(1) }), title: '先发', sop: 'SOP-A', done: 3, total: 4 },
+      { ...task(3, 'done', '2026-12-08T12:00:00Z', { project: '私域', priority: 'high' }), title: '未排期已完成', sop: 'SOP-B', done: 2, total: 2 },
+    ];
+    expect(sortTasksBy(rows, 'dueDate', false, today).map((t) => t.id)).toEqual([id(2), id(1), id(3)]);
+    expect(sortTasksBy(rows, 'dueDate', true, today).map((t) => t.id)).toEqual([id(1), id(2), id(3)]);
+    expect(sortTasksBy(rows, 'progress', false, today).map((t) => t.id)).toEqual([id(3), id(2), id(1)]);
+    expect(sortTasksBy(rows, 'smart', false, today).map((t) => t.id)).toEqual([id(2), id(1), id(3)]);
+
+    const f1 = filterTasks(rows, { hideDone: true, date: 'today', sop: 'SOP-A' }, today);
+    expect(f1.map((t) => t.id)).toEqual([id(2)]);
+    const fRoot = filterTasks(rows, { level: 'root' }, today);
+    expect(fRoot.map((t) => t.id)).toEqual([id(1), id(3)]);
+    expect(countActiveFilters({ hideDone: true, date: 'today', q: '先发' })).toBe(3);
+  });
+
+  it('开始和截止时间支持精确到小时：过点标逾期、同日按小时排序、时段文案可读', () => {
+    const today = '2026-12-08';
+    const nowIso = '2026-12-08T18:50';
+    // 同日过点即逾期，晚于当前小时为今天
+    expect(dateBucketOf('2026-12-08T18:00', 'running', today, nowIso)).toBe('overdue');
+    expect(dateBucketOf('2026-12-08T20:00', 'running', today, nowIso)).toBe('today');
+    expect(dateBucketOf('2026-12-08T18:00', 'done', today, nowIso)).toBe('past');
+
+    // startAt / dueDate 保存、校验与小时递增
+    expect(addHoursIso('2026-12-08T23:00', 2)).toBe('2026-12-09T01:00');
+    const next = applyChanges(layout, [{ id: id(1), startAt: '2026-12-08T19:00', dueDate: '2026-12-08T21:00' }]);
+    expect(changedIds(layout, next)).toEqual([id(1)]);
+    expect(next[0]?.startAt).toBe('2026-12-08T19:00');
+    expect(next[0]?.dueDate).toBe('2026-12-08T21:00');
+
+    // 同日按小时早到晚排序
+    const timed: TreeTask[] = [
+      task(1, 'running', '2026-12-08', { dueDate: '2026-12-08T21:00' }),
+      task(2, 'running', '2026-12-08', { startAt: '2026-12-08T19:00', dueDate: '2026-12-08T20:00' }),
+      task(3, 'running', '2026-12-08'),
+    ];
+    expect(sortTasksBy(timed, 'dueDate', false, today, nowIso).map((t) => t.id)).toEqual([id(2), id(1), id(3)]);
+
+    // 时段文案
+    expect(formatScheduleLabel('2026-12-08T19:00', '2026-12-08T21:00', today, nowIso)).toBe('今天 19:00–21:00');
+    expect(formatScheduleLabel(null, '2026-12-08T20:00', today, nowIso)).toBe('截止 今天 20:00');
+    expect(formatScheduleLabel(null, '2026-12-08T14:00', today, nowIso)).toBe('逾期 今天 14:00');
+    expect(formatScheduleLabel('2026-12-09T09:00', null, today, nowIso)).toBe('明天 09:00 开始');
+  });
+
+  it('甘特视图纯规则：按天 14 列 / 按小时 24 列、起止小时条定位与视野外判定、森林摊平', () => {
+    expect(parseMode('gantt')).toBe('gantt');
+    const today = '2026-12-08';
+    const dayWin = ganttWindow([], 'day', today, today);
+    expect(dayWin.cols).toHaveLength(14);
+    expect(dayWin.startDate).toBe('2026-12-06');
+    expect(dayWin.endDate).toBe('2026-12-19');
+
+    const hourWin = ganttWindow([], 'hour', today, today);
+    expect(hourWin.cols).toHaveLength(24);
+    expect(hourWin.cols[0]?.label).toBe('00:00');
+    expect(hourWin.cols[23]?.label).toBe('23:00');
+
+    // 未排期返回 null
+    expect(ganttBarOf({ startAt: null, dueDate: null }, hourWin.startMs, hourWin.endMs)).toBeNull();
+    // 12:00 - 18:00 恰好在 24h 窗口的 50%..75%
+    const bar = ganttBarOf({ startAt: '2026-12-08T12:00', dueDate: '2026-12-08T18:00' }, hourWin.startMs, hourWin.endMs);
+    expect(bar?.visible).toBe(true);
+    if (bar?.visible) {
+      expect(Math.round(bar.leftPct)).toBe(50);
+      expect(Math.round(bar.widthPct)).toBe(25);
+    }
+    // 视野外左右判定
+    expect(ganttBarOf({ startAt: '2026-12-01T09:00', dueDate: '2026-12-01T11:00' }, hourWin.startMs, hourWin.endMs)).toMatchObject({ visible: false, side: 'left' });
+    expect(ganttBarOf({ startAt: '2026-12-20T09:00', dueDate: '2026-12-20T11:00' }, hourWin.startMs, hourWin.endMs)).toMatchObject({ visible: false, side: 'right' });
+
+    // 森林前序摊平保留 depth 与 subtreeIds
+    const flat = flattenForest(buildTaskForest([
+      task(1, 'running', '2026-12-08'),
+      task(2, 'done', '2026-12-08', { parentId: id(1) }),
+    ]));
+    expect(flat.map((r) => [r.task.id, r.depth, r.subtreeIds])).toEqual([
+      [id(1), 1, [id(2)]],
+      [id(2), 2, []],
+    ]);
+  });
+});
+
+describe('任务清单：HiFox 风格工作流状态与视图偏好保存', () => {
+  it('未手动指定时由引擎阶段自动推导出默认工作流状态，显式设定后优先生效并可清空恢复', () => {
+    expect(defaultWorkflowStatus('confirm')).toBe('todo');
+    expect(defaultWorkflowStatus('running')).toBe('in_progress');
+    expect(defaultWorkflowStatus('decide')).toBe('review');
+    expect(defaultWorkflowStatus('paused')).toBe('backlog');
+    expect(defaultWorkflowStatus('done')).toBe('done');
+    expect(resolveWorkflowStatus('testing', 'running')).toBe('testing');
+    expect(resolveWorkflowStatus(null, 'decide')).toBe('review');
+    expect(isTerminalWorkflowStatus('canceled')).toBe(true);
+    expect(isTerminalWorkflowStatus('testing')).toBe(false);
+
+    const assigned = applyChanges(layout, [{ id: id(1), workflowStatus: 'testing' }]);
+    expect(changedIds(layout, assigned)).toEqual([id(1)]);
+    expect(assigned[0]?.workflowStatus).toBe('testing');
+
+    const cleared = applyChanges(assigned, [{ id: id(1), workflowStatus: null }]);
+    expect(changedIds(assigned, cleared)).toEqual([id(1)]);
+    expect(cleared[0]?.workflowStatus).toBeUndefined();
+  });
+
+  it('按工作流状态分组、排序、筛选（含待测试/待验收/已取消）均完整一致', () => {
+    const today = '2026-12-08';
+    const rows: (TreeTask & { title: string })[] = [
+      { ...task(1, 'running', '2026-12-08', { workflowStatus: 'testing' }), title: 'A' },
+      { ...task(2, 'decide', '2026-12-08'), title: 'B' }, // review
+      { ...task(3, 'confirm', '2026-12-08', { workflowStatus: 'canceled' }), title: 'C' },
+      { ...task(4, 'paused', '2026-12-08'), title: 'D' }, // backlog
+    ];
+    expect(WORKFLOW_STATUSES).toHaveLength(7);
+    expect(groupTasks(rows, 'status', today).map((g) => g.key)).toEqual(['backlog', 'testing', 'review', 'canceled']);
+    expect(sortRows(rows, 'stage', false).map((t) => t.id)).toEqual([id(4), id(1), id(2), id(3)]);
+    expect(filterTasks(rows, { workflowStatus: 'testing' }, today).map((t) => t.id)).toEqual([id(1)]);
+    expect(filterTasks(rows, { hideDone: true }, today).map((t) => t.id)).toEqual([id(1), id(2), id(4)]);
+    expect(countActiveFilters({ workflowStatus: 'review', hideDone: true })).toBe(2);
+
+    // 兼容旧版单条平铺格式迁移到对应 viewKind，且仅影响该视图
+    const legacy = tasksViewPrefSchema.parse({
+      viewKind: 'gantt',
+      by: ['project', 'date'],
+      desc: ['project'],
+      sortKey: 'dueDate',
+      sortDesc: true,
+      filter: { workflowStatus: 'testing', hideDone: true },
+    });
+    expect(getTaskViewRule(legacy, 'gantt')?.sortKey).toBe('dueDate');
+    expect(getTaskViewRule(legacy, 'gantt')?.filter.workflowStatus).toBe('testing');
+    expect(getTaskViewRule(legacy, 'table')).toBeNull();
+    expect(getTaskViewRule(legacy, 'list')).toBeNull();
+
+    // 每个视图独立保存与清除，互不复用
+    const withTable = setTaskViewRule(legacy, 'table', {
+      by: ['status'],
+      desc: [],
+      sortKey: 'priority',
+      sortDesc: false,
+      filter: { priority: 'high' },
+      tableSort: 'priority',
+      tableDir: 'desc',
+    });
+    expect(getTaskViewRule(withTable, 'gantt')?.sortKey).toBe('dueDate');
+    expect(getTaskViewRule(withTable, 'table')?.tableSort).toBe('priority');
+
+    const afterResetGantt = setTaskViewRule(withTable, 'gantt', null);
+    expect(getTaskViewRule(afterResetGantt, 'gantt')).toBeNull();
+    expect(getTaskViewRule(afterResetGantt, 'table')?.sortKey).toBe('priority');
+
+    expect(setTaskViewRule(afterResetGantt, 'table', null)).toBeNull();
+  });
+
+  it('甘特列宽裁剪（clampGanttWidths）：默认值、上下界与非法值兜底正确', () => {
+    expect(clampGanttWidths()).toEqual({
+      leftWidth: GANTT_WIDTH_BOUNDS.leftDefault,
+      dayColWidth: GANTT_WIDTH_BOUNDS.dayDefault,
+      hourColWidth: GANTT_WIDTH_BOUNDS.hourDefault,
+    });
+    expect(clampGanttWidths({ leftWidth: 50, dayColWidth: 999, hourColWidth: Number.NaN })).toEqual({
+      leftWidth: GANTT_WIDTH_BOUNDS.leftMin,
+      dayColWidth: GANTT_WIDTH_BOUNDS.dayMax,
+      hourColWidth: GANTT_WIDTH_BOUNDS.hourDefault,
+    });
   });
 });

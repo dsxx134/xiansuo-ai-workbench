@@ -24,7 +24,7 @@ function SkillsPage() {
   const wb = useWorkbench();
   const { askLogin } = useAuth();
   return (
-    <div className="mx-auto max-w-4xl px-5 pb-16 pt-6 md:px-8">
+    <div className="mx-auto max-w-4xl px-3.5 pb-24 pt-4 sm:px-5 sm:pt-6 md:px-8">
       <PageHeader icon={ScrollText} title="Skill" hint="给 AI 的做事规范。业务 SOP 的每一步可以引用一个，AI 按它的说明做；只读说明，不运行脚本。" />
       <TuningCard target="skill" />
       {!wb.userId ? (

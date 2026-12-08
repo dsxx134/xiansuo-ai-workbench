@@ -5,6 +5,7 @@ import { KnowledgeToolbar, KnowledgeTrash } from './KnowledgeActions';
 import { KnowledgeConflicts } from './KnowledgeConflicts';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { getMaterialText, saveMaterialText } from '@/lib/workbench.functions';
+import { isConflictError } from '@/lib/workspace-sync';
 import { useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
 import { useQuery } from '@tanstack/react-query';
@@ -306,22 +307,31 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
   const wb = useWorkbench();
   const pick = useContext(PickFiles);
   const readText = useServerFn(getMaterialText); const writeText = useServerFn(saveMaterialText);
-  const [doc, setDoc] = useState<{ title: string; category: string; text: string; draft: string; editing: boolean; saving: boolean } | null>(null);
+  const [doc, setDoc] = useState<{ title: string; category: string; text: string; draft: string; updatedAt: string; editing: boolean; saving: boolean } | null>(null);
   const openDoc = async (startEditing = false) => {
     try {
       const r = await readText({ data: { id: file.id } });
-      setDoc({ title: file.title, category: file.category || '', text: r.content, draft: r.content, editing: startEditing && !wb.demoMode, saving: false });
+      setDoc({ title: file.title, category: file.category || '', text: r.content, draft: r.content, updatedAt: r.updated_at, editing: startEditing && !wb.demoMode, saving: false });
     } catch (e) { toast.error(e instanceof Error ? e.message : '没有打开'); }
   };
   const saveDoc = async () => {
     if (!doc || !doc.draft.trim() || !doc.title.trim()) return;
     setDoc({ ...doc, saving: true });
     try {
-      await writeText({ data: { id: file.id, title: doc.title.trim(), category: doc.category.trim(), content: doc.draft } });
+      await writeText({ data: { id: file.id, title: doc.title.trim(), category: doc.category.trim(), content: doc.draft, expectedUpdatedAt: doc.updatedAt } });
       await wb.refresh();
       setDoc(null);
       toast.success('已保存');
-    } catch (e) { setDoc({ ...doc, saving: false }); toast.error(e instanceof Error ? e.message : '没有保存成功'); }
+    } catch (e) {
+      if (isConflictError(e)) {
+        await wb.refresh().catch(() => undefined);
+        setDoc(null);
+        toast.error(`${e instanceof Error ? e.message : '文件已在其他页面更新'}（已为你刷新最新内容，请重新打开）`);
+      } else {
+        setDoc({ ...doc, saving: false });
+        toast.error(e instanceof Error ? e.message : '没有保存成功');
+      }
+    }
   };
   const [moving, setMoving] = useState(false);
   const [target, setTarget] = useState('');

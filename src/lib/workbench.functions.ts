@@ -2,12 +2,15 @@ import { createServerFn } from '@tanstack/react-start';
 import { requireUser } from './require-user';
 import { z } from 'zod';
 import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
+import { skillViewPrefSchema, sopViewPrefSchema } from './board-filters';
 import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
 import { kbShape } from './settings-shape';
 import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
 import { MEMORY_CATEGORIES, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
-import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, type Layout, type LayoutChange } from './task-tree';
+import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, tasksViewPrefSchema, type Layout, type LayoutChange, type WorkflowStatus } from './task-tree';
+import { buildNewSopSteps, isNewSopRef, newSopNameFromRef } from './tuning';
+import { sameTimestamp } from './workspace-sync';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database, Json } from '@/integrations/supabase/types';
 const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
@@ -48,6 +51,30 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
     memories: all[7].data ?? [],
     trashedMaterials: trashedMats,
   };
+});
+
+// 轻量工作台水位戳：跨标签页或外部 Agent 改库后，前端仅凭摘要变化即可决定是否刷新。
+export const getWorkspaceWatermark = createServerFn({ method: 'GET' }).middleware([requireUser]).handler(async ({ context }) => {
+  const db = context.supabase;
+  const [tasks, mats, pbs, res, mems, st] = await Promise.all([
+    db.from('workbench_tasks').select('updated_at,revision', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
+    db.from('workbench_materials').select('updated_at', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
+    db.from('workbench_playbooks').select('revision,current_version', { count: 'exact' }).order('created_at', { ascending: false }).limit(50),
+    db.from('workbench_results').select('created_at', { count: 'exact' }).order('created_at', { ascending: false }).limit(1),
+    db.from('workbench_memories').select('updated_at', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
+    db.from('workbench_settings').select('updated_at').maybeSingle(),
+  ]);
+  for (const r of [tasks, mats, pbs, res, mems, st]) if (r.error) throw new Error(r.error.message);
+  const pbSig = (pbs.data ?? []).map((p) => `${p.revision}:${p.current_version}`).join(',');
+  const watermark = [
+    `${tasks.count ?? 0}:${tasks.data?.[0]?.updated_at ?? ''}:${tasks.data?.[0]?.revision ?? 0}`,
+    `${mats.count ?? 0}:${mats.data?.[0]?.updated_at ?? ''}`,
+    `${pbs.count ?? 0}:${pbSig}`,
+    `${res.count ?? 0}:${res.data?.[0]?.created_at ?? ''}`,
+    `${mems.count ?? 0}:${mems.data?.[0]?.updated_at ?? ''}`,
+    st.data?.updated_at ?? '',
+  ].join('|');
+  return { watermark };
 });
 
 export const createTask = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ input: z.string().min(1).max(20000), playbookId: z.string().max(80).nullable().default(null), sample: z.boolean().default(false), materialIds: z.array(z.string().uuid()).max(20).default([]), images: z.array(imageRefSchema).max(3).default([]) }).parse(d)).handler(async ({ data, context }) => {
@@ -154,15 +181,25 @@ export const saveSettings = createServerFn({ method: 'POST' }).middleware([requi
   return { ok: true };
 });
 
-export const saveResult = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), content: z.string().max(60000) }).parse(d)).handler(async ({ data, context }) => {
+export const saveResult = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), content: z.string().max(60000), expectedContent: z.string().max(60000).optional() }).parse(d)).handler(async ({ data, context }) => {
+  if (data.expectedContent !== undefined) {
+    const cur = await context.supabase.from('workbench_results').select('content').eq('id', data.id).single();
+    if (cur.error) throw new Error('没找到这份成果');
+    if (cur.data.content !== data.expectedContent) throw new Error('这份成果已在其他页面更新，请刷新后再修改');
+  }
   const r = await context.supabase.from('workbench_results').update({ content: data.content }).eq('id', data.id).select().single();
   if (r.error) throw new Error('没找到这份成果');
   return r.data;
 });
 
 const materialInput = z.object({ kind: z.enum(['business', 'client', 'knowledge']), source: z.string().max(200).optional(), path: z.string().max(300).default(''), category: z.string().max(130).default(''), title: z.string().min(1).max(120), content: z.string().max(40000), alias: z.string().max(40).default(''), real_name: z.string().max(40).default('') });
-export const saveMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => materialInput.extend({ id: z.string().uuid().optional() }).parse(d)).handler(async ({ data, context }) => {
-  const { id, source, ...values } = data;
+export const saveMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => materialInput.extend({ id: z.string().uuid().optional(), expectedUpdatedAt: z.string().optional() }).parse(d)).handler(async ({ data, context }) => {
+  const { id, source, expectedUpdatedAt, ...values } = data;
+  if (id && expectedUpdatedAt) {
+    const cur = await context.supabase.from('workbench_materials').select('updated_at').eq('id', id).maybeSingle();
+    if (!cur.data) throw new Error('没找到这份资料');
+    if (!sameTimestamp(cur.data.updated_at, expectedUpdatedAt)) throw new Error('这份资料已在其他页面更新，请刷新后再修改');
+  }
   const r = id
     ? await context.supabase.from('workbench_materials').update({ ...values, updated_at: new Date().toISOString() }).eq('id', id).select(MATERIAL_COLUMNS).single()
     : await context.supabase.from('workbench_materials').insert({ ...values, owner_id: context.userId, source: source || '手动填写' }).select(MATERIAL_COLUMNS).single();
@@ -345,12 +382,21 @@ export const searchKnowledge = createServerFn({ method: 'GET' }).middleware([req
 });
 
 
-// 任务清单的整理：只改“归到哪个项目、优先级、长期/短期”。每次改动前先存一份当时的结构，最多留 20 份。
+// 任务清单的整理：只改“归到哪个项目、优先级、长期/短期、母子关系、计划日期”。每次改动前先存一份当时的结构，最多留 20 份。
 type Db = SupabaseClient<Database>;
 async function reorganize(db: Db, userId: string, changes: LayoutChange[], reason: string) {
-  const all = await db.from('workbench_tasks').select('id,project,priority,horizon').limit(2000);
+  const [all, st] = await Promise.all([
+    db.from('workbench_tasks').select('id,project,priority,horizon').limit(2000),
+    db.from('workbench_settings').select('kb').maybeSingle(),
+  ]);
   if (all.error) throw new Error('读取任务失败，请重试');
-  const before = z.array(layoutSchema).parse(all.data);
+  const kb = kbShape.parse(st.data?.kb ?? {});
+  const before = z.array(layoutSchema).parse(
+    all.data.map((row) => {
+      const m = kb.taskMeta[row.id];
+      return { ...row, parentId: m?.parentId ?? null, startAt: m?.startAt ?? null, dueDate: m?.dueDate ?? null, workflowStatus: m?.workflowStatus ?? null };
+    }),
+  );
   const after = applyChanges(before, changes);
   const ids = new Set(changedIds(before, after));
   if (!ids.size) return { changed: 0 };
@@ -363,21 +409,63 @@ async function reorganize(db: Db, userId: string, changes: LayoutChange[], reaso
     const old = await db.from('workbench_task_layout_backups').select('id').order('created_at', { ascending: false }).range(20, 200);
     if (old.data?.length) await db.from('workbench_task_layout_backups').delete().in('id', old.data.map((b) => b.id));
   }
-  const groups = new Map<string, { value: Omit<Layout, 'id'>; ids: string[] }>();
+  const beforeById = new Map(before.map((b) => [b.id, b]));
+  const groups = new Map<string, { value: { project: string; priority: Layout['priority']; horizon: Layout['horizon'] }; ids: string[] }>();
+  let metaChanged = false;
   for (const t of after) {
     if (!ids.has(t.id)) continue;
-    const key = JSON.stringify([t.project, t.priority, t.horizon]);
-    const g = groups.get(key) ?? { value: { project: t.project, priority: t.priority, horizon: t.horizon }, ids: [] };
-    g.ids.push(t.id); groups.set(key, g);
+    const prev = beforeById.get(t.id);
+    if (!prev || prev.project !== t.project || prev.priority !== t.priority || prev.horizon !== t.horizon) {
+      const key = JSON.stringify([t.project, t.priority, t.horizon]);
+      const g = groups.get(key) ?? { value: { project: t.project, priority: t.priority, horizon: t.horizon }, ids: [] };
+      g.ids.push(t.id); groups.set(key, g);
+    }
+    if (!prev || (prev.parentId ?? null) !== (t.parentId ?? null) || (prev.startAt ?? null) !== (t.startAt ?? null) || (prev.dueDate ?? null) !== (t.dueDate ?? null) || (prev.workflowStatus ?? null) !== (t.workflowStatus ?? null)) {
+      metaChanged = true;
+    }
   }
   for (const g of groups.values()) {
     const r = await db.from('workbench_tasks').update(g.value).in('id', g.ids);
     if (r.error) throw new Error('有一部分没有改成功；可以在“还原”里回到改动前');
   }
+  if (metaChanged) {
+    const nextMeta: Record<string, { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null }> = {};
+    for (const t of after) {
+      if (t.parentId || t.startAt || t.dueDate || t.workflowStatus) {
+        nextMeta[t.id] = {
+          ...(t.parentId ? { parentId: t.parentId } : {}),
+          ...(t.startAt ? { startAt: t.startAt } : {}),
+          ...(t.dueDate ? { dueDate: t.dueDate } : {}),
+          ...(t.workflowStatus ? { workflowStatus: t.workflowStatus } : {}),
+        };
+      }
+    }
+    const r = await db.from('workbench_settings').upsert({ owner_id: userId, kb: json({ ...kb, taskMeta: nextMeta }), updated_at: new Date().toISOString() });
+    if (r.error) throw new Error('日期、状态或母子关系没有存成功；可以在“还原”里回到改动前');
+  }
   return { changed: ids.size };
 }
 const MANUAL = '手动调整';
 export const changeTaskLayout = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ changes: z.array(layoutChangeSchema).min(1).max(2000), reason: z.string().max(200).default(MANUAL) }).parse(d)).handler(async ({ data, context }) => reorganize(context.supabase, context.userId, data.changes, data.reason || MANUAL));
+export const saveViewPrefs = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ board: z.enum(['tasks', 'playbooks', 'skills']), pref: z.unknown().nullable() }).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const st = await db.from('workbench_settings').select('kb').maybeSingle();
+  if (st.error) throw new Error('读取展示规则失败，请重试');
+  const kb = kbShape.parse(st.data?.kb ?? {});
+  const nextPrefs = { ...kb.viewPrefs };
+  if (data.pref === null) {
+    delete nextPrefs[data.board];
+  } else if (data.board === 'tasks') {
+    nextPrefs.tasks = tasksViewPrefSchema.parse(data.pref);
+  } else if (data.board === 'playbooks') {
+    nextPrefs.playbooks = sopViewPrefSchema.parse(data.pref);
+  } else {
+    nextPrefs.skills = skillViewPrefSchema.parse(data.pref);
+  }
+  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, viewPrefs: nextPrefs }), updated_at: new Date().toISOString() });
+  if (r.error) throw new Error('展示规则没有保存成功，请重试');
+  return { viewPrefs: nextPrefs };
+});
 export const listLayoutBackups = createServerFn({ method: 'GET' }).middleware([requireUser]).handler(async ({ context }) => {
   const r = await context.supabase.from('workbench_task_layout_backups').select('id,reason,created_at,snapshot').order('created_at', { ascending: false }).limit(20);
   if (r.error) throw new Error('读取备份失败，请重试');
@@ -570,9 +658,9 @@ export const wipeMyData = createServerFn({ method: 'POST' }).middleware([require
 
 // 知识库文件的全文：页面平时只拿开头，打开预览时才取全文。
 export const getMaterialText = createServerFn({ method: 'GET' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_materials').select('content').eq('id', data.id).single();
+  const r = await context.supabase.from('workbench_materials').select('content,updated_at').eq('id', data.id).single();
   if (r.error) throw new Error('没找到这份文件');
-  return { content: r.data.content };
+  return { content: r.data.content, updated_at: r.data.updated_at };
 });
 // 在工作台里改知识库文件的标题、文件夹和正文：只改工作台里的这一份，不写回电脑上的原文件。
 export const saveMaterialText = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
@@ -580,8 +668,14 @@ export const saveMaterialText = createServerFn({ method: 'POST' }).middleware([r
   content: z.string().min(1).max(MAX_CHARS),
   title: z.string().trim().min(1).max(120).optional(),
   category: z.string().max(130).optional(),
+  expectedUpdatedAt: z.string().optional(),
 }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
+  if (data.expectedUpdatedAt) {
+    const cur = await db.from('workbench_materials').select('updated_at').eq('id', data.id).is('deleted_at' as never, null).maybeSingle();
+    if (!cur.data) throw new Error('没找到这份文件');
+    if (!sameTimestamp(cur.data.updated_at, data.expectedUpdatedAt)) throw new Error('这份文件已在其他页面更新，请刷新后再修改');
+  }
   const content = data.content.replace(/\u0000/g, '').trim();
   if (!content) throw new Error('文件内容不能为空');
   const patch: { content: string; updated_at: string; title?: string; category?: string } = { content, updated_at: new Date().toISOString() };
@@ -688,10 +782,11 @@ export const settleMemory = createServerFn({ method: 'POST' }).middleware([requi
   return r.data;
 });
 
-// 确认一条偏好并写入对应 SOP 的目标步骤：自动存为新版（状态回到试跑中，由老板跑通后再固化）。
+// 确认一条偏好并写入对应 SOP 的目标步骤，或新建为一套增量 SOP（均进入试跑中，由老板跑通后再固化）。
 export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
   id: z.string().uuid(),
   playbookId: z.string().uuid().optional(),
+  newSopTitle: z.string().trim().min(1).max(120).optional(),
   rule: z.string().min(2).max(600).optional(),
   category: z.enum(MEMORY_CATEGORIES).optional(),
 }).parse(d)).handler(async ({ data, context }) => {
@@ -699,14 +794,55 @@ export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([r
   const memRes = await db.from('workbench_memories').select('*').eq('id', data.id).single();
   if (memRes.error) throw new Error('没找到这条偏好记忆');
   const mem = memRes.data;
+  const finalRule = (data.rule ?? mem.rule).trim();
+  const now = new Date().toISOString();
+
+  const createNew = isNewSopRef(mem.target_ref) || Boolean(data.newSopTitle?.trim());
+  if (createNew && !data.playbookId) {
+    const title = (data.newSopTitle?.trim() || newSopNameFromRef(mem.target_ref)).slice(0, 120);
+    if (!title) throw new Error('请先填写新 SOP 的名称');
+    const steps = normalizeSteps(buildNewSopSteps({ name: title, rule: finalRule, said: mem.said, rationale: mem.rationale }));
+    const purpose = (mem.rationale || finalRule).slice(0, 500);
+    const created = await db.from('workbench_playbooks').insert({
+      owner_id: context.userId,
+      title,
+      purpose,
+      status: 'trial',
+      current_version: 1,
+    }).select('*').single();
+    if (created.error || !created.data) throw new Error('没有新建增量 SOP 成功，请重试');
+    const ver = await db.from('workbench_versions').insert({
+      owner_id: context.userId,
+      playbook_id: created.data.id,
+      version: 1,
+      steps: json(steps),
+      change_note: '从调优意见新建增量 SOP',
+    });
+    if (ver.error) throw new Error('增量 SOP 创建后初始化步骤失败，请重试');
+    const updated = await db.from('workbench_memories').update({
+      playbook_id: created.data.id,
+      playbook_title: created.data.title,
+      step_id: steps[0]!.id,
+      step_title: steps[0]!.title,
+      target_ref: created.data.id,
+      rule: finalRule,
+      ...(data.category ? { category: data.category } : {}),
+      status: 'adopted',
+      enabled: true,
+      confirmed_at: now,
+      updated_at: now,
+    }).eq('id', mem.id).select('*').single();
+    if (updated.error) throw new Error('增量 SOP 已建好，但偏好状态记录失败，请刷新查看');
+    return { memory: updated.data, playbookTitle: created.data.title, version: 1, stepTitle: steps[0]!.title, changed: true, created: true };
+  }
+
   const targetPlaybookId = data.playbookId ?? mem.playbook_id;
-  if (!targetPlaybookId) throw new Error('请先为这条偏好选定要写入哪套业务 SOP');
+  if (!targetPlaybookId) throw new Error('请先为这条偏好选定要写入哪套业务 SOP，或切到新建增量 SOP');
   const pb = await db.from('workbench_playbooks').select('*').eq('id', targetPlaybookId).single();
   if (pb.error) throw new Error('没找到对应的业务 SOP');
   const ver = await db.from('workbench_versions').select('steps').eq('playbook_id', pb.data.id).eq('version', pb.data.current_version).single();
   if (ver.error) throw new Error('读取 SOP 当前版本失败');
   const currentSteps = z.array(stepSchema).parse(ver.data.steps);
-  const finalRule = (data.rule ?? mem.rule).trim();
   const merged = mergePreferenceIntoSteps(currentSteps, mem.step_id, mem.step_title, finalRule);
   let nextVersion = pb.data.current_version;
   if (merged.changed) {
@@ -719,11 +855,11 @@ export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([r
     if (pub.error) throw new Error(pub.error.message);
     nextVersion = pub.data;
   }
-  const now = new Date().toISOString();
   const updated = await db.from('workbench_memories').update({
     playbook_id: pb.data.id,
     playbook_title: pb.data.title,
     step_title: merged.stepTitle || mem.step_title,
+    target_ref: '',
     rule: finalRule,
     ...(data.category ? { category: data.category } : {}),
     status: 'adopted',
@@ -732,7 +868,7 @@ export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([r
     updated_at: now,
   }).eq('id', mem.id).select('*').single();
   if (updated.error) throw new Error('SOP 已更新，但偏好状态记录失败，请刷新查看');
-  return { memory: updated.data, playbookTitle: pb.data.title, version: nextVersion, stepTitle: merged.stepTitle, changed: merged.changed };
+  return { memory: updated.data, playbookTitle: pb.data.title, version: nextVersion, stepTitle: merged.stepTitle, changed: merged.changed, created: false };
 });
 
 export const deleteMemory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {

@@ -42,3 +42,18 @@ export function splitDeliverable(body: string): { text: string; notes: Deliverab
   }
   return { text, notes: notes.map((n) => ({ ...n, long: n.text.length > NOTE_LONG })) };
 }
+
+const FOLDED_NOTE_LABEL = /(写法|口径|核对|预审|改动|依据|出处|参考|思路|策略|结构|复盘|合规|检查|说明|理由)/;
+
+/**
+ * 成品附注分流：发布时间、配图建议等立刻执行信息常驻展示；写法、口径核对、超长改动说明收进折叠区。
+ */
+export function partitionDeliverableNotes(notes: DeliverableNote[]): { visible: DeliverableNote[]; folded: DeliverableNote[] } {
+  const visible: DeliverableNote[] = [];
+  const folded: DeliverableNote[] = [];
+  for (const n of notes) {
+    if (n.long || FOLDED_NOTE_LABEL.test(n.label)) folded.push(n);
+    else visible.push(n);
+  }
+  return { visible, folded };
+}

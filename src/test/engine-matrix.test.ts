@@ -202,11 +202,12 @@ describe('任务状态 × 操作 全量枚举', () => {
   });
 });
 
-describe('外部调用记录（本机 Skill）', () => {
-  it('AI 产出带的 Skill 调用记录保存在这一步的成果里', () => {
-    const call = { kind: 'skill' as const, name: 'pdf', at: '2026-12-07T00:00:00.000Z', ok: true, chars: 12 };
-    const out = run(workingA, { type: 'output', payload: { stepId: 'a', title: 'A', summary: '', content: 'ok', items: [], questions: [], calls: [call] } });
-    expect(out.outputs.find((o) => o.stepId === 'a')?.calls).toEqual([call]);
+describe('外部调用记录（本机 Skill / 外部 Agent）', () => {
+  it('AI 产出带的 Skill 与外部 Agent 调用记录保存在这一步的成果里', () => {
+    const skillCall = { kind: 'skill' as const, name: 'pdf', at: '2026-12-07T00:00:00.000Z', ok: true, chars: 12 };
+    const agentCall = { kind: 'agent' as const, name: 'Antigravity', at: '2026-12-08T00:00:00.000Z', ok: true, chars: 240 };
+    const out = run(workingA, { type: 'output', payload: { stepId: 'a', title: 'A', summary: '', content: 'ok', items: [], questions: [], calls: [skillCall, agentCall] } });
+    expect(out.outputs.find((o) => o.stepId === 'a')?.calls).toEqual([skillCall, agentCall]);
   });
   it('没有调用时成果里不带记录', () => {
     expect(waitA.outputs.find((o) => o.stepId === 'a')?.calls).toBeUndefined();
@@ -271,4 +272,26 @@ describe('对齐理解一次问几个问题', () => {
     expect(answered.answer).toContain('乌龙');
   });
   it('旧任务没有这一项，照常读出来', () => { expect(upgradeState(JSON.parse(JSON.stringify(asked))).understanding.more).toBeUndefined(); });
+
+  it('第 1 步开始前要补充时，在对齐确认直接带补充点击 start 可一步进入第 1 步执行，不二次停顿追问', () => {
+    const askFirst = run(
+      fresh,
+      understood({
+        steps: [step('f1', { ask: '今天发几条？' }), step('f2', { requiresConfirmation: true })],
+      }),
+    );
+    // 带补充直接 start：第 1 步直接变为 doing，生成已解决的 input-f1 决定，后续 tick 不再停下来问
+    const started = run(askFirst, { type: 'start', note: '今天发 2 条用户圈', materialIds: [M], images: [PIC] }, { type: 'tick' });
+    expect(started.status).toBe('running');
+    expect(started.steps[0]?.status).toBe('doing');
+    expect(started.supplements).toContain('今天发 2 条用户圈');
+    expect(started.stepMaterials['f1']).toContain(M);
+    expect(started.images).toEqual([PIC]);
+    expect(started.decisions.find((d) => d.id === 'input-f1')?.resolved).toBe('provided');
+
+    // 不带补充的普通 start：仍按旧逻辑，在 tick 时停下来等补充
+    const plainStart = run(askFirst, { type: 'start' }, { type: 'tick' });
+    expect(plainStart.status).toBe('waiting');
+    expect(plainStart.decisions.find((d) => d.id === 'input-f1')?.resolved).toBeUndefined();
+  });
 });

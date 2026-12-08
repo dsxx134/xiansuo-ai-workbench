@@ -68,7 +68,7 @@ export function SopGalleryGrid({ playbooks, states, stepsOf, onOpen, onFix, onDe
               <StepPreview steps={steps} />
             </div>
             <p className="mt-3 text-xs text-muted-foreground">第 {p.current_version} 版 · 共 {steps.length} 步 · 已完整跑完 {runs} 件事</p>
-            <div className="mt-3 flex items-center gap-1.5 border-t border-border/70 pt-3" onClick={(e) => e.stopPropagation()}>
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-3" onClick={(e) => e.stopPropagation()}>
               <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => onOpen(p.id)}>调整步骤</Button>
               <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => { wb.setComposer(`用「${p.title}」这套 SOP：`); toast.info('回到首页，说一件具体的事来跑'); }} asChild>
                 <Link to="/"><Play className="size-3" />{fixed ? '跑一件事' : '去试跑'}</Link>

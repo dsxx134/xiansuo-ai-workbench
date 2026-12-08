@@ -15,6 +15,7 @@ export async function withCaller(ctx: ToolContext, tool: string, work: (caller: 
     return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 1) }] };
   } catch (e) {
     log('warn', 'agent.tool_failed', { tool, userId: caller.userId });
+    if (e instanceof api.AgentError) throw new ToolError(e.message.slice(0, 400));
     throw new ToolError(e instanceof Error && e.message.length < 60 && !/[a-z_]{6,}/.test(e.message) ? e.message : '没有完成，请稍后重试');
   }
 }

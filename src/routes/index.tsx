@@ -50,7 +50,7 @@ function Index() {
   };
 
   return (
-    <div className="mx-auto max-w-3xl px-5 pb-16 pt-10 md:px-8" style={{ backgroundImage: "var(--gradient-hero)" }}>
+    <div className="mx-auto max-w-3xl px-4 pb-20 pt-6 sm:px-5 sm:pt-10 md:px-8" style={{ backgroundImage: "var(--gradient-hero)" }}>
       <HomeTools create={(input, playbookId) => create(input, playbookId)} />
       {modelMissing && (
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft px-4 py-3 text-sm text-attention-foreground" role="status" data-testid="local-model-banner">
@@ -58,12 +58,12 @@ function Index() {
           <Button asChild size="sm"><Link to="/settings">去配置模型</Link></Button>
         </div>
       )}
-      <h1 className="text-center text-3xl font-semibold tracking-tight md:text-4xl">今天想让 AI 帮你完成什么？</h1>
-      <ol className="mx-auto mt-5 flex max-w-md items-center justify-center gap-2 text-xs text-muted-foreground" aria-label="一件事是怎么完成的">
+      <h1 className="text-center text-2xl font-semibold tracking-tight sm:text-3xl md:text-4xl">今天想让 AI 帮你完成什么？</h1>
+      <ol className="mx-auto mt-5 flex max-w-md flex-wrap items-center justify-center gap-x-2 gap-y-1.5 text-xs text-muted-foreground" aria-label="一件事是怎么完成的">
         {FLOW.map(({ icon: Icon, label }, i) => <li key={label} className="flex items-center gap-2">{i > 0 && <ArrowRight className="size-3 text-border" aria-hidden />}<span className="flex items-center gap-1"><Icon className="size-3.5 text-primary" />{label}</span></li>)}
       </ol>
 
-      <div className="mt-7 rounded-3xl border border-input bg-card p-4 shadow-soft focus-within:border-primary">
+      <div className="mt-7 rounded-3xl border border-input bg-card p-3.5 shadow-soft focus-within:border-primary sm:p-4">
         <SupplementComposer
           roomy
           label="描述你想完成的事"
@@ -75,7 +75,7 @@ function Index() {
           disabled={wb.busy}
           placeholder="像跟同事交代工作一样说就行，也可以附上文件或截图。例如：给诊断表里做中药饮片批发的那位客户，出一份获客试做结果。"
         />
-        <div className="mt-3 flex items-center justify-between gap-3">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <ImportButton variant="ghost" onImported={(count, name) => wb.setComposer(`${wb.composer}${wb.composer ? "\n" : ""}我刚导入了「${name}」里的 ${count} 份客户资料。`)}><FileSpreadsheet className="size-4" />导入客户表格</ImportButton>
           <Button onClick={() => void create(wb.composer, null, false, true)} disabled={!wb.composer.trim() || wb.busy} className="rounded-xl">交给 AI <ArrowUp className="size-4" /></Button>
         </div>

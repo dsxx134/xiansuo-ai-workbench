@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HUMAN_TEXT, deliverableOf, isHumanKind, splitDeliverable } from '@/lib/human-step';
+import { HUMAN_TEXT, deliverableOf, isHumanKind, partitionDeliverableNotes, splitDeliverable } from '@/lib/human-step';
 import type { StepOutput } from '@/lib/workbench-engine';
 
 const out = (stepId: string, held = false): StepOutput => ({ stepId, title: stepId, summary: '', content: stepId, questions: [], edited: false, items: [], ...(held ? { held } : {}) });
@@ -38,5 +38,18 @@ describe('轮到机主本人去做的步骤', () => {
   it('没有分隔线时整段都是正文', () => {
     expect(splitDeliverable('只有正文\n第二行')).toEqual({ text: '只有正文\n第二行', notes: [] });
     expect(splitDeliverable('---\n只有附注').text).toBe('---\n只有附注');
+  });
+
+  it('建议发布时间与配图建议常驻展示，写法、口径核对与超长说明归入折叠区', () => {
+    const notes = [
+      { label: '建议发布时间', text: '今晚 22:00', long: false },
+      { label: '配图建议', text: '书桌一角随手拍', long: false },
+      { label: '写法', text: '生活圈｜状态感悟起手', long: false },
+      { label: '口径核对', text: '无价格承诺', long: false },
+      { label: '备注说明', text: '详'.repeat(130), long: true },
+    ];
+    const { visible, folded } = partitionDeliverableNotes(notes);
+    expect(visible.map((n) => n.label)).toEqual(['建议发布时间', '配图建议']);
+    expect(folded.map((n) => n.label)).toEqual(['写法', '口径核对', '备注说明']);
   });
 });

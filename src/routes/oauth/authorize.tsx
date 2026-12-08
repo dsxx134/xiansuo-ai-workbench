@@ -44,8 +44,8 @@ function AuthorizePage() {
       ) : (
         <>
           <ul className="mt-5 space-y-2 text-sm">
-            <li className="flex gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" /><span>它可以：查看你的任务、SOP、成果和知识库；替你新建一件事（由你在工作台里确认后才开始）。</span></li>
-            <li className="flex gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" /><span>它不能：替你确认任何一步，也不能发布、联系客户、花钱或删除。</span></li>
+            <li className="flex gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" /><span>它可以：查看你的任务、SOP、成果、知识库与 Skill；新建待确认任务、认领并提交步骤草稿、起草试跑 SOP、整理知识库与提交待审调优建议。</span></li>
+            <li className="flex gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" /><span>它不能：替你确认任何一步、固化 SOP 或采纳调优，也不能发布、联系客户、花钱或彻底删除数据。</span></li>
           </ul>
           <p className="mt-4 text-xs text-muted-foreground">同意后会回到 {request.data.target}。随时可以在“设置 → 连接我的 Agent”里断开。</p>
           {error && <p role="alert" className="mt-3 rounded-lg bg-muted p-3 text-sm">{error}</p>}
