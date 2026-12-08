@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { INITIAL_STEPS, QUESTION, SAMPLE_STEP_OUTPUTS, SAMPLE_TITLE, UNDERSTANDING } from './mock/demo';
 import type { Decision, TaskStatus } from './mock/types';
 import { callSchema, skillRefSchema, type ExternalCall } from './skills';
+import { stepExecutorSchema } from './device-bridge';
 
 // 底座的纯流转规则：不认识任何一套具体做法，只认识“步骤、产出、待决事项”。
 export const RISKY_KINDS = ['publish', 'contact', 'spend'] as const;
@@ -29,13 +30,20 @@ export const stepSchema = z.object({
   outputPath: z.string().max(130).default(''),
   // 本机版：这一步引用的本地 Skill（只读其说明）；旧版本里没有，按不引用读取。
   skill: skillRefSchema.nullable().optional(),
+  // 跨设备执行器（指定哪台已接入设备的哪个 Agent 来做这一步）；危险步始终置空，旧版本按空读取。
+  executor: stepExecutorSchema.nullable().optional(),
 });
 export type WorkflowStep = z.infer<typeof stepSchema>;
 type RunStep = WorkflowStep & { status: 'todo' | 'doing' | 'done' };
 
 export function normalizeSteps(steps: WorkflowStep[]): WorkflowStep[] {
   if (!steps.length || steps.length > 20 || new Set(steps.map((s) => s.id)).size !== steps.length) throw new Error('SOP 需要 1–20 个不同的步骤');
-  return steps.map((s) => ({ ...s, requiresConfirmation: s.requiresConfirmation || isRisky(s.kind), pauseOnQuestion: !!s.pauseOnQuestion }));
+  return steps.map((s) => ({
+    ...s,
+    requiresConfirmation: s.requiresConfirmation || isRisky(s.kind),
+    pauseOnQuestion: !!s.pauseOnQuestion,
+    ...(isRisky(s.kind) ? { executor: null } : {}),
+  }));
 }
 
 export const sampleSteps: WorkflowStep[] = INITIAL_STEPS.map((s, i) => ({
@@ -163,7 +171,7 @@ export const userActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('understanding'), patch: z.object({ goal: z.string().max(5000).optional(), materials: z.array(z.string().max(500)).max(30).optional(), deliverables: z.array(z.string().max(500)).max(30).optional() }) }),
   z.object({ type: z.literal('materials'), ids: z.array(z.string().uuid()).max(100) }),
   // 确认页里微调某一步；改过之后要先存回 SOP 才能开始。
-  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
+  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), executor: stepExecutorSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
   // 给某一步专门选资料：只影响这件事，不改 SOP。
   z.object({ type: z.literal('stepMaterials'), stepId: z.string(), ids: z.array(z.string().uuid()).max(30) }),
   z.object({ type: z.literal('reunderstand') }),
@@ -292,7 +300,7 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       const patch = Object.fromEntries(Object.entries(action.patch).filter(([, v]) => v !== undefined));
       if (!Object.keys(patch).length) return source;
       Object.assign(step, patch);
-      if (isRisky(step.kind)) step.requiresConfirmation = true;
+      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; }
       s.understanding.plan = s.steps.map((x) => x.title);
       s.sopDirty = true; s.edited = [...new Set([...s.edited, `step:${step.id}`])];
       return record(s, `你调整了步骤「${step.title}」`);

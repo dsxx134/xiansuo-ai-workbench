@@ -209,6 +209,7 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
     outputName: s.outputName ?? '',
     outputPath: cleanCategory(s.outputPath ?? ''),
     ...(s.skill !== undefined ? { skill: s.skill } : {}),
+    ...(s.executor !== undefined ? { executor: s.executor } : {}),
   }));
 
   const pick = {

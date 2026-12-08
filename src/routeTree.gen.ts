@@ -36,6 +36,11 @@ import { Route as ResultsIndexRouteImport } from './routes/results/index'
 import { Route as ResultsIdRouteImport } from './routes/results/$id'
 import { Route as TasksIndexRouteImport } from './routes/tasks/index'
 import { Route as DotlovableOauthConsentRouteImport } from './routes/[.]lovable.oauth.consent'
+import { Route as ApiBridgeCompleteRouteImport } from './routes/api/bridge/complete'
+import { Route as ApiBridgeFailRouteImport } from './routes/api/bridge/fail'
+import { Route as ApiBridgeHeartbeatRouteImport } from './routes/api/bridge/heartbeat'
+import { Route as ApiBridgePollRouteImport } from './routes/api/bridge/poll'
+import { Route as ApiBridgeProgressRouteImport } from './routes/api/bridge/progress'
 import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
 import { Route as PlaybooksIdVersionsRouteImport } from './routes/playbooks_.$id.versions'
 import { Route as TasksIdIndexRouteImport } from './routes/tasks/$id/index'
@@ -178,6 +183,31 @@ const DotlovableOauthConsentRoute = DotlovableOauthConsentRouteImport.update({
   path: '/.lovable/oauth/consent',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBridgeCompleteRoute = ApiBridgeCompleteRouteImport.update({
+  id: '/api/bridge/complete',
+  path: '/api/bridge/complete',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiBridgeFailRoute = ApiBridgeFailRouteImport.update({
+  id: '/api/bridge/fail',
+  path: '/api/bridge/fail',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiBridgeHeartbeatRoute = ApiBridgeHeartbeatRouteImport.update({
+  id: '/api/bridge/heartbeat',
+  path: '/api/bridge/heartbeat',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiBridgePollRoute = ApiBridgePollRouteImport.update({
+  id: '/api/bridge/poll',
+  path: '/api/bridge/poll',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiBridgeProgressRoute = ApiBridgeProgressRouteImport.update({
+  id: '/api/bridge/progress',
+  path: '/api/bridge/progress',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPublicHealthRoute = ApiPublicHealthRouteImport.update({
   id: '/api/public/health',
   path: '/api/public/health',
@@ -227,6 +257,11 @@ export interface FileRoutesByFullPath {
   '/results/': typeof ResultsIndexRoute
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
+  '/api/bridge/complete': typeof ApiBridgeCompleteRoute
+  '/api/bridge/fail': typeof ApiBridgeFailRoute
+  '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/poll': typeof ApiBridgePollRoute
+  '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -260,6 +295,11 @@ export interface FileRoutesByTo {
   '/results': typeof ResultsIndexRoute
   '/tasks': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
+  '/api/bridge/complete': typeof ApiBridgeCompleteRoute
+  '/api/bridge/fail': typeof ApiBridgeFailRoute
+  '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/poll': typeof ApiBridgePollRoute
+  '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -294,6 +334,11 @@ export interface FileRoutesById {
   '/results/': typeof ResultsIndexRoute
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
+  '/api/bridge/complete': typeof ApiBridgeCompleteRoute
+  '/api/bridge/fail': typeof ApiBridgeFailRoute
+  '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/poll': typeof ApiBridgePollRoute
+  '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/playbooks_/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
@@ -329,6 +374,11 @@ export interface FileRouteTypes {
     | '/results/'
     | '/tasks/'
     | '/.lovable/oauth/consent'
+    | '/api/bridge/complete'
+    | '/api/bridge/fail'
+    | '/api/bridge/heartbeat'
+    | '/api/bridge/poll'
+    | '/api/bridge/progress'
     | '/api/public/health'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
@@ -362,6 +412,11 @@ export interface FileRouteTypes {
     | '/results'
     | '/tasks'
     | '/.lovable/oauth/consent'
+    | '/api/bridge/complete'
+    | '/api/bridge/fail'
+    | '/api/bridge/heartbeat'
+    | '/api/bridge/poll'
+    | '/api/bridge/progress'
     | '/api/public/health'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
@@ -395,6 +450,11 @@ export interface FileRouteTypes {
     | '/results/'
     | '/tasks/'
     | '/.lovable/oauth/consent'
+    | '/api/bridge/complete'
+    | '/api/bridge/fail'
+    | '/api/bridge/heartbeat'
+    | '/api/bridge/poll'
+    | '/api/bridge/progress'
     | '/api/public/health'
     | '/playbooks_/$id/versions'
     | '/tasks/$id/confirm'
@@ -429,6 +489,11 @@ export interface RootRouteChildren {
   ResultsIndexRoute: typeof ResultsIndexRoute
   TasksIndexRoute: typeof TasksIndexRoute
   DotlovableOauthConsentRoute: typeof DotlovableOauthConsentRoute
+  ApiBridgeCompleteRoute: typeof ApiBridgeCompleteRoute
+  ApiBridgeFailRoute: typeof ApiBridgeFailRoute
+  ApiBridgeHeartbeatRoute: typeof ApiBridgeHeartbeatRoute
+  ApiBridgePollRoute: typeof ApiBridgePollRoute
+  ApiBridgeProgressRoute: typeof ApiBridgeProgressRoute
   ApiPublicHealthRoute: typeof ApiPublicHealthRoute
   PlaybooksIdVersionsRoute: typeof PlaybooksIdVersionsRoute
   TasksIdConfirmRoute: typeof TasksIdConfirmRoute
@@ -626,6 +691,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DotlovableOauthConsentRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/bridge/complete': {
+      id: '/api/bridge/complete'
+      path: '/api/bridge/complete'
+      fullPath: '/api/bridge/complete'
+      preLoaderRoute: typeof ApiBridgeCompleteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/bridge/fail': {
+      id: '/api/bridge/fail'
+      path: '/api/bridge/fail'
+      fullPath: '/api/bridge/fail'
+      preLoaderRoute: typeof ApiBridgeFailRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/bridge/heartbeat': {
+      id: '/api/bridge/heartbeat'
+      path: '/api/bridge/heartbeat'
+      fullPath: '/api/bridge/heartbeat'
+      preLoaderRoute: typeof ApiBridgeHeartbeatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/bridge/poll': {
+      id: '/api/bridge/poll'
+      path: '/api/bridge/poll'
+      fullPath: '/api/bridge/poll'
+      preLoaderRoute: typeof ApiBridgePollRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/bridge/progress': {
+      id: '/api/bridge/progress'
+      path: '/api/bridge/progress'
+      fullPath: '/api/bridge/progress'
+      preLoaderRoute: typeof ApiBridgeProgressRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/health': {
       id: '/api/public/health'
       path: '/api/public/health'
@@ -687,6 +787,11 @@ const rootRouteChildren: RootRouteChildren = {
   ResultsIndexRoute: ResultsIndexRoute,
   TasksIndexRoute: TasksIndexRoute,
   DotlovableOauthConsentRoute: DotlovableOauthConsentRoute,
+  ApiBridgeCompleteRoute: ApiBridgeCompleteRoute,
+  ApiBridgeFailRoute: ApiBridgeFailRoute,
+  ApiBridgeHeartbeatRoute: ApiBridgeHeartbeatRoute,
+  ApiBridgePollRoute: ApiBridgePollRoute,
+  ApiBridgeProgressRoute: ApiBridgeProgressRoute,
   ApiPublicHealthRoute: ApiPublicHealthRoute,
   PlaybooksIdVersionsRoute: PlaybooksIdVersionsRoute,
   TasksIdConfirmRoute: TasksIdConfirmRoute,

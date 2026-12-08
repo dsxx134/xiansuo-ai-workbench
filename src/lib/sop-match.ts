@@ -1,6 +1,7 @@
 // AI 选做法时的纯规则：以它交出的步骤为准，不以它的说法为准。
 // 说“要补一步”却没把这一步写进步骤，算不合格：先让它改一次，仍不一致就不展示这句说法。
 import { skillRefKey } from './skills';
+import { executorKey } from './device-bridge';
 import type { WorkflowStep } from './workbench-engine';
 
 export type DraftStep = Omit<WorkflowStep, 'id'>;
@@ -13,14 +14,16 @@ export const DETAIL_SHOWN = 400;
 const FIELDS = ['detail', 'kind', 'requiresConfirmation', 'pauseOnQuestion', 'output', 'ask', 'outputName', 'outputPath'] as const;
 const key = (s: { title: string }) => s.title.trim();
 const skillKey = (s: DraftStep) => skillRefKey(s.skill);
-const same = (a: DraftStep, b: DraftStep) => FIELDS.every((f) => String(a[f]).trim() === String(b[f]).trim()) && [...a.needs].sort().join() === [...b.needs].sort().join() && skillKey(a) === skillKey(b);
+const execKey = (s: DraftStep) => executorKey(s.executor);
+const same = (a: DraftStep, b: DraftStep) => FIELDS.every((f) => String(a[f]).trim() === String(b[f]).trim()) && [...a.needs].sort().join() === [...b.needs].sort().join() && skillKey(a) === skillKey(b) && execKey(a) === execKey(b);
 
 // 没被改动的步骤换回原文（模型只看到了说明的开头）。
 export function restoreSteps(before: DraftStep[], after: DraftStep[]): DraftStep[] {
   return after.map((s) => {
     const o = before.find((b) => key(b) === key(s));
-    // 模型看不到也不改 Skill 引用：同名步骤沿用原来的引用。
+    // 模型看不到也不改 Skill 与远程设备执行器引用：同名步骤沿用原来的引用。
     if (o?.skill && s.skill === undefined) s = { ...s, skill: o.skill };
+    if (o?.executor && s.executor === undefined) s = { ...s, executor: o.executor };
     return o && o.detail.length > DETAIL_SHOWN && o.detail.slice(0, DETAIL_SHOWN).trim() === s.detail.trim() ? { ...s, detail: o.detail } : s;
   });
 }

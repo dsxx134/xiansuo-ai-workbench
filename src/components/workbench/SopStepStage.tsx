@@ -7,6 +7,8 @@ import { OUTPUT_KINDS, stepSchema, type WorkflowStep } from "@/lib/workbench-eng
 import { CategoryPicker } from "./CategoryPicker";
 import { useLocalSkills } from "./LocalSkillsCard";
 import { useSavedSkills } from "./SkillsBoard";
+import { useBridgeState } from "./DeviceBridgeCard";
+import { BRIDGE_AGENT_PRESETS, BRIDGE_ROLE_LABEL, executorLabel, isDeviceExecutor } from "@/lib/device-bridge";
 import { skillRefKey, type SkillRef } from "@/lib/skills";
 
 const RISKY = ["publish", "contact", "spend"];
@@ -31,6 +33,38 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
   const risky = RISKY.includes(step.kind);
   const { data: skillData } = useLocalSkills();
   const { data: savedSkills } = useSavedSkills();
+  const { data: bridgeData } = useBridgeState(false);
+  const bridgeDevices = bridgeData?.devices ?? [];
+  const execIsDevice = !risky && isDeviceExecutor(step.executor);
+  const pickedDevice = execIsDevice ? bridgeDevices.find((d) => d.id === step.executor?.deviceId) : bridgeDevices[0];
+  const agentOptionsFor = (deviceId: string) => {
+    const dev = bridgeDevices.find((d) => d.id === deviceId);
+    const merged = [...(dev?.agents ?? [])];
+    for (const p of BRIDGE_AGENT_PRESETS) {
+      if (!merged.some((x) => x.id === p.id)) merged.push({ id: p.id, label: p.label, kind: p.kind, available: false, detail: p.hint });
+    }
+    return merged;
+  };
+  const setDeviceExec = (deviceId: string, agentId?: string, cwd?: string) => {
+    if (!deviceId) {
+      onPatch(step.id, { executor: null });
+      return;
+    }
+    const dev = bridgeDevices.find((d) => d.id === deviceId);
+    const opts = agentOptionsFor(deviceId);
+    const chosenId = agentId || step.executor?.agentId || opts.find((a) => a.available)?.id || opts[0]?.id || "deepseek";
+    const chosen = opts.find((a) => a.id === chosenId);
+    onPatch(step.id, {
+      executor: {
+        mode: "device",
+        deviceId,
+        deviceName: dev?.name || step.executor?.deviceName || "指定设备",
+        agentId: chosenId,
+        agentLabel: chosen?.label || step.executor?.agentLabel || chosenId,
+        cwd: (cwd ?? step.executor?.cwd ?? "").slice(0, 300),
+      },
+    });
+  };
   const skillOptions: { key: string; ref: SkillRef; title: string }[] = [
     ...(savedSkills ?? []).map((k) => { const ref = { id: k.id, name: k.name }; return { key: skillRefKey(ref), ref, title: k.name }; }),
     ...(skillData?.dirs ?? []).flatMap((d) => d.skills.map((k) => { const ref = { dir: d.dir, name: k.name }; return { key: skillRefKey(ref), ref, title: `${k.title}（电脑文件夹）` }; })),
@@ -98,6 +132,53 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                   </select>
                   {!skillOptions.length && <span className="mt-1 block text-[11px]">还没有 Skill，先到左侧「Skill」板块添加。</span>}
                 </label>
+              )}
+              {!risky && (bridgeDevices.length > 0 || execIsDevice) && (
+                <div className="space-y-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground">
+                  <span className="block font-medium text-foreground">执行设备与 Agent</span>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      aria-label={`第 ${idx + 1} 步执行设备`}
+                      value={execIsDevice ? (step.executor?.deviceId ?? "") : ""}
+                      onChange={(e) => setDeviceExec(e.target.value)}
+                      className="h-8 min-w-40 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                    >
+                      <option value="">工作台内置 AI（默认）</option>
+                      {execIsDevice && !pickedDevice && (
+                        <option value={step.executor!.deviceId}>{step.executor!.deviceName || "已解绑设备"}（未找到）</option>
+                      )}
+                      {bridgeDevices.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}（{BRIDGE_ROLE_LABEL[d.role]} · {d.online ? "在线" : "离线"}）
+                        </option>
+                      ))}
+                    </select>
+                    {execIsDevice && (
+                      <select
+                        aria-label={`第 ${idx + 1} 步目标 Agent`}
+                        value={step.executor?.agentId ?? ""}
+                        onChange={(e) => setDeviceExec(step.executor!.deviceId, e.target.value)}
+                        className="h-8 min-w-44 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                      >
+                        {agentOptionsFor(step.executor!.deviceId).map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.label}{a.available ? "" : "（待检查）"}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  {execIsDevice && (
+                    <Input
+                      aria-label={`第 ${idx + 1} 步工作目录`}
+                      value={step.executor?.cwd ?? ""}
+                      maxLength={300}
+                      onChange={(e) => setDeviceExec(step.executor!.deviceId, step.executor!.agentId, e.target.value)}
+                      placeholder="设备工作目录 cwd（可选，留空用设备默认目录）"
+                      className="h-8 bg-card text-xs text-foreground"
+                    />
+                  )}
+                </div>
               )}
             </div>
 
@@ -170,7 +251,9 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground">
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <Wrench className="size-3 shrink-0 text-primary/70" />
-                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">{risky ? "人工拍板门控" : "默认：工作台内置 AI"}</span>
+                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">
+                    {risky ? "人工拍板门控" : execIsDevice ? `远程执行：${executorLabel(step.executor)}` : "工作台内置 AI"}
+                  </span>
                   {step.skill && <span className="rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">已绑 Skill：{skillLabel}</span>}
                 </div>
                 {!risky && (
