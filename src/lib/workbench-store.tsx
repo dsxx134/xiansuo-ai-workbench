@@ -12,6 +12,7 @@ import { aiStream, isAbortError } from './ai-stream';
 import { isAuthError } from './preview-session';
 import type { ImportedMaterial } from './csv';
 import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask, resultsFor, upgradeState, type ImageRef, type TaskState, type UserAction } from './workbench-engine';
+import { isDeviceExecutor } from './device-bridge';
 import { addKnowledgeFolder, adoptMemoryToSop, adoptSop, changeTaskLayout, clearChat, createKnowledgeFile, createTask, deleteCategory, deleteMaterial, deleteMaterials, deleteMemory, deletePlaybook, deleteResult, deleteTasks, emptyTrash, wipeMyData, getWorkspace, getWorkspaceWatermark, importMaterials, mutateTask, purgeMaterials, restoreMaterials, saveMaterial, saveMemory, saveResult, saveSettings, saveViewPrefs, settleMemory, suggestKnowledgePlacement } from './workbench.functions';
 import { createWorkspaceBroadcaster, isConflictError } from './workspace-sync';
 import { applyChanges, stageOf, turnOf, type Layout, type LayoutChange, type TaskViewPref, type WorkflowStatus } from './task-tree';
@@ -71,6 +72,7 @@ interface Ctx {
   demoMode: boolean; setDemoMode: (on: boolean) => Promise<void>; mask: (text: string) => string;
   submit: (input: string, opts?: { playbookId?: string | null; sample?: boolean; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
   act: (action: UserAction, remarks?: RemarkInput[]) => Promise<boolean>;
+  runStepNow: () => Promise<void>;
   // 把确认页里的步骤定成你自己的 SOP；已有相近的一套时先返回它们，让你选并入还是新建。
   adoptSop: (o: { mode: 'new' | 'version' | 'original'; title?: string; targetId?: string; force?: boolean }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
   kbPaths: string[]; addFolder: (path: string) => Promise<boolean>;
@@ -313,7 +315,13 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
       return once('/api/understand');
     }
     if (task.status !== 'running' || task.paused || task.working) return;
-    if (pendingWork(task)) { if (task.sample) return later({ type: 'sample' }, 1200); return once('/api/run-step'); }
+    const workStep = pendingWork(task);
+    if (workStep) {
+      if (task.sample) return later({ type: 'sample' }, 1200);
+      // 绑定了远程设备执行的步骤不自动跑内置 AI，交给任务页 RemoteStepCard 唤醒对应设备（或由机主手动切回内置 AI）。
+      if (isDeviceExecutor(workStep.executor)) return;
+      return once('/api/run-step');
+    }
     return later({ type: 'tick' }, 500);
   }, [inTask, selected?.id, selected?.revision, busy, task.status, task.paused, task.working, task.error]);
 
@@ -368,6 +376,12 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     pendingCount: workspace.tasks.filter((t) => turnOf(stageOf(stateOf(t))) === 'mine').length,
     hasMore: workspace.taskCount > workspace.tasks.length || workspace.resultCount > workspace.results.length,
     submit, act, refresh, returnTo, setReturnTo, chatHandoff, setChatHandoff,
+    runStepNow: async () => {
+      const snap = live.current;
+      const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
+      if (!row || snap.busy) return;
+      await aiRef.current('/api/run-step', row);
+    },
     syncChatSessions: (chatSessions) => setWorkspace((w) => ({
       ...w,
       settings: w.settings

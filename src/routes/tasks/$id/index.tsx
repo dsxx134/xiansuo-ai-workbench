@@ -3,7 +3,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { DocArea, PlaceholderText } from "@/components/workbench/DocArea";
 import { plainText } from "@/lib/doc-text";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
-import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, LayoutGrid, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
+import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Laptop, LayoutGrid, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
@@ -18,6 +18,8 @@ import { TaskConfirm } from "@/components/workbench/TaskConfirm";
 import { ReviewPanel } from "@/components/workbench/ReviewPanel";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
 import { AiProgressCard, ScrollToBottomButton, TaskChatPanel } from "@/components/workbench/TaskChatPanel";
+import { RemoteStepCard } from "@/components/workbench/RemoteStepCard";
+import { useBridgeState } from "@/components/workbench/DeviceBridgeCard";
 import { useChatOpen, useWide } from "@/components/workbench/ChatPanel";
 import { ATTACHED_ONLY, answerKey, answerRemarks, composeAnswers, prefill, questionCount, type QuestionGroup } from "@/lib/answers";
 import type { RemarkInput } from "@/lib/remark-graph";
@@ -56,6 +58,8 @@ function TaskPage() {
   const [chatOpen, setChatOpen] = useChatOpen(true);
   const [openCard, setOpenCard] = useState<string | null>(null);
   const [bubbleOpen, setBubbleOpen] = useState(true);
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const { data: bridgeState } = useBridgeState(false);
   const wide = useWide();
   const [learned, setLearned] = useState<{ n: number; text: string } | null>(null);
   // 流里出现新东西（新产出、新的待决定、换了一步）时，滚到“现在”这一段的开头，不用自己往下找。
@@ -318,6 +322,11 @@ function TaskPage() {
           {t.status === "running" && !wb.ai.active && (
             <Button variant="outline" size="sm" disabled={wb.busy} onClick={() => void wb.act({ type: t.paused ? "resume" : "pause" })}>{t.paused ? <><Play className="size-4" />继续</> : <><Pause className="size-4" />暂停</>}</Button>
           )}
+          {!t.sample && t.status === "running" && doing && !isHumanKind(doing.kind) && !t.outputs.some((o) => o.stepId === doing.id) && (bridgeState?.devices.length ?? 0) > 0 && !remoteOpen && (
+            <Button variant="outline" size="sm" disabled={wb.busy} onClick={() => setRemoteOpen(true)} data-testid="task-remote-open">
+              <Laptop className="size-4" />交给远程设备
+            </Button>
+          )}
           {t.status === "done" && <Button asChild><Link to="/tasks">回任务清单看成果</Link></Button>}
           </div>
         </div>
@@ -352,6 +361,18 @@ function TaskPage() {
           </div>
         )}
         {t.paused && !t.error && t.status === "running" && <p className="mt-6 rounded-xl bg-muted p-4 text-sm text-muted-foreground">这件事现在停着。点“继续”后 AI 才会接着做下一步。</p>}
+        {!t.sample && doing && !isHumanKind(doing.kind) && t.status === "running" && (
+          <RemoteStepCard
+            taskId={id}
+            revision={wb.tasks.find((x) => x.id === id)?.revision ?? 0}
+            step={doing}
+            paused={t.paused}
+            working={t.working}
+            hasOutput={t.outputs.some((o) => o.stepId === doing.id)}
+            forceShow={remoteOpen}
+            onHide={() => setRemoteOpen(false)}
+          />
+        )}
         {t.status === "done" && !t.sample && wb.userId && <ReviewPanel taskId={id} />}
         {t.status === "done" && !t.sample && !t.playbookId && wb.userId && (
           <div className="mt-4 rounded-xl border border-border bg-card p-4 text-sm">

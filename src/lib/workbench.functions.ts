@@ -5,6 +5,7 @@ import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
 import { skillViewPrefSchema, sopViewPrefSchema } from './board-filters';
 import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
 import { kbShape } from './settings-shape';
+import { stripBridgeSecrets } from './device-bridge';
 import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
 import { MEMORY_CATEGORIES, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
@@ -42,9 +43,11 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
   for (const r of all) if (r.error) throw new Error(r.error.message);
   const activeMats = ((all[5].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
   const trashedMats = ((all[8].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
+  const rawKb = all[4].data ? kbShape.parse(all[4].data.kb) : null;
+  const safeKb = rawKb ? { ...rawKb, bridge: stripBridgeSecrets(rawKb.bridge) } : null;
   return {
     tasks: (all[0].data ?? []).map((t) => ({ ...t, state: json(upgradeState(t.state)) })), results: all[1].data ?? [], playbooks: all[2].data ?? [], versions: all[3].data ?? [],
-    settings: all[4].data ? { ...all[4].data, kb: json(kbShape.parse(all[4].data.kb)) } : null,
+    settings: all[4].data ? { ...all[4].data, kb: json(safeKb) } : null,
     // 知识库文件正文留在云端，页面只拿开头用于识别和搜索。
     materials: activeMats, taskCount: all[0].count ?? 0, resultCount: all[1].count ?? 0,
     chat: (all[6].data ?? []).reverse().map((m) => ({ id: m.id, surface: m.surface, role: m.role, content: m.content, suggestions: z.array(z.string()).catch([]).parse(m.suggestions), created_at: m.created_at })),
