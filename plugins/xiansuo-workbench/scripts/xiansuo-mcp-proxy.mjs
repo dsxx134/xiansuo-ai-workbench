@@ -4,6 +4,7 @@
 //   node xiansuo-mcp-proxy.mjs --login <mcp-url>  # 立刻触发 OAuth 登录授权检查并退出
 //   node xiansuo-mcp-proxy.mjs --logout <mcp-url> # 清除本机缓存的 OAuth 凭证
 import { createInterface } from 'node:readline';
+import { handleProxyJsonRpcWithMcpApp } from './mcp-app-bridge.mjs';
 import { clearStoredToken, McpOAuthProxyClient } from './oauth-proxy-lib.mjs';
 
 const args = process.argv.slice(2);
@@ -63,7 +64,11 @@ rl.on('line', (line) => {
 
   void (async () => {
     try {
-      const responses = await client.sendJsonRpc(msg);
+      const responses = await handleProxyJsonRpcWithMcpApp(
+        msg,
+        (upstreamMsg) => client.sendJsonRpc(upstreamMsg),
+        { mcpUrl: urlArg },
+      );
       for (const r of responses) {
         writeOut(r);
       }
