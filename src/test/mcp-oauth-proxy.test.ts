@@ -239,7 +239,7 @@ describe('MCP OAuth 自动跳转登录代理', () => {
     expect((r5[0] as { id?: number })?.id).toBe(5);
   });
 
-  it('install-agy-plugin.mjs --mcp-url 自动写入代理与 sync_workbench_delta eager 配置，且不破坏其他 MCP 项', () => {
+  it('install-agy-plugin.mjs --mcp-url 自动写入代理配置（默认标准 lazy 避免 eager 过滤），且不破坏其他 MCP 项', () => {
     const dir = makeTempDir('xiansuo-install-');
     const pluginOut = join(dir, 'plugin');
     const mcpCfgPath = join(dir, 'mcp_config.json');
@@ -258,7 +258,7 @@ describe('MCP OAuth 自动跳转登录代理', () => {
     expect(cfg.mcpServers['xiansuo-ai'].command).toBe('node');
     expect(cfg.mcpServers['xiansuo-ai'].args[0]).toBe(join(pluginOut, 'scripts', 'xiansuo-mcp-proxy.mjs'));
     expect(cfg.mcpServers['xiansuo-ai'].args[1]).toBe('https://example.test/mcp');
-    expect(cfg.mcpServers['xiansuo-ai'].tools).toEqual({ sync_workbench_delta: { eager: true } });
+    expect(cfg.mcpServers['xiansuo-ai'].tools).toBeUndefined();
 
     // 验证 saveStoredToken 也能按 URL 规范化去尾斜杠读写
     const storePath = join(dir, 'tokens.json');

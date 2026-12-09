@@ -24,7 +24,7 @@ function flagValue(name) {
 
 const uninstall = args.includes('--uninstall');
 const cleanupLegacy = args.includes('--cleanup-legacy');
-const noEager = args.includes('--no-eager');
+const eagerDelta = args.includes('--eager');
 const customDir = flagValue('--dir');
 const mcpUrl = flagValue('--mcp-url').trim();
 const mcpName = flagValue('--mcp-name').trim() || 'xiansuo-ai';
@@ -75,7 +75,7 @@ if (mcpUrl) {
   servers[mcpName] = {
     command: 'node',
     args: [proxyScript, mcpUrl],
-    ...(noEager ? {} : { tools: { sync_workbench_delta: { eager: true } } }),
+    ...(eagerDelta ? { tools: { sync_workbench_delta: { eager: true } } } : {}),
   };
   const nextCfg = { ...cfg, mcpServers: servers };
   const tmpPath = `${mcpConfigPath}.${process.pid}.${Date.now()}.tmp`;
