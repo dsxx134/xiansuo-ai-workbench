@@ -1,11 +1,11 @@
 {
   "name": "xiansuo-workbench",
   "displayName": "线索 AI 工作台协同插件",
-  "version": "1.0.0",
-  "description": "原生 Antigravity 工作台协同插件：会话启动注入活快照、近因区按需提醒、写入工具记账与 Stop 强兜底，确保口头提出的增量业务事实、改稿偏好与排期任务显式回写工作台。",
+  "version": "1.1.0",
+  "description": "原生 Antigravity 工作台协同插件：开窗注入活快照、极简防漏同步护栏，并内置 /morning、/daily-moments、/capture 快捷指令。",
   "suggestedPrompts": [
-    "查一下工作台当前等我处理的任务，帮我按优先级排个顺序",
-    "把刚才这段新业务口径和我的改稿偏好一起同步进工作台",
-    "按工作台现有的业务 SOP 起草今天的交付内容并交回待确认"
+    "/morning 查看今天工作台等你处理的任务并排好顺序",
+    "/daily-moments 按工作台里的朋友圈 SOP 和写作 Skill 起草今天的内容",
+    "/capture 把刚聊的新口径、改稿要求和临时待办一次写进工作台"
   ]
 }

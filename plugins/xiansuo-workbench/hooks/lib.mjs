@@ -71,7 +71,7 @@ export function extractWriteToolFromCall(toolCall) {
 
 export function hasSyncReceipt(text) {
   const s = String(text ?? '');
-  return /工作台同步回执|本轮无新增业务增量|无需写入工作台|无增量业务内容/.test(s);
+  return /已同步工作台|已记入工作台|未改动工作台|无需写入工作台|工作台同步回执|本轮无新增业务增量|无增量业务内容/.test(s);
 }
 
 export function defaultSnapshotPath() {
@@ -204,7 +204,7 @@ export function handleSessionStart(_payload, opts = {}) {
     : loadSnapshotSummary(opts.snapshotPath);
   const lines = [
     '[线索 AI 工作台插件已启用]',
-    '规则摘要：凡涉及业务运营、写文案、排期建任务、改稿偏好或新增业务口径时，先查工作台真源，再优先通过 xiansuo-ai MCP 工具 sync_workbench_delta（或 post_workbench_reply 的 deltas）单次显式回写知识库/待确认调优/任务，并在回复末尾附「工作台同步回执」。纯底层代码修改不打扰。',
+    '规则摘要：涉及业务运营、写文案、排期建任务、改稿偏好或新增业务口径时，先查工作台真源，再优先通过 xiansuo-ai MCP 工具 sync_workbench_delta（或 post_workbench_reply 的 deltas）单次显式回写；写完用一行极简提示交代即可（如「✅ 已同步工作台：…」），不写冗长内部腔。纯底层代码修改不打扰。',
   ];
   if (summary) lines.push(summary);
   return {
@@ -239,10 +239,10 @@ export function handlePreInvocation(payload, _opts = {}) {
       {
         systemMessage: {
           systemMessage: [
-            `[工作台增量同步强提醒 | 命中信号：${cls.signals.join('、')}]`,
-            '1. 禁止只在聊天里口头答应或复述而不写入工作台。',
-            '2. 凡本轮包含新业务事实、客户口径、改稿偏好、夸奖样张或排期任务，回复前必须先调用 sync_workbench_delta（或对应工作台写入 MCP）同步，且不得代人确认/固化/删库。',
-            '3. 回复末尾必须附一段「**工作台同步回执**」（若核实后确无新增增量，也必须写明「工作台同步回执：本轮无新增业务增量」）。',
+            `[工作台增量提醒 | 命中：${cls.signals.join('、')}]`,
+            '1. 禁止只在聊天里口头答应而不写入工作台。',
+            '2. 凡本轮包含新业务事实、客户口径、改稿偏好、夸奖样张或排期任务，回复前先调用 sync_workbench_delta（或对应工作台写入 MCP）同步，且不代人确认/固化/删库。',
+            '3. 同步完成后在回复里用一行极简提示带过即可（如「✅ 已同步工作台：…」；若纯讨论确无增量，顺手带一句「无需写入工作台」），不要堆内部汇报腔。',
           ].join('\n'),
         },
       },
@@ -294,6 +294,6 @@ export function handleStop(payload) {
   return {
     decision: 'continue',
     reason:
-      '本轮识别到工作台/业务增量信号，但你尚未调用任何 xiansuo-ai 写入工具，回复末尾也未附「工作台同步回执」。请立即调用 sync_workbench_delta 将新增业务口径、待确认调优或任务补充写回工作台并附上「**工作台同步回执**」（如经核实确实无需写入，请补全说明「工作台同步回执：本轮无新增业务增量」）。',
+      '本轮识别到业务/工作台增量信号，但尚未调用任何 xiansuo-ai 写入工具，回复中也未交代是否已同步工作台。若存在新增业务口径、偏好或排期，请立即调用 sync_workbench_delta 写回并在回复里用一行极简提示说明（如「✅ 已同步工作台：…」）；如确属纯讨论无需落库，补一句「无需写入工作台」即可。',
   };
 }

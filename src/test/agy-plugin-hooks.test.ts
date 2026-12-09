@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -83,7 +83,9 @@ describe('Antigravity 工作台插件钩子分类与工具识别', () => {
     ).toBeNull();
   });
 
-  it('hasSyncReceipt 与 loadSnapshotSummary 正确处理回执标记和 7 天过期快照', () => {
+  it('hasSyncReceipt 与 loadSnapshotSummary 正确处理极简同步标记、旧回执标记和 7 天过期快照', () => {
+    expect(hasSyncReceipt('正文完成。\n✅ 已同步工作台：新增 1 份资料')).toBe(true);
+    expect(hasSyncReceipt('纯规划讨论，无需写入工作台。')).toBe(true);
     expect(hasSyncReceipt('正文完成。\n**工作台同步回执**\n- 知识库：新建《报价》')).toBe(true);
     expect(hasSyncReceipt('工作台同步回执：本轮无新增业务增量')).toBe(true);
     expect(hasSyncReceipt('好的，我帮你改好了')).toBe(false);
@@ -129,7 +131,7 @@ describe('Antigravity 四段式钩子闭环与 CLI 真实执行', () => {
       lastUserInput: '以后我们的客单价统一按 9800 写，同步到工作台',
     };
     const pre0 = handlePreInvocation(basePre);
-    expect(pre0.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('工作台增量同步强提醒');
+    expect(pre0.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('工作台增量提醒');
     expect(handlePreInvocation({ ...basePre, invocationNum: 1 })).toEqual({});
 
     writeFileSync(transcriptPath, `${JSON.stringify({ role: 'assistant', text: '好的，我记住了！' })}\n`);
@@ -277,5 +279,15 @@ describe('Antigravity 四段式钩子闭环与 CLI 真实执行', () => {
       continuationActive: false,
     });
     expect(blockedCrossTurn.decision).toBe('continue');
+  });
+
+  it('内置快捷指令技能（morning / daily-moments / capture）齐备且带有效 frontmatter', () => {
+    for (const name of ['morning', 'daily-moments', 'capture', 'xiansuo-workbench-commander']) {
+      const p = resolve(process.cwd(), 'plugins/xiansuo-workbench/skills', name, 'SKILL.md');
+      expect(existsSync(p)).toBe(true);
+      const text = readFileSync(p, 'utf8');
+      expect(text).toMatch(new RegExp(`^---\\s*[\\s\\S]*name:\\s*${name}\\b`));
+      expect(text).toMatch(/description:\s*.+/);
+    }
   });
 });
