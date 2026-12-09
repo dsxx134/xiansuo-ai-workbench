@@ -5,7 +5,7 @@
 //   Git Worktree 并行隔离、以及基于允许列表的 DeepSeek / Claude / Codex / Hermes / agy / ffmpeg 录屏执行。
 import { spawn } from 'node:child_process';
 import { constants as fsConst } from 'node:fs';
-import { access, copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -878,9 +878,16 @@ async function runDoctor(configPath) {
   console.log(JSON.stringify({ hostname: os.hostname(), platform: `${process.platform}-${os.arch()}`, configPath, ...telemetry, agents: publicAgents }, null, 2));
 }
 
-async function runRegister({ baseUrl, installToken, homeDir }) {
+function sanitizePeerName(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+}
+
+async function runRegister({ baseUrl, installToken, homeDir, peer }) {
   if (!baseUrl || !installToken) {
-    console.error('用法：node scripts/xiansuo-bridge.mjs register --url <工作台地址> --install-token <xbi_...> [--home <目录>]');
+    console.error('用法：node scripts/xiansuo-bridge.mjs register --url <工作台地址> --install-token <xbi_...> [--home <目录>] [--peer <别名>]');
     process.exit(1);
   }
   const cleanUrl = baseUrl.replace(/\/+$/, '');
@@ -889,8 +896,10 @@ async function runRegister({ baseUrl, installToken, homeDir }) {
     console.error(`[bridge] 注册失败（HTTP ${res.status}）：${res.json?.error || '安装令牌无效或已过期'}`);
     process.exit(1);
   }
-  await mkdir(homeDir, { recursive: true, mode: 0o700 });
-  const credPath = path.join(homeDir, 'credentials.json');
+  const safePeer = sanitizePeerName(peer);
+  const targetDir = safePeer ? path.join(homeDir, 'peers') : homeDir;
+  await mkdir(targetDir, { recursive: true, mode: 0o700 });
+  const credPath = safePeer ? path.join(targetDir, `${safePeer}.json`) : path.join(homeDir, 'credentials.json');
   await writeFile(
     credPath,
     JSON.stringify(
@@ -945,140 +954,226 @@ async function runSetupSidecar({ sidecarId, projectId, enable, homeDir }) {
   }
 }
 
-async function resolveConnection({ baseUrl, token, homeDir }) {
-  const cred = await readJsonSafe(path.join(homeDir, 'credentials.json'));
-  return {
-    baseUrl: (baseUrl || cred.baseUrl || '').trim(),
-    token: (token || cred.token || '').trim(),
+async function loadConnections({ baseUrl, token, homeDir }) {
+  const list = [];
+  const seen = new Set();
+  const push = (label, rawUrl, rawToken) => {
+    const cleanUrl = String(rawUrl || '').trim().replace(/\/+$/, '');
+    const cleanToken = String(rawToken || '').trim();
+    if (!cleanUrl || !cleanToken) return;
+    const sig = `${cleanUrl}\0${cleanToken}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    list.push({ label, sig, baseUrl: cleanUrl, token: cleanToken });
   };
+
+  const cred = await readJsonSafe(path.join(homeDir, 'credentials.json'));
+  push('primary', baseUrl || cred.baseUrl, token || cred.token);
+
+  const peersDir = path.join(homeDir, 'peers');
+  try {
+    const entries = (await readdir(peersDir)).filter((f) => f.endsWith('.json')).sort();
+    for (const file of entries) {
+      const peerCred = await readJsonSafe(path.join(peersDir, file));
+      push(file.replace(/\.json$/, ''), peerCred.baseUrl, peerCred.token);
+    }
+  } catch {
+    // 无 peers 目录时忽略
+  }
+  return list;
 }
 
 async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
-  const conn = await resolveConnection({ baseUrl, token, homeDir });
-  if (!conn.baseUrl || !conn.token) {
+  const initialConns = await loadConnections({ baseUrl, token, homeDir });
+  if (!initialConns.length) {
     console.error('缺少连接凭据。请先运行 register --url <地址> --install-token <xbi_...>，或传 --url 与 --token。');
     process.exit(1);
   }
   await mkdir(homeDir, { recursive: true, mode: 0o700 });
-  const cfg = await readJsonSafe(configPath);
-  let { map, publicAgents } = await detectAdapters(cfg);
   const platform = `${process.platform}-${os.arch()}`;
   const hostname = os.hostname();
-  const activeControllers = new Map();
 
-  console.log(`[bridge] 已启动${inAntigravitySidecar() ? '（官方 Sidecar 模式）' : ''}：${hostname} (${platform}) -> ${conn.baseUrl}`);
-  console.log(`[bridge] 可用适配器：${publicAgents.filter((a) => a.available).map((a) => a.id).join(', ') || '无'}`);
-
-  const sendHeartbeat = async () => {
-    try {
+  let shared = { at: 0, map: new Map(), publicAgents: [], telemetry: {} };
+  let inflightRefresh = null;
+  const refreshShared = async (force = false) => {
+    if (!force && shared.at && Date.now() - shared.at < 5_000) return shared;
+    if (inflightRefresh) return inflightRefresh;
+    inflightRefresh = (async () => {
       const freshCfg = await readJsonSafe(configPath);
       const detected = await detectAdapters(freshCfg);
-      map = detected.map;
-      publicAgents = detected.publicAgents;
       const telemetry = await collectTelemetry(freshCfg, defaultCwd);
-      const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/heartbeat', 'POST', {
-        platform,
-        hostname,
-        agents: publicAgents,
-        ...telemetry,
-      });
-      if (r.status === 401) {
-        console.error('[bridge] 凭据已被工作台断开或登录失效，桥接退出。');
-        process.exit(2);
-      }
-      if (r.ok && Array.isArray(r.json?.cancelJobIds)) {
-        for (const jid of r.json.cancelJobIds) activeControllers.get(jid)?.abort();
-      }
-    } catch (e) {
-      console.error('[bridge] 心跳失败：', e instanceof Error ? e.message : String(e));
-    }
+      shared = { at: Date.now(), map: detected.map, publicAgents: detected.publicAgents, telemetry };
+      return shared;
+    })().finally(() => {
+      inflightRefresh = null;
+    });
+    return inflightRefresh;
   };
 
-  await sendHeartbeat();
-  const hbTimer = setInterval(() => {
-    void sendHeartbeat();
-  }, HEARTBEAT_MS);
-  hbTimer.unref?.();
+  const firstState = await refreshShared(true);
+  console.log(
+    `[bridge] 已启动${inAntigravitySidecar() ? '（官方 Sidecar 模式）' : ''}：${hostname} (${platform}) -> ${initialConns.map((c) => `${c.label}:${c.baseUrl}`).join(', ')}`,
+  );
+  console.log(`[bridge] 可用适配器：${firstState.publicAgents.filter((a) => a.available).map((a) => a.id).join(', ') || '无'}`);
 
-  while (true) {
-    try {
-      const pollRes = await apiJson(conn.baseUrl, conn.token, `/api/bridge/poll?wait=${POLL_WAIT_SEC}`, 'GET');
-      if (pollRes.status === 401) {
-        console.error('[bridge] 凭据已被撤销或失效，退出。');
+  const activeTargets = new Map();
+  const revokedSigs = new Set();
+
+  const startTarget = (conn) => {
+    if (activeTargets.has(conn.sig) || revokedSigs.has(conn.sig)) return;
+    let stopped = false;
+    const activeControllers = new Map();
+    const tag = `[bridge:${conn.label}]`;
+
+    const stopTarget = (reason, markRevoked = false) => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(hbTimer);
+      for (const c of activeControllers.values()) c.abort();
+      activeTargets.delete(conn.sig);
+      if (markRevoked) revokedSigs.add(conn.sig);
+      console.error(`${tag} ${reason}`);
+      if (activeTargets.size === 0 && markRevoked) {
         process.exit(2);
       }
-      if (!pollRes.ok) {
-        await new Promise((r) => setTimeout(r, 3000));
-        continue;
-      }
-      const { job, context } = pollRes.json || {};
-      if (!job) continue;
+    };
 
-      console.log(`[bridge] 收到任务 ${job.id} (${job.agentId} · ${job.kind})`);
-      const ctrl = new AbortController();
-      activeControllers.set(job.id, ctrl);
-      const pendingLogs = [];
-      let lastProgress = '';
-      const flushProgress = async () => {
-        if (!pendingLogs.length && !lastProgress) return;
-        const line = pendingLogs.shift();
-        const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
-          jobId: job.id,
-          ...(lastProgress ? { progress: lastProgress } : {}),
-          ...(line ? { logLine: line } : {}),
-        }).catch(() => null);
-        if (r?.json?.cancelled) ctrl.abort();
-      };
-      const progTimer = setInterval(() => {
-        void flushProgress();
-      }, PROGRESS_MS);
-
+    const sendHeartbeat = async () => {
+      if (stopped) return;
       try {
-        const adapter = map.get(job.agentId);
-        if (!adapter) throw new Error(`未知适配器：${job.agentId}`);
-        const payload = await executeAdapterJob({
-          adapter,
-          job,
-          context,
-          homeDir,
-          defaultCwd,
-          signal: ctrl.signal,
-          onLog: (line) => {
-            lastProgress = line;
-            pendingLogs.push(line);
-          },
+        const snap = await refreshShared(false);
+        const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/heartbeat', 'POST', {
+          platform,
+          hostname,
+          agents: snap.publicAgents,
+          ...snap.telemetry,
         });
-        await flushProgress();
-        if (payload?.mcpAsync) {
-          await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
-            jobId: job.id,
-            deliveryMode: 'mcp_async',
-            ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
-            progress: payload.progress,
-            logLine: payload.progress,
-          });
-          console.log(`[bridge] 任务 ${job.id} 已在 Antigravity App 拉起可见会话 (${payload.conversationId || 'pending'})，等待 MCP 自动交回`);
-        } else {
-          const doneRes = await apiJson(conn.baseUrl, conn.token, '/api/bridge/complete', 'POST', {
-            jobId: job.id,
-            ...payload,
-          });
-          if (!doneRes.ok) throw new Error(doneRes.json?.error || `回传失败 HTTP ${doneRes.status}`);
-          console.log(`[bridge] 任务 ${job.id} 已完成并回传`);
+        if (r.status === 401) {
+          stopTarget('凭据已被工作台断开或登录失效，停止该连接。', true);
+          return;
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[bridge] 任务 ${job.id} 失败：`, msg);
-        await apiJson(conn.baseUrl, conn.token, '/api/bridge/fail', 'POST', { jobId: job.id, message: msg }).catch(() => undefined);
-      } finally {
-        clearInterval(progTimer);
-        activeControllers.delete(job.id);
+        if (r.ok && Array.isArray(r.json?.cancelJobIds)) {
+          for (const jid of r.json.cancelJobIds) activeControllers.get(jid)?.abort();
+        }
+      } catch (e) {
+        console.error(`${tag} 心跳失败：`, e instanceof Error ? e.message : String(e));
       }
-    } catch (e) {
-      console.error('[bridge] 轮询异常：', e instanceof Error ? e.message : String(e));
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-  }
+    };
+
+    const hbTimer = setInterval(() => {
+      void sendHeartbeat();
+    }, HEARTBEAT_MS);
+    hbTimer.unref?.();
+
+    const loopPromise = (async () => {
+      await sendHeartbeat();
+      while (!stopped) {
+        try {
+          const pollRes = await apiJson(conn.baseUrl, conn.token, `/api/bridge/poll?wait=${POLL_WAIT_SEC}`, 'GET');
+          if (pollRes.status === 401) {
+            stopTarget('凭据已被撤销或失效，停止该连接。', true);
+            return;
+          }
+          if (!pollRes.ok) {
+            await new Promise((r) => setTimeout(r, 3000));
+            continue;
+          }
+          const { job, context } = pollRes.json || {};
+          if (!job) continue;
+
+          console.log(`${tag} 收到任务 ${job.id} (${job.agentId} · ${job.kind})`);
+          const ctrl = new AbortController();
+          activeControllers.set(job.id, ctrl);
+          const pendingLogs = [];
+          let lastProgress = '';
+          const flushProgress = async () => {
+            if (!pendingLogs.length && !lastProgress) return;
+            const line = pendingLogs.shift();
+            const r = await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
+              jobId: job.id,
+              ...(lastProgress ? { progress: lastProgress } : {}),
+              ...(line ? { logLine: line } : {}),
+            }).catch(() => null);
+            if (r?.json?.cancelled) ctrl.abort();
+          };
+          const progTimer = setInterval(() => {
+            void flushProgress();
+          }, PROGRESS_MS);
+
+          try {
+            const snap = await refreshShared(false);
+            const adapter = snap.map.get(job.agentId);
+            if (!adapter) throw new Error(`未知适配器：${job.agentId}`);
+            const payload = await executeAdapterJob({
+              adapter,
+              job,
+              context,
+              homeDir,
+              defaultCwd,
+              signal: ctrl.signal,
+              onLog: (line) => {
+                lastProgress = line;
+                pendingLogs.push(line);
+              },
+            });
+            await flushProgress();
+            if (payload?.mcpAsync) {
+              await apiJson(conn.baseUrl, conn.token, '/api/bridge/progress', 'POST', {
+                jobId: job.id,
+                deliveryMode: 'mcp_async',
+                ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+                progress: payload.progress,
+                logLine: payload.progress,
+              });
+              console.log(`${tag} 任务 ${job.id} 已在 Antigravity App 拉起可见会话 (${payload.conversationId || 'pending'})，等待 MCP 自动交回`);
+            } else {
+              const doneRes = await apiJson(conn.baseUrl, conn.token, '/api/bridge/complete', 'POST', {
+                jobId: job.id,
+                ...payload,
+              });
+              if (!doneRes.ok) throw new Error(doneRes.json?.error || `回传失败 HTTP ${doneRes.status}`);
+              console.log(`${tag} 任务 ${job.id} 已完成并回传`);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${tag} 任务 ${job.id} 失败：`, msg);
+            await apiJson(conn.baseUrl, conn.token, '/api/bridge/fail', 'POST', { jobId: job.id, message: msg }).catch(() => undefined);
+          } finally {
+            clearInterval(progTimer);
+            activeControllers.delete(job.id);
+          }
+        } catch (e) {
+          console.error(`${tag} 轮询异常：`, e instanceof Error ? e.message : String(e));
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+    })();
+
+    activeTargets.set(conn.sig, { stop: () => stopTarget('配置已移除，停止该连接。', false), loopPromise });
+  };
+
+  for (const conn of initialConns) startTarget(conn);
+
+  // 定期扫描 peers/ 目录，新增本机或云端节点时免重启 Antigravity 即可热接入。
+  const scanTimer = setInterval(() => {
+    void loadConnections({ baseUrl, token, homeDir })
+      .then((latest) => {
+        const latestSigs = new Set(latest.map((c) => c.sig));
+        for (const conn of latest) {
+          if (!activeTargets.has(conn.sig) && !revokedSigs.has(conn.sig)) {
+            console.log(`[bridge] 发现新工作台连接 ${conn.label}:${conn.baseUrl}，开始热接入`);
+            startTarget(conn);
+          }
+        }
+        for (const [sig, handle] of activeTargets.entries()) {
+          if (!latestSigs.has(sig)) handle.stop();
+        }
+      })
+      .catch(() => undefined);
+  }, HEARTBEAT_MS);
+  scanTimer.unref?.();
+
+  await new Promise(() => {});
 }
 
 const { cmd, flags } = parseCliArgs(process.argv.slice(2));
@@ -1092,6 +1187,7 @@ if (cmd === 'doctor') {
     baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
     installToken: flags['install-token'] || process.env['XIANSUO_INSTALL_TOKEN'] || '',
     homeDir,
+    peer: flags['peer'] || '',
   });
 } else if (cmd === 'setup-sidecar') {
   await runSetupSidecar({
