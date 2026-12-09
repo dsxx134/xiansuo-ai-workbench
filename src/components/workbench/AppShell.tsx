@@ -1,4 +1,5 @@
 import { useConflictWatch } from "@/hooks/use-conflict-watch";
+import { useTelemetryHeartbeat } from "@/hooks/use-telemetry-heartbeat";
 import { Link, useLocation, useParams } from "@tanstack/react-router";
 import { BookOpen, CornerUpLeft, Home, Library, ListTree, Menu, PanelLeftClose, PanelLeftOpen, ScrollText, Settings, X } from "lucide-react";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
@@ -30,6 +31,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     : { tasks: pendingCount, playbooks: 0, materials: 0, skills: 0, total: pendingCount };
   // 全站都在看：知识库资料有新增或改动时查一次冲突，查到了弹通知指到知识库。
   useConflictWatch();
+  useTelemetryHeartbeat(Boolean(userId));
   const { user, ready, mode, askLogin } = useAuth();
   const location = useLocation();
   const params = useParams({ strict: false });
