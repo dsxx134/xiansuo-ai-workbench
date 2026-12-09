@@ -27,7 +27,7 @@ import type { RemarkInput } from "@/lib/remark-graph";
 import { draftId } from "@/lib/drafts";
 import { useDraft } from "@/hooks/use-draft";
 import { cancelBridgeJobFn, dispatchTaskReviseFn } from "@/lib/bridge.functions";
-import { activeJobForRevise, isPrimaryDeviceEngine } from "@/lib/device-bridge";
+import { activeJobForRevise, isPrimaryDeviceEngine, latestJobForRevise } from "@/lib/device-bridge";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { aiStream } from "@/lib/ai-stream";
 import { placeholders, type ImageRef, type OutputItem, type StepOutput } from "@/lib/workbench-engine";
@@ -596,6 +596,10 @@ function OutputCard({ output, stepTitle, kind, path, done, sample, narrow = fals
 }
 
 const ITEM_CHIPS = ["语气再口语一点", "缩短一半", "开头更抓人"];
+function extractReviseInstruction(prompt: string): string {
+  const m = prompt.match(/机主的修改要求：([\s\S]*?)(?:\n\n引用资料：|$)/);
+  return (m?.[1] ?? prompt).trim();
+}
 function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: OutputItem; index: number; stepId: string; canEdit: boolean; done: boolean; single: boolean; pics: boolean }) {
   const wb = useWorkbench();
   const qc = useQueryClient();
@@ -603,20 +607,30 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
   const { data: bridgeData } = useBridgeState(primaryTakeover);
   const dispatchReviseFn = useServerFn(dispatchTaskReviseFn);
   const cancelReviseFn = useServerFn(cancelBridgeJobFn);
-  const activeReviseJob = activeJobForRevise(bridgeData?.jobs ?? [], wb.currentId, stepId, index);
+  const jobs = bridgeData?.jobs ?? [];
+  const activeReviseJob = activeJobForRevise(jobs, wb.currentId, stepId, index);
+  const latestReviseJob = latestJobForRevise(jobs, wb.currentId, stepId, index);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
   const prevReviseIdRef = useRef<string | null>(null);
   useEffect(() => {
     const prev = prevReviseIdRef.current;
     if (prev && !activeReviseJob) {
-      void wb.refresh().then(() => {
-        setMode("view");
-        setAsk("");
-        setRefIds([]);
-        setRefImages([]);
-      });
+      const settled = jobs.find((j) => j.id === prev);
+      if (settled?.status === "failed") {
+        setDismissedJobId(null);
+        toast.error(settled.error ? `改卡失败：${settled.error.slice(0, 90)}` : "Antigravity 改卡未成功，已保留你的修改要求");
+      } else {
+        void wb.refresh().then(() => {
+          setMode("view");
+          setAsk("");
+          setRefIds([]);
+          setRefImages([]);
+          void qc.invalidateQueries({ queryKey: ["task-chat", wb.currentId] });
+        });
+      }
     }
     prevReviseIdRef.current = activeReviseJob?.id ?? null;
-  }, [activeReviseJob?.id]);
+  }, [activeReviseJob?.id, jobs]);
 
   const [mode, setMode] = useState<"view" | "edit" | "ai">("view");
   const [open, setOpen] = useState(single);
@@ -647,7 +661,9 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
           },
         });
         await qc.invalidateQueries({ queryKey: ["bridge-state"] });
-        toast.success("已交给 Antigravity 修改卡片");
+        void qc.invalidateQueries({ queryKey: ["task-chat", wb.currentId] });
+        setDismissedJobId(null);
+        toast.success("已交给 Antigravity 修改卡片（同时记入右侧任务对话）");
       } catch (e) {
         toast.error(e instanceof Error ? e.message : "派发改卡失败");
       } finally {
@@ -732,41 +748,58 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
       {(mode === "ai" || activeReviseJob) && (
         <div className="mt-3 rounded-lg bg-primary-soft p-3">
           {activeReviseJob ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="flex items-center gap-2 text-primary" role="status">
-                <Loader2 className="size-3.5 animate-spin" />
-                {activeReviseJob.status === "queued"
-                  ? activeReviseJob.queueReason || "Antigravity 排队改卡中…"
-                  : activeReviseJob.progress || "Antigravity 正在修改这张卡片…"}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 px-2 text-xs"
-                  onClick={() =>
-                    void cancelReviseFn({ data: { id: activeReviseJob.id } }).then(() =>
-                      qc.invalidateQueries({ queryKey: ["bridge-state"] }),
-                    )
-                  }
-                >
-                  中止
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  className="h-7 px-2 text-xs"
-                  onClick={async () => {
-                    await cancelReviseFn({ data: { id: activeReviseJob.id } }).catch(() => undefined);
-                    await qc.invalidateQueries({ queryKey: ["bridge-state"] });
-                    void rewrite(activeReviseJob.prompt || ask, refIds, refImages, true);
-                  }}
-                >
-                  改用内置 DeepSeek
-                </Button>
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-primary" role="status">
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                  <span>
+                    {activeReviseJob.status === "queued"
+                      ? activeReviseJob.queueReason || "Antigravity 排队改卡中…"
+                      : activeReviseJob.progress || "Antigravity 正在修改这张卡片…"}
+                    {activeReviseJob.conversationId && activeReviseJob.conversationId !== wb.currentId && (
+                      <span className="ml-1.5 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        会话 {activeReviseJob.conversationId.slice(0, 8)}
+                      </span>
+                    )}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    onClick={() =>
+                      void cancelReviseFn({ data: { id: activeReviseJob.id } }).then(() =>
+                        qc.invalidateQueries({ queryKey: ["bridge-state"] }),
+                      )
+                    }
+                  >
+                    中止
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 px-2 text-xs"
+                    onClick={async () => {
+                      const savedReq = extractReviseInstruction(activeReviseJob.prompt || ask);
+                      await cancelReviseFn({ data: { id: activeReviseJob.id } }).catch(() => undefined);
+                      await qc.invalidateQueries({ queryKey: ["bridge-state"] });
+                      setMode("ai");
+                      setAsk(savedReq);
+                      void rewrite(savedReq, refIds, refImages, true);
+                    }}
+                  >
+                    改用内置 DeepSeek
+                  </Button>
+                </div>
               </div>
+              {activeReviseJob.prompt && (
+                <p className="line-clamp-2 rounded bg-background/60 px-2 py-1 text-[11px] text-muted-foreground">
+                  你的要求：{extractReviseInstruction(activeReviseJob.prompt)}
+                </p>
+              )}
             </div>
           ) : ai.proposal !== null ? (
             <>
@@ -793,6 +826,74 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
               </div>
             </>
           )}
+        </div>
+      )}
+      {!activeReviseJob && mode === "view" && latestReviseJob && latestReviseJob.id !== dismissedJobId && latestReviseJob.status === "failed" && (
+        <div className="mt-3 space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs" role="alert">
+          <div className="flex items-start justify-between gap-2">
+            <span className="font-medium text-amber-800 dark:text-amber-200">
+              上次 Antigravity 改卡未成功：{latestReviseJob.error || "外部会话执行失败"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setDismissedJobId(latestReviseJob.id)}
+              className="shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="收起改卡失败提示"
+            >
+              收起
+            </button>
+          </div>
+          {latestReviseJob.prompt && (
+            <p className="rounded bg-background/70 px-2 py-1 text-[11px] text-foreground/80">
+              已保留你的要求：{extractReviseInstruction(latestReviseJob.prompt)}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => {
+                const req = extractReviseInstruction(latestReviseJob.prompt || "");
+                setAsk(req);
+                setMode("ai");
+                void rewrite(req, [], [], false);
+              }}
+            >
+              重新发给 Antigravity
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => {
+                const req = extractReviseInstruction(latestReviseJob.prompt || "");
+                setAsk(req);
+                setMode("ai");
+                void rewrite(req, [], [], true);
+              }}
+            >
+              改用内置 DeepSeek 重试
+            </Button>
+          </div>
+        </div>
+      )}
+      {!activeReviseJob && mode === "view" && latestReviseJob && latestReviseJob.status === "done" && latestReviseJob.conversationId && latestReviseJob.conversationId !== wb.currentId && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 pl-4 text-[11px] text-muted-foreground">
+          <span>上次由 Antigravity 会话</span>
+          <button
+            type="button"
+            title={`点击复制完整 Antigravity 会话 ID：${latestReviseJob.conversationId}`}
+            onClick={() => {
+              void navigator.clipboard?.writeText(latestReviseJob.conversationId);
+              toast.success(`已复制 Antigravity 会话 ID（${latestReviseJob.conversationId.slice(0, 8)}）`);
+            }}
+            className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground hover:border-primary"
+          >
+            {latestReviseJob.conversationId.slice(0, 8)}
+          </button>
+          <span>完成改写（改稿记录已同步到右侧「步骤与 AI 对话」）</span>
         </div>
       )}
     </li>
