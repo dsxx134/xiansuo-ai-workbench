@@ -43,6 +43,9 @@ import { Route as ApiBridgePollRouteImport } from './routes/api/bridge/poll'
 import { Route as ApiBridgeProgressRouteImport } from './routes/api/bridge/progress'
 import { Route as ApiBridgeRegisterRouteImport } from './routes/api/bridge/register'
 import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
+import { Route as ApiPublicTelemetryRouteImport } from './routes/api/public/telemetry'
+import { Route as ApiSyncBundleRouteImport } from './routes/api/sync/bundle'
+import { Route as ApiSyncOauthCallbackRouteImport } from './routes/api/sync/oauth-callback'
 import { Route as PlaybooksIdVersionsRouteImport } from './routes/playbooks_.$id.versions'
 import { Route as TasksIdIndexRouteImport } from './routes/tasks/$id/index'
 import { Route as TasksIdConfirmRouteImport } from './routes/tasks/$id/confirm'
@@ -219,6 +222,21 @@ const ApiPublicHealthRoute = ApiPublicHealthRouteImport.update({
   path: '/api/public/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPublicTelemetryRoute = ApiPublicTelemetryRouteImport.update({
+  id: '/api/public/telemetry',
+  path: '/api/public/telemetry',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSyncBundleRoute = ApiSyncBundleRouteImport.update({
+  id: '/api/sync/bundle',
+  path: '/api/sync/bundle',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSyncOauthCallbackRoute = ApiSyncOauthCallbackRouteImport.update({
+  id: '/api/sync/oauth-callback',
+  path: '/api/sync/oauth-callback',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const PlaybooksIdVersionsRoute = PlaybooksIdVersionsRouteImport.update({
   id: '/playbooks_/$id/versions',
   path: '/playbooks/$id/versions',
@@ -270,6 +288,9 @@ export interface FileRoutesByFullPath {
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/api/public/telemetry': typeof ApiPublicTelemetryRoute
+  '/api/sync/bundle': typeof ApiSyncBundleRoute
+  '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
@@ -309,6 +330,9 @@ export interface FileRoutesByTo {
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/api/public/telemetry': typeof ApiPublicTelemetryRoute
+  '/api/sync/bundle': typeof ApiSyncBundleRoute
+  '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id': typeof TasksIdIndexRoute
@@ -349,6 +373,9 @@ export interface FileRoutesById {
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
   '/api/public/health': typeof ApiPublicHealthRoute
+  '/api/public/telemetry': typeof ApiPublicTelemetryRoute
+  '/api/sync/bundle': typeof ApiSyncBundleRoute
+  '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
   '/playbooks_/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
@@ -390,6 +417,9 @@ export interface FileRouteTypes {
     | '/api/bridge/progress'
     | '/api/bridge/register'
     | '/api/public/health'
+    | '/api/public/telemetry'
+    | '/api/sync/bundle'
+    | '/api/sync/oauth-callback'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
@@ -429,6 +459,9 @@ export interface FileRouteTypes {
     | '/api/bridge/progress'
     | '/api/bridge/register'
     | '/api/public/health'
+    | '/api/public/telemetry'
+    | '/api/sync/bundle'
+    | '/api/sync/oauth-callback'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id'
@@ -468,6 +501,9 @@ export interface FileRouteTypes {
     | '/api/bridge/progress'
     | '/api/bridge/register'
     | '/api/public/health'
+    | '/api/public/telemetry'
+    | '/api/sync/bundle'
+    | '/api/sync/oauth-callback'
     | '/playbooks_/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
@@ -508,6 +544,9 @@ export interface RootRouteChildren {
   ApiBridgeProgressRoute: typeof ApiBridgeProgressRoute
   ApiBridgeRegisterRoute: typeof ApiBridgeRegisterRoute
   ApiPublicHealthRoute: typeof ApiPublicHealthRoute
+  ApiPublicTelemetryRoute: typeof ApiPublicTelemetryRoute
+  ApiSyncBundleRoute: typeof ApiSyncBundleRoute
+  ApiSyncOauthCallbackRoute: typeof ApiSyncOauthCallbackRoute
   PlaybooksIdVersionsRoute: typeof PlaybooksIdVersionsRoute
   TasksIdConfirmRoute: typeof TasksIdConfirmRoute
   TasksIdIndexRoute: typeof TasksIdIndexRoute
@@ -753,6 +792,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/telemetry': {
+      id: '/api/public/telemetry'
+      path: '/api/public/telemetry'
+      fullPath: '/api/public/telemetry'
+      preLoaderRoute: typeof ApiPublicTelemetryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/sync/bundle': {
+      id: '/api/sync/bundle'
+      path: '/api/sync/bundle'
+      fullPath: '/api/sync/bundle'
+      preLoaderRoute: typeof ApiSyncBundleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/sync/oauth-callback': {
+      id: '/api/sync/oauth-callback'
+      path: '/api/sync/oauth-callback'
+      fullPath: '/api/sync/oauth-callback'
+      preLoaderRoute: typeof ApiSyncOauthCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/playbooks_/$id/versions': {
       id: '/playbooks_/$id/versions'
       path: '/playbooks/$id/versions'
@@ -814,6 +874,9 @@ const rootRouteChildren: RootRouteChildren = {
   ApiBridgeProgressRoute: ApiBridgeProgressRoute,
   ApiBridgeRegisterRoute: ApiBridgeRegisterRoute,
   ApiPublicHealthRoute: ApiPublicHealthRoute,
+  ApiPublicTelemetryRoute: ApiPublicTelemetryRoute,
+  ApiSyncBundleRoute: ApiSyncBundleRoute,
+  ApiSyncOauthCallbackRoute: ApiSyncOauthCallbackRoute,
   PlaybooksIdVersionsRoute: PlaybooksIdVersionsRoute,
   TasksIdConfirmRoute: TasksIdConfirmRoute,
   TasksIdIndexRoute: TasksIdIndexRoute,

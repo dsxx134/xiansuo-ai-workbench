@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/workbench/bits";
 import { useAuth } from "@/lib/auth-context";
 import { WIPE_WORD, useWorkbench } from "@/lib/workbench-store";
 import { AgentConnectCard } from "@/components/workbench/AgentConnectCard";
+import { CloudSyncCard } from "@/components/workbench/CloudSyncCard";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { toast } from "sonner";
 
@@ -40,6 +41,7 @@ function SettingsPage() {
             <Button asChild variant="outline" size="sm" className="shrink-0"><Link to="/skills">去 Skill 板块</Link></Button>
           </section>
           <AgentConnectCard />
+          <CloudSyncCard />
           <section className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card p-5" aria-label="演示模式">
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary-soft text-primary"><EyeOff className="size-5" /></span>
