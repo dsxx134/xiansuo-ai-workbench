@@ -23,7 +23,7 @@ async def new_task(page, text):
 async def run_to_done(page):
     done = page.get_by_text("全部完成，成果已挂在任务清单里这件事下面").first
     confirm = page.get_by_role("button", name=re.compile(r"^确认($|[^ ])"))
-    supply = page.get_by_role("button", name="补充好了，开始做")
+    supply = page.get_by_role("button", name=re.compile(r"^(补充好了，开始做|信息已够，直接开始)$"))
     stops = []
     for _ in range(8):
         await expect(done.or_(confirm).or_(supply).first).to_be_visible()

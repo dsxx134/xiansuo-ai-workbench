@@ -39,7 +39,7 @@ describe('Skill 读取', () => {
   writeFileSync(join(root, 'pdf', 'SKILL.md'), '---\nname: PDF\ndescription: 读写 PDF\n---\n按规范做');
   writeFileSync(join(root, 'pdf', 'extra.md'), '补充说明');
   writeFileSync(join(outside, 'SKILL.md'), '机密');
-  symlinkSync(outside, join(root, 'escape'));
+  symlinkSync(outside, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
 
   it('只列出带 SKILL.md 且不跳出根目录的文件夹', async () => {
     expect((await listSkills(root)).map((s) => s.name)).toEqual(['pdf']);

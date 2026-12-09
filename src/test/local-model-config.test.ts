@@ -107,7 +107,7 @@ describe('本机版模型密钥配置规则', () => {
     expect(JSON.stringify(status)).not.toContain(SECRET_KEY);
     expect(rawFile).not.toContain(SECRET_KEY);
     expect(allLogs).not.toContain(SECRET_KEY);
-    expect(fileStat.mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect(fileStat.mode & 0o777).toBe(0o600);
   });
 
   it('优先级为本机配置 > 环境变量，清除后回退环境变量，均无时拒绝启动且不走平台额度', async () => {
