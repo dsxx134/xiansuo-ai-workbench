@@ -68,6 +68,7 @@ describe('Antigravity 工作台插件钩子分类与工具识别', () => {
         args: { server_name: 'xiansuo-ai', tool_name: 'sync_workbench_delta' },
       }),
     ).toBe('sync_workbench_delta');
+    expect(extractWriteToolFromCall({ name: 'mcp_xiansuo-ai_sync_workbench_delta', args: {} })).toBe('sync_workbench_delta');
     expect(
       extractWriteToolFromCall({
         name: 'call_mcp_tool',
