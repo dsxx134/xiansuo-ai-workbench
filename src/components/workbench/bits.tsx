@@ -4,7 +4,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useState } from 'react';
 import {
   STAGE_LABEL, WORKFLOW_STATUS_GROUP_LABEL, WORKFLOW_STATUS_LABEL, WORKFLOW_STATUSES, WORKFLOW_STATUS_GROUP,
-  resolveWorkflowStatus, type Stage, type WorkflowStatus, type WorkflowStatusGroup,
+  resolveWorkflowStatus, type Layout, type Stage, type WorkflowStatus, type WorkflowStatusGroup,
 } from '@/lib/task-tree';
 
 // 共同状态的图标和颜色：五种引擎状态在所有页面长得一样，不用读字也能分辨。
@@ -37,8 +37,18 @@ export const WORKFLOW_STATUS_STYLE: Record<WorkflowStatus, { icon: LucideIcon; t
 
 const GROUP_ORDER: WorkflowStatusGroup[] = ['unstarted', 'active', 'terminal'];
 
-export function WorkflowStatusBadge({ status, stage }: { status?: WorkflowStatus | null | undefined; stage: Stage }) {
-  const resolved = resolveWorkflowStatus(status, stage);
+export function WorkflowStatusBadge({
+  status,
+  stage,
+  schedule,
+  today,
+}: {
+  status?: WorkflowStatus | null | undefined;
+  stage: Stage;
+  schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null | undefined;
+  today?: string | undefined;
+}) {
+  const resolved = resolveWorkflowStatus(status, stage, schedule, today);
   const s = WORKFLOW_STATUS_STYLE[resolved];
   const Icon = s.icon;
   return (
@@ -52,18 +62,23 @@ export function WorkflowStatusBadge({ status, stage }: { status?: WorkflowStatus
 export function WorkflowStatusPicker({
   status,
   stage,
+  schedule,
+  today,
   disabled = false,
   compact = false,
   onChange,
 }: {
   status?: WorkflowStatus | null | undefined;
   stage: Stage;
+  schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null | undefined;
+  today?: string | undefined;
   disabled?: boolean | undefined;
   compact?: boolean | undefined;
   onChange: (next: WorkflowStatus | null) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const resolved = resolveWorkflowStatus(status, stage);
+  const resolved = resolveWorkflowStatus(status, stage, schedule, today);
+  const autoBySchedule = !status && stage === 'confirm' && resolved === 'in_progress';
   const s = WORKFLOW_STATUS_STYLE[resolved];
   const Icon = s.icon;
   return (
@@ -74,7 +89,13 @@ export function WorkflowStatusPicker({
           disabled={disabled}
           data-testid="workflow-status-trigger"
           aria-label={`任务状态：${WORKFLOW_STATUS_LABEL[resolved]}，点一下切换`}
-          title={status ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（手动设定，点一下切换）` : `状态：${WORKFLOW_STATUS_LABEL[resolved]}（按进度自动判断，点一下可改）`}
+          title={
+            status
+              ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（手动设定，点一下切换）`
+              : autoBySchedule
+                ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（已到计划开始日，自动进入进行中，点一下可改）`
+                : `状态：${WORKFLOW_STATUS_LABEL[resolved]}（按步骤与日期自动判断，点一下可改）`
+          }
           onClick={(e) => e.stopPropagation()}
           className={`inline-flex shrink-0 items-center gap-1 rounded-full border font-medium transition-colors ${s.pill} ${
             compact ? 'px-1.5 py-0.5 text-[11px]' : 'px-2 py-0.5 text-[11px]'
@@ -133,7 +154,7 @@ export function WorkflowStatusPicker({
             className="mt-2 flex w-full items-center gap-1.5 border-t border-border pt-2 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
           >
             <RotateCcw className="size-3" />
-            恢复按步骤自动判断
+            恢复按步骤与日期自动判断
           </button>
         )}
       </PopoverContent>

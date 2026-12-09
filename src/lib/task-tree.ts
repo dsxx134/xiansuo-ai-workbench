@@ -65,15 +65,30 @@ export const WORKFLOW_STATUS_GROUP_LABEL: Record<WorkflowStatusGroup, string> = 
   active: '推进中',
   terminal: '终态',
 };
-export function defaultWorkflowStatus(stage: Stage): WorkflowStatus {
+export function defaultWorkflowStatus(
+  stage: Stage,
+  schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null,
+  today = todayIso(),
+): WorkflowStatus {
   if (stage === 'done') return 'done';
-  if (stage === 'confirm') return 'todo';
   if (stage === 'decide') return 'review';
-  if (stage === 'paused') return 'backlog';
-  return 'in_progress';
+  if (stage === 'running') return 'in_progress';
+  if (stage === 'confirm') {
+    // 到了开始日（或仅设截止日且已到达/逾期）自动进入「进行中」，不再停在「待开始」导致漏看。
+    const sd = datePartOf(schedule?.startAt);
+    const dd = datePartOf(schedule?.dueDate);
+    if ((sd && sd <= today) || (!sd && dd && dd <= today)) return 'in_progress';
+    return 'todo';
+  }
+  return 'backlog';
 }
-export function resolveWorkflowStatus(explicit: WorkflowStatus | null | undefined, stage: Stage): WorkflowStatus {
-  return explicit ?? defaultWorkflowStatus(stage);
+export function resolveWorkflowStatus(
+  explicit: WorkflowStatus | null | undefined,
+  stage: Stage,
+  schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null,
+  today = todayIso(),
+): WorkflowStatus {
+  return explicit ?? defaultWorkflowStatus(stage, schedule, today);
 }
 export function isTerminalWorkflowStatus(ws: WorkflowStatus): boolean {
   return ws === 'done' || ws === 'canceled';
@@ -153,6 +168,9 @@ function endOfWeekIso(today: string): string {
 
 export const scheduleKeyOf = (t: Pick<Layout, 'startAt' | 'dueDate'>): string => t.dueDate || t.startAt || '';
 
+// 排序用计划键：开始时间优先，保证今天要开始或更早开始的任务排在前面。
+export const scheduleSortKeyOf = (t: Pick<Layout, 'startAt' | 'dueDate'>): string => t.startAt || t.dueDate || '';
+
 export function dateBucketOf(dueDate: string | null | undefined, stage: Stage, today = todayIso(), nowIso?: string): DateBucket {
   const d = datePartOf(dueDate);
   if (!d) return 'none';
@@ -165,6 +183,40 @@ export function dateBucketOf(dueDate: string | null | undefined, stage: Stage, t
   }
   if (d === addDaysIso(today, 1)) return 'tomorrow';
   if (d <= endOfWeekIso(today)) return 'week';
+  return 'later';
+}
+
+// 完整起止区间日期分桶：该今天开始或跨多天正处于区间内的任务（如 12/9→12/13）必须排在「今天」，绝不被 dueDate 甩到「本周内」漏看。
+export function scheduleBucketOf(
+  task: Pick<Layout, 'startAt' | 'dueDate' | 'workflowStatus'> & { stage: Stage },
+  today = todayIso(),
+  nowIso?: string,
+): DateBucket {
+  const sd = datePartOf(task.startAt);
+  const dd = datePartOf(task.dueDate);
+  if (!sd && !dd) return 'none';
+  const done = task.stage === 'done' || isTerminalWorkflowStatus(resolveWorkflowStatus(task.workflowStatus, task.stage, task, today));
+  if (done) {
+    const endRaw = task.dueDate || task.startAt || '';
+    const endDate = dd || sd;
+    if (endDate < today) return 'past';
+    if (endDate === today && nowIso && endRaw.includes('T') && endRaw < nowIso) return 'past';
+    const anchor = sd && sd >= today ? sd : endDate;
+    if (anchor <= today) return 'today';
+    if (anchor === addDaysIso(today, 1)) return 'tomorrow';
+    if (anchor <= endOfWeekIso(today)) return 'week';
+    return 'later';
+  }
+  if (dd) {
+    if (dd < today) return 'overdue';
+    if (dd === today && nowIso && task.dueDate && task.dueDate.includes('T') && task.dueDate < nowIso) return 'overdue';
+  } else if (sd && sd < today) {
+    return 'overdue';
+  }
+  if ((sd && sd <= today) || (!sd && dd === today)) return 'today';
+  const anchor = sd || dd;
+  if (anchor === addDaysIso(today, 1)) return 'tomorrow';
+  if (anchor <= endOfWeekIso(today)) return 'week';
   return 'later';
 }
 
@@ -184,7 +236,7 @@ export function formatScheduleLabel(
     const h = hourPartOf(dt);
     return h ? `${shortDay(d)} ${h}:00` : shortDay(d);
   };
-  const b = dateBucketOf(target, stage, today, nowIso);
+  const b = scheduleBucketOf({ startAt: startAt ?? null, dueDate: dueDate ?? null, stage }, today, nowIso);
   const overduePrefix = b === 'overdue' ? '逾期 ' : '';
   if (startAt && dueDate) {
     const sd = datePartOf(startAt);
@@ -351,8 +403,8 @@ const progressOf = (t: TreeTask): number => (t.total ? (t.done ?? 0) / t.total :
 const normalizeSortTime = (dt?: string | null): string => (!dt ? '' : dt.length === 10 ? `${dt}T23:59` : dt);
 
 function cmpDue(a: TreeTask, b: TreeTask, desc: boolean): number {
-  const da = normalizeSortTime(scheduleKeyOf(a));
-  const db = normalizeSortTime(scheduleKeyOf(b));
+  const da = normalizeSortTime(scheduleSortKeyOf(a));
+  const db = normalizeSortTime(scheduleSortKeyOf(b));
   if (!da && !db) return 0;
   // 未排期始终垫底，不管正倒序
   if (!da) return 1;
@@ -389,8 +441,8 @@ export function sortTasksBy<T extends TreeTask>(tasks: T[], sortKey: SortKey = '
         const dir = desc ? -1 : 1;
         const r = RANK[a.stage] - RANK[b.stage];
         if (r) return dir * r;
-        const ba = dateBucketOf(scheduleKeyOf(a), a.stage, today, nowIso);
-        const bb = dateBucketOf(scheduleKeyOf(b), b.stage, today, nowIso);
+        const ba = scheduleBucketOf(a, today, nowIso);
+        const bb = scheduleBucketOf(b, today, nowIso);
         const d = DATE_BUCKETS.indexOf(ba) - DATE_BUCKETS.indexOf(bb);
         if (d) return dir * d;
         const timeCmp = cmpDue(a, b, desc);
@@ -466,18 +518,79 @@ export function ancestorPath(allById: ReadonlyMap<string, Pick<TreeTask, 'id' | 
   return chain.filter(Boolean);
 }
 
+export function subtreeTasks<T extends TreeTask>(branch: TaskBranch<T>): T[] {
+  return [branch.task, ...branch.children.flatMap(subtreeTasks)];
+}
+
+export function isTreeDone<T extends TreeTask>(branch: TaskBranch<T>): boolean {
+  return branch.task.stage === 'done' && branch.children.every(isTreeDone);
+}
+
+// 整棵母子树的有效日期桶：只要母任务或任一活跃子任务已逾期/今天开始，整棵树就按最紧迫的活跃桶浮现，既不漏看今天任务，也不拆散母子挂载。
+const ACTIVE_BUCKET_RANK: DateBucket[] = ['overdue', 'today', 'tomorrow', 'week', 'later', 'none', 'past'];
+export function treeDateBucket<T extends TreeTask>(branch: TaskBranch<T>, today = todayIso(), nowIso?: string): DateBucket {
+  const all = subtreeTasks(branch);
+  const active = all.filter((t) => t.stage !== 'done' && !isTerminalWorkflowStatus(resolveWorkflowStatus(t.workflowStatus, t.stage, t, today)));
+  if (active.length > 0) {
+    let best: DateBucket = 'none';
+    for (const t of active) {
+      const b = scheduleBucketOf(t, today, nowIso);
+      if (ACTIVE_BUCKET_RANK.indexOf(b) < ACTIVE_BUCKET_RANK.indexOf(best)) best = b;
+    }
+    return best;
+  }
+  const buckets = all.map((t) => scheduleBucketOf(t, today, nowIso));
+  if (buckets.includes('today')) return 'today';
+  if (buckets.includes('past')) return 'past';
+  return buckets[0] ?? 'none';
+}
+
+export function treeTurnOf<T extends TreeTask>(branch: TaskBranch<T>): Turn {
+  const all = subtreeTasks(branch);
+  if (all.some((t) => turnOf(t.stage) === 'mine')) return 'mine';
+  if (all.some((t) => turnOf(t.stage) === 'ai')) return 'ai';
+  return 'done';
+}
+
+// 按整棵母子树把已完成树与未完成树分开，避免把进行中母任务名下已完成的子任务强行拆出去。
+export function partitionTreesByDone<T extends TreeTask>(tasks: T[]): { active: T[]; done: T[] } {
+  const forest = buildTaskForest(tasks);
+  const active: T[] = [];
+  const done: T[] = [];
+  for (const b of forest) {
+    if (isTreeDone(b)) done.push(...subtreeTasks(b));
+    else active.push(...subtreeTasks(b));
+  }
+  return { active, done };
+}
+
 export interface Group<T> { key: string; label: string; tasks: T[] }
 export function groupTasks<T extends TreeTask>(tasks: T[], view: View, today = todayIso(), nowIso?: string): Group<T>[] {
   const sorted = sortTasks(tasks);
-  const fixed = (keys: readonly string[], label: (k: string) => string, keyOf: (t: T) => string) =>
-    keys.map((k) => ({ key: k, label: label(k), tasks: sorted.filter((t) => keyOf(t) === k) })).filter((g) => g.tasks.length);
-  if (view === 'status') return fixed(WORKFLOW_STATUSES, (k) => WORKFLOW_STATUS_LABEL[k as WorkflowStatus], (t) => resolveWorkflowStatus(t.workflowStatus, t.stage));
-  if (view === 'priority') return fixed(PRIORITIES, (k) => `优先级 ${PRIORITY_LABEL[k as Priority]}`, (t) => t.priority);
-  if (view === 'horizon') return fixed(HORIZONS, (k) => HORIZON_LABEL[k as Horizon], (t) => t.horizon);
-  if (view === 'date') return fixed(DATE_BUCKETS, (k) => DATE_BUCKET_LABEL[k as DateBucket], (t) => dateBucketOf(scheduleKeyOf(t), t.stage, today, nowIso));
+  // 全视图统一先认母子血缘、再按整棵树归组：跨日期/跨状态/跨项目绝不拆散已挂载的子任务，同时保证总数零漏零重。
+  const forest = buildTaskForest(sorted);
+  const fixed = (keys: readonly string[], label: (k: string) => string, keyOf: (b: TaskBranch<T>) => string) => {
+    const byKey = new Map<string, T[]>();
+    for (const b of forest) {
+      const k = keyOf(b);
+      const list = byKey.get(k) ?? [];
+      list.push(...subtreeTasks(b));
+      byKey.set(k, list);
+    }
+    return keys.map((k) => ({ key: k, label: label(k), tasks: byKey.get(k) ?? [] })).filter((g) => g.tasks.length);
+  };
+  if (view === 'status') return fixed(WORKFLOW_STATUSES, (k) => WORKFLOW_STATUS_LABEL[k as WorkflowStatus], (b) => resolveWorkflowStatus(b.task.workflowStatus, b.task.stage, b.task, today));
+  if (view === 'priority') return fixed(PRIORITIES, (k) => `优先级 ${PRIORITY_LABEL[k as Priority]}`, (b) => b.task.priority);
+  if (view === 'horizon') return fixed(HORIZONS, (k) => HORIZON_LABEL[k as Horizon], (b) => b.task.horizon);
+  if (view === 'date') return fixed(DATE_BUCKETS, (k) => DATE_BUCKET_LABEL[k as DateBucket], (b) => treeDateBucket(b, today, nowIso));
   // 按项目：有事等我的项目在前，未归类永远在最后。
   const groups = new Map<string, T[]>();
-  for (const t of sorted) groups.set(t.project, [...(groups.get(t.project) ?? []), t]);
+  for (const b of forest) {
+    const k = b.task.project;
+    const list = groups.get(k) ?? [];
+    list.push(...subtreeTasks(b));
+    groups.set(k, list);
+  }
   return [...groups.entries()].filter(([k]) => k).map(([k, ts]) => ({ key: k, label: k, tasks: ts }))
     .concat(groups.has('') ? [{ key: '', label: UNGROUPED, tasks: groups.get('') ?? [] }] : []);
 }
@@ -502,10 +615,13 @@ export type Turn = 'mine' | 'ai' | 'done';
 export const TURNS: Turn[] = ['mine', 'ai', 'done'];
 export const TURN_LABEL: Record<Turn, string> = { mine: '等我处理', ai: 'AI 在做', done: '已完成' };
 export const turnOf = (stage: Stage): Turn => (stage === 'done' ? 'done' : stage === 'running' ? 'ai' : 'mine');
-// 每一段里默认按最近变动排，也支持按统一排序键排。
+// 每一段里默认按最近变动排，也支持按统一排序键排；按整棵母子树归段，与任务树/甘特保持同一套挂载逻辑。
 export function groupByTurn<T extends TreeTask>(tasks: T[], sortKey: SortKey = 'updated', desc = false, today = todayIso(), nowIso?: string): Record<Turn, T[]> {
   const out: Record<Turn, T[]> = { mine: [], ai: [], done: [] };
-  for (const t of sortTasksBy(tasks, sortKey, desc, today, nowIso)) out[turnOf(t.stage)].push(t);
+  const sorted = sortTasksBy(tasks, sortKey, desc, today, nowIso);
+  for (const b of buildTaskForest(sorted)) {
+    out[treeTurnOf(b)].push(...subtreeTasks(b));
+  }
   return out;
 }
 
@@ -629,12 +745,12 @@ export function filterTasks<T extends TreeTask>(tasks: T[], filter: TaskFilter, 
   const idSet = new Set(tasks.map((t) => t.id));
   const byId = new Map(tasks.map((t) => [t.id, t]));
   return tasks.filter((t) => {
-    const ws = resolveWorkflowStatus(t.workflowStatus, t.stage);
+    const ws = resolveWorkflowStatus(t.workflowStatus, t.stage, t, today);
     if (filter.hideDone && (t.stage === 'done' || isTerminalWorkflowStatus(ws))) return false;
     if (filter.turn && filter.turn !== 'all' && turnOf(t.stage) !== filter.turn) return false;
     if (filter.workflowStatus && filter.workflowStatus !== 'all' && ws !== filter.workflowStatus) return false;
     if (filter.date && filter.date !== 'all') {
-      const b = dateBucketOf(scheduleKeyOf(t), t.stage, today, nowIso);
+      const b = scheduleBucketOf(t, today, nowIso);
       if (filter.date === 'week') {
         if (b !== 'today' && b !== 'tomorrow' && b !== 'week') return false;
       } else if (b !== filter.date) {
@@ -770,13 +886,78 @@ export function ganttBarOf(task: Pick<Layout, 'startAt' | 'dueDate'>, startMs: n
 
 export function flattenForest<T extends TreeTask>(
   forest: TaskBranch<T>[],
+  collapsedIds?: ReadonlySet<string>,
 ): { task: T; depth: number; stats: TaskBranch<T>['stats']; hasChildren: boolean; subtreeIds: string[] }[] {
   const collectIds = (b: TaskBranch<T>): string[] => [b.task.id, ...b.children.flatMap(collectIds)];
   const walk = (b: TaskBranch<T>): { task: T; depth: number; stats: TaskBranch<T>['stats']; hasChildren: boolean; subtreeIds: string[] }[] => [
     { task: b.task, depth: b.depth, stats: b.stats, hasChildren: b.children.length > 0, subtreeIds: collectIds(b).slice(1) },
-    ...b.children.flatMap(walk),
+    ...(collapsedIds?.has(b.task.id) ? [] : b.children.flatMap(walk)),
   ];
   return forest.flatMap(walk);
+}
+
+// 成果严格挂回对应 SOP 步骤之下，并按产出原始顺序（state.outputs[].items）正序排列；旧数据缺少 stepId 时按标题回推，仍无法匹配的兜底归入 unmapped 不丢失。
+export interface StepResultLike {
+  id: string;
+  stepId?: string | null | undefined;
+  title: string;
+  createdAt?: string | undefined;
+  createdAtFull?: string | undefined;
+}
+export function groupResultsByStep<R extends StepResultLike>(
+  steps: readonly { id: string }[],
+  results: readonly R[],
+  stepItemOrder: Readonly<Record<string, readonly string[]>> = {},
+): { byStep: Record<string, R[]>; unmapped: R[] } {
+  const stepIds = new Set(steps.map((s) => s.id));
+  const titleToStep = new Map<string, string>();
+  const orderIndex = new Map<string, Map<string, number>>();
+  for (const [sid, titles] of Object.entries(stepItemOrder)) {
+    const idxMap = new Map<string, number>();
+    titles.forEach((title, i) => {
+      const clean = title.trim();
+      if (!idxMap.has(clean)) idxMap.set(clean, i);
+      if (stepIds.has(sid) && clean && !titleToStep.has(clean)) titleToStep.set(clean, sid);
+    });
+    orderIndex.set(sid, idxMap);
+  }
+  const byStep: Record<string, R[]> = {};
+  for (const s of steps) byStep[s.id] = [];
+  const unmapped: R[] = [];
+  for (const r of results) {
+    const direct = r.stepId && stepIds.has(r.stepId) ? r.stepId : '';
+    const inferred = direct || titleToStep.get(r.title.trim()) || '';
+    if (inferred && byStep[inferred]) byStep[inferred]!.push(r);
+    else unmapped.push(r);
+  }
+  for (const s of steps) {
+    const idxMap = orderIndex.get(s.id);
+    byStep[s.id]!.sort((a, b) => {
+      const ia = idxMap?.get(a.title.trim()) ?? Number.MAX_SAFE_INTEGER;
+      const ib = idxMap?.get(b.title.trim()) ?? Number.MAX_SAFE_INTEGER;
+      if (ia !== ib) return ia - ib;
+      return (a.createdAtFull || a.createdAt || '').localeCompare(b.createdAtFull || b.createdAt || '');
+    });
+  }
+  return { byStep, unmapped };
+}
+
+export function sopProgressSummary(input: {
+  sop?: string | undefined;
+  steps: readonly { id: string; title: string; status: string }[];
+  stage: Stage;
+}): string {
+  const prefix = input.sop ? `SOP：${input.sop} · ` : '';
+  const total = input.steps.length;
+  if (!total) return `${prefix}尚未确认开始（步骤将在确认 AI 理解后确定）`;
+  if (input.stage === 'confirm') return `${prefix}尚未确认开始（共 ${total} 步）`;
+  if (input.stage === 'done') return `${prefix}全部 ${total} 步已完成`;
+  let idx = input.steps.findIndex((s) => s.status === 'doing');
+  if (idx < 0) idx = input.steps.findIndex((s) => s.status !== 'done');
+  if (idx < 0) idx = total - 1;
+  const cur = input.steps[idx]!;
+  const stateLabel = input.stage === 'decide' ? '待确认' : input.stage === 'paused' ? '已暂停' : '进行中';
+  return `${prefix}当前第 ${idx + 1}/${total} 步（${cur.title} · ${stateLabel}）`;
 }
 // 把一层套一层的分组摊平成“最里面一层”的小组，带上一路的组名，画册和表格按它一段一段排。
 export function flattenGroups<T>(groups: NestedGroup<T>[], path: string[] = []): { key: string; path: string[]; tasks: T[] }[] {
@@ -788,7 +969,7 @@ export function sortRows<T extends TreeTask & { title: string }>(tasks: T[], col
   const cmp: Record<Exclude<TableCol, 'dueDate'>, (a: T, b: T) => number> = {
     title: (a, b) => a.title.localeCompare(b.title, 'zh'),
     project: (a, b) => a.project.localeCompare(b.project, 'zh'),
-    stage: (a, b) => WORKFLOW_STATUSES.indexOf(resolveWorkflowStatus(a.workflowStatus, a.stage)) - WORKFLOW_STATUSES.indexOf(resolveWorkflowStatus(b.workflowStatus, b.stage)),
+    stage: (a, b) => WORKFLOW_STATUSES.indexOf(resolveWorkflowStatus(a.workflowStatus, a.stage, a)) - WORKFLOW_STATUSES.indexOf(resolveWorkflowStatus(b.workflowStatus, b.stage, b)),
     priority: (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority),
     horizon: (a, b) => HORIZONS.indexOf(a.horizon) - HORIZONS.indexOf(b.horizon),
     updated: (a, b) => a.updatedAt.localeCompare(b.updatedAt),

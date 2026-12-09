@@ -32,10 +32,12 @@ export interface Note {
 export interface ResultItem {
   id: string;
   taskId: string;
+  stepId?: string | null;
   business: string;
   title: string;
   kind: "文档" | "表格" | "内容" | "客户资料";
   createdAt: string;
+  createdAtFull?: string;
   summary: string;
   content: string;
   sample: boolean;

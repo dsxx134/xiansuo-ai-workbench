@@ -8,14 +8,13 @@ import {
   addDaysIso,
   buildTaskForest,
   clampGanttWidths,
-  dateBucketOf,
   datePartOf,
   flattenForest,
   formatScheduleLabel,
   ganttBarOf,
   ganttWindow,
   parseLocalDateTimeMs,
-  scheduleKeyOf,
+  scheduleBucketOf,
   sortTasksBy,
   turnOf,
   type GanttLayoutWidths,
@@ -29,7 +28,7 @@ export type GanttTask = TaskCardNode;
 const GANTT_LS_KEY = 'xiansuo-gantt-layout-v1';
 
 function barTone(t: GanttTask, today: string, nowIso: string): string {
-  const b = dateBucketOf(scheduleKeyOf(t), t.stage, today, nowIso);
+  const b = scheduleBucketOf(t, today, nowIso);
   if (t.workflowStatus === 'canceled') return 'bg-muted-foreground/70 text-white hover:bg-muted-foreground';
   if (t.stage === 'done' || t.workflowStatus === 'done') return 'bg-success/80 text-white hover:bg-success';
   if (b === 'overdue') return 'bg-destructive/85 text-white hover:bg-destructive';
@@ -66,7 +65,14 @@ export function TaskGantt<T extends GanttTask>({
   const [widths, setWidths] = useState<GanttLayoutWidths>(() => clampGanttWidths());
   const [dragging, setDragging] = useState<'left' | number | null>(null);
   const [isMobile, setIsMobile] = useState(false);
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const cleanDragRef = useRef<(() => void) | null>(null);
+  const toggleCollapse = (id: string) => setCollapsedIds((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -145,6 +151,15 @@ export function TaskGantt<T extends GanttTask>({
   const colWidth = scale === 'day' ? widths.dayColWidth : widths.hourColWidth;
   const effectiveLeftWidth = isMobile ? Math.min(widths.leftWidth, 168) : widths.leftWidth;
   const allTasks = groups.flatMap((g) => g.tasks);
+  const groupForests = groups.map((g) => {
+    const forest = buildTaskForest(sortTasksBy(g.tasks, sortKey, sortDesc, today, nowIso));
+    const allFlat = flattenForest(forest);
+    const parentIds = allFlat.filter((r) => r.hasChildren).map((r) => r.task.id);
+    const visibleRows = flattenForest(forest, collapsedIds);
+    return { g, visibleRows, parentIds };
+  });
+  const allParentIds = groupForests.flatMap((x) => x.parentIds);
+  const anyExpandedParent = allParentIds.some((id) => !collapsedIds.has(id));
   const win = ganttWindow(allTasks, scale, anchorDate, today);
   const timelineWidth = win.cols.length * colWidth;
   const leftStyle = { width: `${effectiveLeftWidth}px`, minWidth: `${effectiveLeftWidth}px` };
@@ -197,6 +212,16 @@ export function TaskGantt<T extends GanttTask>({
             </button>
           </div>
           <span className="px-1 font-medium tabular-nums text-foreground">{rangeLabel}</span>
+          {allParentIds.length > 0 && (
+            <button
+              type="button"
+              data-testid="gantt-toggle-all"
+              onClick={() => setCollapsedIds(anyExpandedParent ? new Set(allParentIds) : new Set())}
+              className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              {anyExpandedParent ? '收起子任务' : '展开全部子任务'}
+            </button>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           <div className="inline-flex items-center overflow-hidden rounded-lg border border-border bg-background" title="也可直接拖动列边线或左侧分组边线调整宽度">
@@ -279,8 +304,7 @@ export function TaskGantt<T extends GanttTask>({
             </div>
           </div>
 
-          {groups.map((g) => {
-            const rows = flattenForest(buildTaskForest(sortTasksBy(g.tasks, sortKey, sortDesc, today, nowIso)));
+          {groupForests.map(({ g, visibleRows: rows }) => {
             return (
               <div key={g.key} className="border-b border-border last:border-b-0">
                 <div className="flex border-b border-border/70 bg-muted/30">
@@ -288,7 +312,7 @@ export function TaskGantt<T extends GanttTask>({
                     style={leftStyle}
                     className="sticky left-0 z-20 shrink-0 border-r border-border bg-muted px-3 py-1.5 text-xs font-medium text-muted-foreground"
                   >
-                    <span className="block truncate">{g.path.join(' · ')} <span className="ml-1 font-normal">({rows.length})</span></span>
+                    <span className="block truncate">{g.path.join(' · ')} <span className="ml-1 font-normal">({g.tasks.length})</span></span>
                     <div
                       role="separator"
                       aria-orientation="vertical"
@@ -303,7 +327,8 @@ export function TaskGantt<T extends GanttTask>({
                   <div style={{ width: `${timelineWidth}px`, minWidth: `${timelineWidth}px` }} className="shrink-0" />
                 </div>
 
-                {rows.map(({ task: t, depth, subtreeIds }) => {
+                {rows.map(({ task: t, depth, stats, hasChildren, subtreeIds }) => {
+                  const isCollapsed = collapsedIds.has(t.id);
                   const bar = ganttBarOf(t, win.startMs, win.endMs);
                   const schedLabel = formatScheduleLabel(t.startAt, t.dueDate, today, nowIso, t.stage);
                   const rollupSpan = !bar && subtreeIds.length > 0
@@ -328,12 +353,26 @@ export function TaskGantt<T extends GanttTask>({
 
                   const jumpDate = datePartOf(t.startAt || t.dueDate);
                   return (
-                    <div key={t.id} data-testid="gantt-row" className="flex min-h-11 items-stretch border-t border-border/50 first:border-t-0 hover:bg-muted/25">
+                    <div key={t.id} data-testid="gantt-row" className={`flex min-h-11 items-stretch border-t border-border/50 first:border-t-0 hover:bg-muted/25 ${depth > 1 ? 'bg-muted/10' : ''}`}>
                       <div
                         className="sticky left-0 z-20 flex shrink-0 items-center gap-1.5 border-r border-border bg-card px-2.5 py-1.5"
                         style={{ ...leftStyle, ...(depth > 1 ? { paddingLeft: `${10 + (depth - 1) * 14}px` } : {}) }}
                       >
                         {renderPicker?.(t)}
+                        {hasChildren ? (
+                          <button
+                            type="button"
+                            data-testid="gantt-toggle-children"
+                            aria-expanded={!isCollapsed}
+                            aria-label={`${isCollapsed ? '展开' : '收起'}「${t.title}」的子任务`}
+                            onClick={() => toggleCollapse(t.id)}
+                            className="shrink-0 rounded-md p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <ChevronRight className={`size-3.5 transition-transform ${!isCollapsed ? 'rotate-90' : ''}`} />
+                          </button>
+                        ) : (
+                          <span className="inline-block w-4 shrink-0" aria-hidden />
+                        )}
                         <StageIcon stage={t.stage} />
                         {depth > 1 && <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">L{depth}</span>}
                         <TaskTitleHover task={t} allById={allById} today={today} onOpenCard={onOpenCard}>
@@ -352,6 +391,17 @@ export function TaskGantt<T extends GanttTask>({
                             </Link>
                           )}
                         </TaskTitleHover>
+                        {hasChildren && (
+                          <button
+                            type="button"
+                            onClick={() => toggleCollapse(t.id)}
+                            aria-expanded={!isCollapsed}
+                            title={isCollapsed ? '点一下展开名下子任务' : '点一下收起名下子任务'}
+                            className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                          >
+                            子 {stats.done}/{stats.total}
+                          </button>
+                        )}
                         <span className="hidden shrink-0 items-center gap-1 sm:inline-flex">
                           {renderStatusControl?.(t)}
                           {renderDateControl(t)}
@@ -384,7 +434,7 @@ export function TaskGantt<T extends GanttTask>({
                                 style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
                                 className={`relative z-10 flex h-6 items-center truncate rounded-md px-2 text-left text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
                               >
-                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}</span>
+                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
                               </button>
                             ) : (
                               <Link
@@ -393,7 +443,7 @@ export function TaskGantt<T extends GanttTask>({
                                 style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
                                 className={`relative z-10 flex h-6 items-center truncate rounded-md px-2 text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
                               >
-                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}</span>
+                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
                               </Link>
                             )}
                           </TaskTitleHover>
@@ -415,7 +465,7 @@ export function TaskGantt<T extends GanttTask>({
                             style={{ left: `${rollupBar.leftPct}%`, width: `${rollupBar.widthPct}%` }}
                             className="relative z-10 flex h-4 items-center rounded-md border border-dashed border-primary/50 bg-primary-soft/60 px-2 text-[10px] text-primary"
                           >
-                            <span className="truncate">子任务汇总</span>
+                            <span className="truncate">子任务汇总（{stats.done}/{stats.total}）</span>
                           </div>
                         )}
 
