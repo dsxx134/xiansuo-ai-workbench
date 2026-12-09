@@ -1,12 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { PlugZap, ShieldCheck } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Copy, PlugZap, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { WechatSignIn } from "@/cloud/WechatSignIn";
 import { decideAuthorizeRequest, getAuthorizeRequest } from "@/lib/agent-access.functions";
 import { useAuth } from "@/lib/auth-context";
+import { copyText } from "@/lib/clipboard";
 
 const text = (v: unknown) => (typeof v === "string" ? v : "");
 // 外部 Agent 工具第一次连接时打开的页面：先登录，再由本人点“同意”。
@@ -26,10 +27,22 @@ function AuthorizePage() {
   const describe = useServerFn(getAuthorizeRequest); const decide = useServerFn(decideAuthorizeRequest);
   const request = useQuery({ queryKey: ["oauth-authorize", params], queryFn: () => describe({ data: params }), retry: false });
   const [busy, setBusy] = useState(false); const [error, setError] = useState("");
+  const [manualRedirect, setManualRedirect] = useState(""); const [showManual, setShowManual] = useState(false); const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!manualRedirect) return;
+    const t = setTimeout(() => setShowManual(true), 1200);
+    return () => clearTimeout(t);
+  }, [manualRedirect]);
   const answer = async (approve: boolean) => {
-    setBusy(true); setError("");
-    try { const r = await decide({ data: { params, approve } }); window.location.href = r.redirect; }
-    catch (e) { setBusy(false); setError(e instanceof Error && !e.message.startsWith("[") ? e.message : "没有完成，请回到 Agent 工具里重新发起连接。"); }
+    setBusy(true); setError(""); setManualRedirect(""); setShowManual(false);
+    try {
+      const r = await decide({ data: { params, approve } });
+      if (approve && request.data?.ok && request.data.mode === "sync") setManualRedirect(r.redirect);
+      window.location.href = r.redirect;
+    } catch (e) {
+      setBusy(false);
+      setError(e instanceof Error && !e.message.startsWith("[") ? e.message : "没有完成，请回到 Agent 工具里重新发起连接。");
+    }
   };
   const box = "mx-auto mt-10 max-w-md rounded-2xl border border-border bg-card p-6";
   if (request.isPending || !ready) return <p className={`${box} text-sm text-muted-foreground`}>正在核对这次连接…</p>;
@@ -59,6 +72,26 @@ function AuthorizePage() {
           </ul>
           <p className="mt-4 text-xs text-muted-foreground">同意后会回到 {request.data.target}。随时可以在“设置 → 连接我的 Agent”里断开。</p>
           {error && <p role="alert" className="mt-3 rounded-lg bg-muted p-3 text-sm">{error}</p>}
+          {showManual && manualRedirect && (
+            <div className="mt-4 space-y-2 rounded-xl border border-primary/35 bg-primary-soft/25 p-3.5 text-xs" data-testid="sync-manual-fallback">
+              <p className="font-medium text-foreground">页面没有自动跳回本机？（IDE 内置浏览器通常会拦截回跳 localhost）</p>
+              <p className="text-muted-foreground">点下方按钮复制一次性授权链接，回到本机设置页的「手动粘贴授权链接」粘贴即可完成连接（5 分钟内有效）：</p>
+              <Button
+                type="button"
+                size="sm"
+                className="w-full"
+                onClick={async () => {
+                  if (await copyText(manualRedirect)) {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 2000);
+                  }
+                }}
+              >
+                {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                {copied ? "已复制授权链接，请回本机设置页粘贴" : "复制一次性授权链接"}
+              </Button>
+            </div>
+          )}
           <div className="mt-5 grid grid-cols-2 gap-3">
             <Button variant="outline" disabled={busy} onClick={() => void answer(false)}>拒绝</Button>
             <Button disabled={busy} onClick={() => void answer(true)}>同意连接</Button>
