@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDelete } from './ConfirmDelete';
-import { ChatPanel, SopProposalCard, useBoardChat, type StackCard } from './ChatPanel';
+import { ChatPanel, SopProposalCard, SystemSopBanner, useBoardChat, type StackCard } from './ChatPanel';
 import { useWorkbench } from '@/lib/workbench-store';
 
 // 业务 SOP 页右侧对话栏：和知识库、任务清单、任务页完全对齐——贴顶到底、支持多轮会话、可引用知识库和上传文件/图片来起草或修改 SOP。
@@ -58,6 +58,7 @@ export function SopChat({ onClose, onOpen, initialPlaybookId }: { onClose?: () =
       label="对 AI 说"
       placeholder="说说要新建什么 SOP，或想改哪一步（可点左边 + 引用知识库或传文件）…"
       testId="sop-chat"
+      topBanner={<SystemSopBanner surface="sop" />}
       onClose={onClose}
       headerExtra={
         c.messages.length > 0 ? (

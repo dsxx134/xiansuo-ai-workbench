@@ -5,9 +5,9 @@ import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
 import { skillViewPrefSchema, sopViewPrefSchema } from './board-filters';
 import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
 import { kbShape } from './settings-shape';
-import { stripBridgeSecrets } from './device-bridge';
+import { isPrimaryDeviceEngine, stripBridgeSecrets } from './device-bridge';
 import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
-import { MEMORY_CATEGORIES, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
+import { MEMORY_CATEGORIES, buildPositiveEvidence, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
 import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, tasksViewPrefSchema, type Layout, type LayoutChange, type WorkflowStatus } from './task-tree';
 import { buildNewSopSteps, isNewSopRef, newSopNameFromRef } from './tuning';
@@ -520,6 +520,13 @@ export const deletePlaybook = createServerFn({ method: 'POST' }).middleware([req
   if (r.error || !r.data.length) throw new Error('删除失败，请重试');
   return { ok: true };
 });
+export const restoreSystemDefaultSopFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) => z.object({ key: z.enum(['knowledge', 'sop', 'tasks']) }).parse(d))
+  .handler(async ({ data, context }) => {
+    const { restoreSystemDefaultSop } = await import('./system-default-sops.server');
+    return restoreSystemDefaultSop(context.supabase, context.userId, data.key);
+  });
 // 批量移入回收站：只移入工作台回收站（可恢复），不碰电脑上的文件；引用它的成果保留。
 export const deleteMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
   const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', data.ids).is('deleted_at' as never, null).select('id');
@@ -623,7 +630,7 @@ export const suggestKnowledgePlacement = createServerFn({ method: 'POST' }).midd
   const { knownPaths } = await import('./knowledge');
   const catRows = (ms.data ?? []) as unknown as { category: string }[];
   const existing = knownPaths(catRows.map((m) => m.category), kb.folders);
-  const { askJson } = await import('./model.server');
+  const { ModelError, askJson } = await import('./model.server');
   const schema = z.object({
     category: z.string().min(1).max(130),
     isNewFolder: z.boolean().default(false),
@@ -641,16 +648,29 @@ export const suggestKnowledgePlacement = createServerFn({ method: 'POST' }).midd
       alternatives: { type: 'array', items: { type: 'string' } },
     },
   };
-  const out = await askJson({
-    name: 'knowledge_suggest_placement',
-    system: '你是知识库整理助手。根据用户刚写的标题和内容，结合已有文件夹列表，给出最合适的归档文件夹路径（用“/”分隔，最多4层）。优先使用已有文件夹；如果确实不适合任何已有文件夹，可以建议新建一个清晰简短的文件夹路径，并把 isNewFolder 设为 true。只给简洁客观的理由，不要编造事实。',
-    user: { 已有文件夹: existing, 标题: data.title || '未命名', 内容: data.content.slice(0, 3000) },
-    schema: jsonSchema,
-    parse: (v) => schema.parse(v),
-  });
-  const category = cleanCategory(out.category) || UNSORTED;
-  const alternatives = [...new Set(out.alternatives.map(cleanCategory).filter((x) => x && x !== category))].slice(0, 3);
-  return { category, isNewFolder: !existing.includes(category), reason: out.reason, alternatives };
+  try {
+    const out = await askJson({
+      name: 'knowledge_suggest_placement',
+      system: '你是知识库整理助手。根据用户刚写的标题和内容，结合已有文件夹列表，给出最合适的归档文件夹路径（用“/”分隔，最多4层）。优先使用已有文件夹；如果确实不适合任何已有文件夹，可以建议新建一个清晰简短的文件夹路径，并把 isNewFolder 设为 true。只给简洁客观的理由，不要编造事实。',
+      user: { 已有文件夹: existing, 标题: data.title || '未命名', 内容: data.content.slice(0, 3000) },
+      schema: jsonSchema,
+      parse: (v) => schema.parse(v),
+    });
+    const category = cleanCategory(out.category) || UNSORTED;
+    const alternatives = [...new Set(out.alternatives.map(cleanCategory).filter((x) => x && x !== category))].slice(0, 3);
+    return { category, isNewFolder: !existing.includes(category), reason: out.reason, alternatives };
+  } catch (e) {
+    if (e instanceof ModelError && e.status === 400 && isPrimaryDeviceEngine(kb.bridge.primaryEngine)) {
+      const category = existing[0] || UNSORTED;
+      return {
+        category,
+        isNewFolder: false,
+        reason: '当前未配置内置模型密钥，请手动选择归档位置（不影响 Antigravity 主引擎）',
+        alternatives: existing.slice(1, 3),
+      };
+    }
+    throw e;
+  }
 });
 // 清空我的全部数据：任务、成果、SOP、资料、对话、布局备份、设置。必须原样输入确认文字。
 export const wipeMyData = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ confirm: z.literal('删除全部') }).parse(d)).handler(async ({ context }) => {
@@ -717,6 +737,13 @@ export const saveMemory = createServerFn({ method: 'POST' }).middleware([require
   rule: z.string().min(2).max(600),
   rationale: z.string().max(600).optional(),
   enabled: z.boolean().optional(),
+  signal: z.enum(['positive', 'negative']).optional(),
+  exemplarRef: z.string().max(160).optional(),
+  exemplarSnippet: z.string().max(800).optional(),
+  taskId: z.string().uuid().nullable().optional(),
+  target: z.enum(['preference', 'sop', 'knowledge', 'skill']).optional(),
+  status: z.enum(['pending', 'confirmed']).optional(),
+  said: z.string().max(2000).optional(),
 }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
   const category = normalizeCategory(data.category);
@@ -741,6 +768,15 @@ export const saveMemory = createServerFn({ method: 'POST' }).middleware([require
     if (r.error) throw new Error('这条偏好没有保存成功，请重试');
     return r.data;
   }
+  const status = data.status === 'pending' ? 'pending' : 'confirmed';
+  const positive = data.signal === 'positive';
+  const evidencePayload = positive
+    ? buildPositiveEvidence({
+        exemplarRef: data.exemplarRef,
+        exemplarSnippet: data.exemplarSnippet,
+        title: (data.stepTitle || playbookTitle || '标杆样张').trim(),
+      })
+    : [];
   const r = await db.from('workbench_memories').insert({
     owner_id: context.userId,
     playbook_id: data.playbookId ?? null,
@@ -750,13 +786,16 @@ export const saveMemory = createServerFn({ method: 'POST' }).middleware([require
     category,
     rule: data.rule.trim(),
     rationale: (data.rationale ?? '').trim(),
-    status: 'confirmed',
+    status,
     enabled: data.enabled ?? true,
     source: 'manual',
     evidence_count: 1,
-    evidence: json([]),
+    evidence: json(evidencePayload),
     window_days: 7,
-    confirmed_at: now,
+    ...(data.target ? { target: data.target } : {}),
+    ...(data.taskId !== undefined ? { task_id: data.taskId } : {}),
+    ...(data.said !== undefined ? { said: data.said.trim().slice(0, 2000) } : {}),
+    ...(status === 'confirmed' ? { confirmed_at: now } : {}),
     updated_at: now,
   }).select('*').single();
   if (r.error) throw new Error('新增偏好失败，请重试');

@@ -26,11 +26,18 @@ export function useFeishuState(enabled: boolean, poll = false) {
   return useQuery<FeishuState>({ queryKey: ['feishu-state'], queryFn: () => fetchState(), enabled, staleTime: 20_000, refetchInterval: poll ? 3000 : false });
 }
 
-export function FeishuImport({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+export function FeishuDocsPanel({ enabled, onDone }: { enabled: boolean; onDone: () => void }) {
   const [waiting, setWaiting] = useState(false);
-  const state = useFeishuState(open, waiting);
+  const state = useFeishuState(enabled, waiting);
   const s = state.data;
   useEffect(() => { if (s?.available && s.step === 'ready' && s.areas.every((a) => a.ok)) setWaiting(false); }, [s]);
+  if (state.isLoading || !s) return <p className="flex items-center gap-2 py-8 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在检查飞书连接…</p>;
+  if (!s.available) return <p className="py-8 text-sm text-muted-foreground">这个账号不能使用飞书连接。</p>;
+  if (s.step !== 'ready') return <Guide s={s} waiting={waiting} setWaiting={setWaiting} recheck={() => void state.refetch()} checking={state.isFetching} />;
+  return <Picker s={s} waiting={waiting} setWaiting={setWaiting} recheck={() => void state.refetch()} onDone={onDone} />;
+}
+
+export function FeishuImport({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[88vh] max-w-2xl flex-col" data-testid="feishu-import">
@@ -39,10 +46,7 @@ export function FeishuImport({ open, onOpenChange }: { open: boolean; onOpenChan
           <DialogDescription>把飞书里的文档和表格读成文字存进知识库。只读，不会改动飞书里的任何内容。</DialogDescription>
         </DialogHeader>
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-          {state.isLoading || !s ? <p className="flex items-center gap-2 py-8 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在检查飞书连接…</p>
-            : !s.available ? <p className="py-8 text-sm text-muted-foreground">这个账号不能使用飞书连接。</p>
-            : s.step !== 'ready' ? <Guide s={s} waiting={waiting} setWaiting={setWaiting} recheck={() => void state.refetch()} checking={state.isFetching} />
-            : <Picker s={s} waiting={waiting} setWaiting={setWaiting} recheck={() => void state.refetch()} onDone={() => onOpenChange(false)} />}
+          <FeishuDocsPanel enabled={open} onDone={() => onOpenChange(false)} />
         </div>
       </DialogContent>
     </Dialog>

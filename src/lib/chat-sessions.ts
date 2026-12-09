@@ -13,6 +13,8 @@ export const chatSessionSchema = z.object({
   title: z.string().max(80).default('新对话'),
   at: z.string().max(40).default(''),
   messageIds: z.array(z.string().max(60)).max(CHAT_SESSION_MSG_LIMIT).default([]),
+  conversationId: z.string().max(120).default(''),
+  deviceId: z.string().max(80).default(''),
 });
 export type ChatSessionRecord = z.infer<typeof chatSessionSchema>;
 
@@ -108,10 +110,10 @@ export function messagesForSession<T extends ScopedMessage>(
   return { resolvedId: targetId, messages: messages.filter((m) => allowed.has(m.id)) };
 }
 
-// 把新存进库的消息 id 记入会话列表（幂等、最新会话排前、上限 60 段）。
+// 把新存进库的消息 id 记入会话列表（幂等、最新会话排前、上限 60 段），并保留外部会话绑定。
 export function recordSessionMessages(
   sessions: readonly ChatSessionRecord[],
-  input: { sessionId: string; scope: string; title: string; messageIds: string[]; at: string },
+  input: { sessionId: string; scope: string; title: string; messageIds: string[]; at: string; conversationId?: string | undefined; deviceId?: string | undefined },
 ): ChatSessionRecord[] {
   const cleanIds = input.messageIds.filter(Boolean);
   if (!input.sessionId || !cleanIds.length) return [...sessions];
@@ -123,6 +125,29 @@ export function recordSessionMessages(
     title: existing?.title || makeSessionTitle(input.title),
     at: input.at,
     messageIds: mergedIds,
+    conversationId: input.conversationId?.trim() || existing?.conversationId || '',
+    deviceId: input.deviceId?.trim() || existing?.deviceId || '',
+  };
+  return [next, ...sessions.filter((s) => !(s.id === input.sessionId && s.scope === input.scope))].slice(0, CHAT_SESSION_LIMIT);
+}
+
+// 绑定/更新某个工作台会话与外部 Agent conversationId 的 1:1 映射。
+export function bindSessionConversation(
+  sessions: readonly ChatSessionRecord[],
+  input: { sessionId: string; scope: string; conversationId: string; deviceId: string; title?: string | undefined; at?: string | undefined },
+): ChatSessionRecord[] {
+  const conv = input.conversationId.trim().slice(0, 120);
+  const dev = input.deviceId.trim().slice(0, 80);
+  if (!input.sessionId || !conv) return [...sessions];
+  const existing = sessions.find((s) => s.id === input.sessionId && s.scope === input.scope);
+  const next: ChatSessionRecord = {
+    id: input.sessionId,
+    scope: input.scope,
+    title: existing?.title || makeSessionTitle(input.title ?? '', '新对话'),
+    at: input.at || existing?.at || new Date().toISOString(),
+    messageIds: existing?.messageIds ?? [],
+    conversationId: conv,
+    deviceId: dev || existing?.deviceId || '',
   };
   return [next, ...sessions.filter((s) => !(s.id === input.sessionId && s.scope === input.scope))].slice(0, CHAT_SESSION_LIMIT);
 }

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { sopViewPrefSchema, skillViewPrefSchema } from './board-filters';
 import { CHAT_SESSION_LIMIT, chatSessionSchema } from './chat-sessions';
 import { CONFLICT_LIMIT, conflictSchema } from './knowledge-conflict';
-import { bridgeStateSchema } from './device-bridge';
+import { DEFAULT_PRIMARY_ENGINE, bridgeStateSchema } from './device-bridge';
 import { tasksViewPrefSchema, WORKFLOW_STATUSES } from './task-tree';
 
 export const viewPrefsSchema = z.object({
@@ -38,5 +38,10 @@ export const kbShape = z.object({
     }),
   ).catch({}).default({}),
   viewPrefs: viewPrefsSchema,
-  bridge: bridgeStateSchema.catch({ devices: [], jobs: [] }).default({ devices: [], jobs: [] }),
-}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null, taskMeta: {}, viewPrefs: {}, bridge: { devices: [], jobs: [] } });
+  systemDefaultSops: z.object({
+    knowledge: z.string().uuid().optional(),
+    sop: z.string().uuid().optional(),
+    tasks: z.string().uuid().optional(),
+  }).catch({}).default({}),
+  bridge: bridgeStateSchema.catch({ devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE }).default({ devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE }),
+}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null, taskMeta: {}, viewPrefs: {}, systemDefaultSops: {}, bridge: { devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE } });

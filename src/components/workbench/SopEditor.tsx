@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, GitCompare, Hand, Lock, Play, Plus, ShieldAlert } from "lucide-react";
+import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, GitCompare, Hand, Lock, Play, Plus, RotateCcw, ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -44,11 +44,12 @@ interface Props {
   onFix: (id: string) => void;
   onRollback: (version: number, steps: WorkflowStep[]) => Promise<void>;
   onClose: () => void;
+  systemInfo?: { boardLabel: string; onRestore: () => Promise<void>; restoring: boolean } | undefined;
 }
 
 export function SopEditor({
   isNew, activePlaybook, activeRuns, versions, title, purpose, steps, note, saving,
-  onTitle, onPurpose, onNote, onPatch, onMove, onRemove, onAdd, onSave, onFix, onRollback, onClose,
+  onTitle, onPurpose, onNote, onPatch, onMove, onRemove, onAdd, onSave, onFix, onRollback, onClose, systemInfo,
 }: Props) {
   const wb = useWorkbench();
   const [selected, setSelected] = useState(0);
@@ -146,6 +147,17 @@ export function SopEditor({
           )}
         </div>
       </header>
+      {systemInfo && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-primary/20 bg-primary-soft/35 px-4 py-2 text-xs">
+          <span className="text-foreground">
+            <span className="font-semibold">工作台默认 SOP（{systemInfo.boardLabel}）</span> · 调整并存为新版本后，对应板块右侧对话栏会立刻按新版规矩配合你。
+          </span>
+          <Button type="button" size="sm" variant="outline" className="h-7 bg-card text-xs" disabled={systemInfo.restoring || saving} onClick={() => void systemInfo.onRestore()}>
+            <RotateCcw className="size-3" />
+            {systemInfo.restoring ? "恢复中…" : "恢复默认步骤（留存新版）"}
+          </Button>
+        </div>
+      )}
 
       <div className="grid flex-1 grid-cols-1 lg:grid-cols-[216px_minmax(0,1fr)] xl:grid-cols-[228px_minmax(0,1fr)]">
         <aside className="flex flex-col border-b border-border bg-muted/25 lg:border-b-0 lg:border-r">

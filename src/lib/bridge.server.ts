@@ -6,8 +6,18 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Database, Json } from '@/integrations/supabase/types';
 import { AgentError, validUuid } from './agent-errors';
-import { agentClaimStep, agentFailTaskWork, agentSubmitStepOutput } from './agent-task-exec.server';
+import {
+  agentClaimStep,
+  agentClaimUnderstanding,
+  agentFailTaskWork,
+  agentSubmitStepOutput,
+} from './agent-task-exec.server';
 import { LOCAL_USER_ID, localRequestAllowed, type Caller, type Db } from './caller.server';
+import {
+  makeSessionTitle,
+  recordSessionMessages,
+  type ChatSessionRecord,
+} from './chat-sessions';
 import {
   BRIDGE_CONCURRENCY_MAX,
   BRIDGE_CWD_MODES,
@@ -17,14 +27,22 @@ import {
   BRIDGE_POLL_WAIT_MAX_SEC,
   BRIDGE_RECORD_SEC_MAX,
   BRIDGE_RECORD_SEC_MIN,
+  DEFAULT_PRIMARY_ENGINE,
+  DEFAULT_PRIMARY_ENGINE_MODEL,
   INSTALL_TOKEN_TTL_MS,
+  activeJobForChat,
+  activeJobForRevise,
   activeJobForStep,
+  activeJobForUnderstand,
   bridgeAgentSchema,
   bridgeArtifactSchema,
   computeJobQueueReason,
   formatBridgeToken,
   formatInstallToken,
+  isBridgeJobStale,
   isDeviceOnline,
+  latestConversationForScope,
+  latestConversationForTask,
   normalizeDirKey,
   parseBridgeToken,
   parseInstallToken,
@@ -33,26 +51,33 @@ import {
   toPublicBridgeDevices,
   type BridgeAgent,
   type BridgeArtifact,
+  type BridgeChatReply,
   type BridgeCwdMode,
   type BridgeDevice,
   type BridgeDeviceRole,
   type BridgeJob,
   type BridgeState,
+  type PrimaryEngineConfig,
   type PublicBridgeDevice,
   type PublicBridgeState,
 } from './device-bridge';
 import { serverAuthMode } from './hosting';
+import { cleanCategory, UNSORTED } from './knowledge';
 import { log } from './log.server';
 import { kbShape } from './settings-shape';
+import { cleanProject, stageOf, STAGE_LABEL, UNGROUPED } from './task-tree';
+import { diffSteps, describeDiff, restoreSteps, type DraftStep } from './sop-match';
 import { z } from 'zod';
 import {
   ITEM_IMAGE_MAX_URL,
   RISKY_KINDS,
   applyAction,
   imageRefSchema,
+  needsUnderstanding,
   pendingWork,
   upgradeState,
   type ImageRef,
+  type WorkflowStep,
 } from './workbench-engine';
 
 const asJson = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
@@ -84,6 +109,24 @@ interface LivePresence {
 const livePresence = new Map<string, LivePresence>();
 const waiters = new Map<string, Set<() => void>>();
 const userLocks = new Map<string, Promise<unknown>>();
+// 暂存待设备领取的图片附件（内存暂存 30 分钟，领单即取即清，不写进数据库设置字段）。
+const pendingJobAttachments = new Map<string, { images: ImageRef[]; expiresAt: number }>();
+
+function storePendingJobImages(jobId: string, images: ImageRef[] | undefined) {
+  if (!images?.length) return;
+  const now = Date.now();
+  for (const [k, v] of pendingJobAttachments) {
+    if (v.expiresAt < now) pendingJobAttachments.delete(k);
+  }
+  pendingJobAttachments.set(jobId, { images: images.slice(0, 3), expiresAt: now + 30 * 60_000 });
+}
+
+function consumePendingJobImages(jobId: string): ImageRef[] {
+  const entry = pendingJobAttachments.get(jobId);
+  if (!entry) return [];
+  pendingJobAttachments.delete(jobId);
+  return entry.expiresAt >= Date.now() ? entry.images : [];
+}
 
 const presenceKey = (userId: string, deviceId: string) => `${userId}:${deviceId}`;
 
@@ -133,15 +176,25 @@ async function loadKb(db: Db) {
   return kbShape.parse(res.data?.kb ?? {});
 }
 
-async function saveBridge(db: Db, userId: string, bridge: BridgeState): Promise<void> {
+async function saveBridge(
+  db: Db,
+  userId: string,
+  bridge: Partial<BridgeState>,
+  chatSessions?: ChatSessionRecord[],
+): Promise<void> {
   const kb = await loadKb(db);
   const nextBridge: BridgeState = {
-    devices: bridge.devices.slice(0, BRIDGE_DEVICE_LIMIT),
-    jobs: bridge.jobs.slice(0, BRIDGE_JOB_LIMIT),
+    devices: (bridge.devices ?? kb.bridge.devices).slice(0, BRIDGE_DEVICE_LIMIT),
+    jobs: (bridge.jobs ?? kb.bridge.jobs).slice(0, BRIDGE_JOB_LIMIT),
+    primaryEngine: bridge.primaryEngine ?? kb.bridge.primaryEngine ?? DEFAULT_PRIMARY_ENGINE,
   };
   const r = await db.from('workbench_settings').upsert({
     owner_id: userId,
-    kb: asJson({ ...kb, bridge: nextBridge }),
+    kb: asJson({
+      ...kb,
+      ...(chatSessions !== undefined ? { chatSessions } : {}),
+      bridge: nextBridge,
+    }),
     updated_at: new Date().toISOString(),
   });
   if (r.error) throw new Error(r.error.message || '保存跨设备状态失败');
@@ -238,14 +291,87 @@ function runnableQueuedJob(
 
 // ── 对界面与服务端函数开放的能力 ──
 export async function getPublicBridgeState({ db, userId }: Caller, nowMs = Date.now()): Promise<PublicBridgeState> {
-  if (!bridgeSupported()) return { supported: false, devices: [], jobs: [] };
-  const kb = await loadKb(db);
+  if (!bridgeSupported()) return { supported: false, devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE };
+  let kb = await loadKb(db);
+
+  // 自动释放超过 10 分钟未回传的异步外部会话等待锁，保留桌面会话历史不销毁。
+  const staleJobs = kb.bridge.jobs.filter((j) => isBridgeJobStale(j, nowMs));
+  if (staleJobs.length) {
+    const nowIso = new Date(nowMs).toISOString();
+    const staleIds = new Set(staleJobs.map((j) => j.id));
+    await withUserLock(userId, async () => {
+      const latest = await loadKb(db);
+      const jobs = latest.bridge.jobs.map((j) =>
+        staleIds.has(j.id) && isBridgeJobStale(j, nowMs)
+          ? {
+              ...j,
+              status: 'failed' as const,
+              finishedAt: nowIso,
+              queueReason: '',
+              progress: '等待外部会话回传超时',
+              error: '等待 Antigravity 回传超时（超过 10 分钟），已释放工作台等待锁；桌面会话记录已保留，可重试或改用内置 DeepSeek',
+              logs: [...j.logs, `${nowIso.slice(11, 19)} 超时自动释放等待锁（桌面会话保留）`].slice(-BRIDGE_LOG_LIMIT),
+            }
+          : j,
+      );
+      await saveBridge(db, userId, { jobs });
+      kb = await loadKb(db);
+    });
+    for (const sj of staleJobs) {
+      if ((sj.kind === 'task_understand' || sj.kind === 'task_step') && sj.taskId) {
+        const expectedWork = sj.kind === 'task_understand' ? 'understand' : sj.stepId;
+        const row = await db.from('workbench_tasks').select('revision,state').eq('id', sj.taskId).maybeSingle();
+        const st = row.data ? upgradeState(row.data.state) : null;
+        if (row.data && expectedWork && st?.working === expectedWork) {
+          await agentFailTaskWork({ db, userId }, { taskId: sj.taskId, revision: row.data.revision, message: '等待外部会话回传超时（超过 10 分钟），可重试或改用内置模型' }).catch(() => undefined);
+        }
+      }
+    }
+  }
+
   const merged = mergePresenceIntoDevices(userId, kb.bridge.devices);
   return {
     supported: true,
     devices: toPublicBridgeDevices(merged, nowMs),
     jobs: kb.bridge.jobs,
+    primaryEngine: kb.bridge.primaryEngine ?? DEFAULT_PRIMARY_ENGINE,
   };
+}
+
+export async function updatePrimaryEngine(
+  caller: Caller,
+  input: { mode: 'builtin' | 'device'; deviceId?: string | undefined; agentId?: string | undefined; model?: string | undefined },
+): Promise<PrimaryEngineConfig> {
+  if (!bridgeSupported()) throw new Error('当前运行模式暂不支持主 AI 引擎切换');
+  let next!: PrimaryEngineConfig;
+  await withUserLock(caller.userId, async () => {
+    const kb = await loadKb(caller.db);
+    const prev = kb.bridge.primaryEngine ?? DEFAULT_PRIMARY_ENGINE;
+    if (input.mode === 'device') {
+      const devId = validUuid(input.deviceId ?? '');
+      const hit = kb.bridge.devices.find((d) => d.id === devId && !d.revokedAt);
+      if (!hit) throw new Error('没找到目标设备，请先在设置中完成设备接入');
+      next = {
+        mode: 'device',
+        deviceId: devId,
+        agentId: (input.agentId ?? prev.agentId ?? 'agy-app').trim().slice(0, 80) || 'agy-app',
+        model: (input.model !== undefined ? input.model : prev.model).trim().slice(0, 120),
+      };
+    } else {
+      next = {
+        mode: 'builtin',
+        deviceId: (input.deviceId ?? prev.deviceId).trim().slice(0, 80),
+        agentId: (input.agentId ?? prev.agentId ?? 'agy-app').trim().slice(0, 80) || 'agy-app',
+        model: (input.model !== undefined ? input.model : prev.model).trim().slice(0, 120) || DEFAULT_PRIMARY_ENGINE_MODEL,
+      };
+    }
+    await saveBridge(caller.db, caller.userId, { primaryEngine: next });
+  });
+  return next;
+}
+
+function normalizeDeviceTags(raw?: readonly string[]): string[] {
+  return [...new Set((raw ?? []).map((t) => t.trim().slice(0, 40)).filter(Boolean))].slice(0, 12);
 }
 
 export async function registerBridgeDevice(
@@ -256,7 +382,7 @@ export async function registerBridgeDevice(
   const name = input.name.trim().slice(0, 80);
   if (!name) throw new Error('请填写设备名称');
   const role: BridgeDeviceRole = input.role ?? 'general';
-  const tags = [...new Set((input.tags ?? []).map((t) => t.trim().slice(0, 40)).filter(Boolean))].slice(0, 12);
+  const tags = normalizeDeviceTags(input.tags);
   const sessionVersion = await currentSessionVersion(caller.userId);
   const deviceId = randomUUID();
   const secret = randomBytes(24).toString('base64url');
@@ -313,7 +439,13 @@ export async function registerBridgeDevice(
 
 export async function updateBridgeDevice(
   caller: Caller,
-  input: { id: string; maxConcurrency?: number | undefined; maxLoadAvg?: number | undefined; minFreeMemMb?: number | undefined },
+  input: {
+    id: string;
+    maxConcurrency?: number | undefined;
+    maxLoadAvg?: number | undefined;
+    minFreeMemMb?: number | undefined;
+    tags?: string[] | undefined;
+  },
 ): Promise<PublicBridgeDevice> {
   if (!bridgeSupported()) throw new Error('当前运行模式暂不支持跨设备桥接');
   const id = validUuid(input.id);
@@ -328,6 +460,7 @@ export async function updateBridgeDevice(
       ...(input.maxConcurrency !== undefined ? { maxConcurrency: Math.min(BRIDGE_CONCURRENCY_MAX, Math.max(1, Math.round(input.maxConcurrency))) } : {}),
       ...(input.maxLoadAvg !== undefined ? { maxLoadAvg: Math.max(0, Number(input.maxLoadAvg.toFixed(1))) } : {}),
       ...(input.minFreeMemMb !== undefined ? { minFreeMemMb: Math.max(0, Math.round(input.minFreeMemMb)) } : {}),
+      ...(input.tags !== undefined ? { tags: normalizeDeviceTags(input.tags) } : {}),
     };
     const devices = kb.bridge.devices.map((d) => (d.id === id ? updated : d));
     await saveBridge(caller.db, caller.userId, { ...kb.bridge, devices });
@@ -379,6 +512,7 @@ export async function dispatchTaskStepToDevice(
     deviceId: string;
     agentId: string;
     agentLabel?: string | undefined;
+    model?: string | undefined;
     cwd?: string | undefined;
     cwdMode?: BridgeCwdMode | undefined;
     resumeConversationId?: string | undefined;
@@ -443,6 +577,14 @@ export async function dispatchTaskStepToDevice(
     }
 
     const agentId = input.agentId.trim().slice(0, 80);
+    const model =
+      (input.model !== undefined
+        ? input.model
+        : agentId === 'agy-app' || agentId === 'agy'
+          ? (kb.bridge.primaryEngine?.model ?? DEFAULT_PRIMARY_ENGINE_MODEL)
+          : '')
+        .trim()
+        .slice(0, 120);
     const cwd = (input.cwd ?? step.executor?.cwd ?? '').trim().slice(0, 300);
     const cwdMode: BridgeCwdMode = input.cwdMode ?? step.executor?.cwdMode ?? 'direct';
     const deliveryMode = agentId === 'agy-app' ? ('mcp_async' as const) : ('bridge_complete' as const);
@@ -464,17 +606,20 @@ export async function dispatchTaskStepToDevice(
       deviceName: device.name,
       agentId,
       agentLabel: (input.agentLabel?.trim() || matchedAgent?.label || agentId).slice(0, 120),
+      model,
       cwd,
       cwdMode,
       deliveryMode,
       conversationId: resumeConversationId,
       resumeConversationId,
       queueReason,
-      triggeredBy: '机主手动派发',
+      triggeredBy: input.allowOfflineQueue ? '主 AI 引擎接管' : '机主手动派发',
       taskId,
       taskTitle: taskRes.data!.title.slice(0, 120),
       stepId: step.id,
       stepTitle: step.title.slice(0, 120),
+      chatScope: '',
+      chatSessionId: '',
       prompt: (input.prompt ?? '').trim().slice(0, 8000),
       ...(recordSeconds !== undefined ? { recordSeconds } : {}),
       status: 'queued',
@@ -528,6 +673,7 @@ export async function dispatchProbeJob(
       deviceName: device.name,
       agentId: input.agentId.trim().slice(0, 80),
       agentLabel: (input.agentLabel?.trim() || matchedAgent?.label || input.agentId).slice(0, 120),
+      model: '',
       cwd: (input.cwd ?? '').trim().slice(0, 300),
       cwdMode: 'direct',
       deliveryMode: 'bridge_complete',
@@ -539,6 +685,8 @@ export async function dispatchProbeJob(
       taskTitle: '测试唤醒',
       stepId: '',
       stepTitle: matchedAgent?.label || input.agentId,
+      chatScope: '',
+      chatSessionId: '',
       prompt: prompt || '录制当前桌面操作演示视频并返回关键帧预览',
       ...(recordSeconds !== undefined ? { recordSeconds } : {}),
       status: 'queued',
@@ -560,6 +708,348 @@ export async function dispatchProbeJob(
   return { job: createdJob };
 }
 
+// 共用的目标设备选取与离线检查（供 L1 理解/改卡与 L2 对话接管复用）。
+async function resolveTargetEngineDevice(
+  caller: Caller,
+  input: { deviceId?: string | undefined; agentId?: string | undefined; model?: string | undefined },
+) {
+  const kb = await loadKb(caller.db);
+  const primary = kb.bridge.primaryEngine ?? DEFAULT_PRIMARY_ENGINE;
+  const deviceId = validUuid(input.deviceId || primary.deviceId);
+  const agentId = (input.agentId || primary.agentId || 'agy-app').trim().slice(0, 80) || 'agy-app';
+  const model = (input.model !== undefined ? input.model : primary.model).trim().slice(0, 120);
+  const merged = mergePresenceIntoDevices(caller.userId, kb.bridge.devices);
+  const device = merged.find((d) => d.id === deviceId && !d.revokedAt);
+  if (!device) throw new Error('没找到默认接管设备，请先在「设置 → 外部 Agent 与设备」检查配对状态');
+  const matchedAgent = device.agents.find((a) => a.id === agentId);
+  if (matchedAgent && !matchedAgent.available) {
+    const rtStatus = runtimeStatusOf(matchedAgent);
+    const hint = matchedAgent.loginHint || matchedAgent.detail || '请检查本机 Antigravity Sidecar 运行状态';
+    if (rtStatus === 'offline' && agentId === 'agy-app') {
+      throw new Error(`设备「${device.name}」未以官方 Sidecar 模式启动：${hint}`);
+    }
+    throw new Error(`设备「${device.name}」上的「${matchedAgent.label}」当前不可用（${hint}）`);
+  }
+  return { kb, device, deviceId, agentId, matchedAgent, model, online: isDeviceOnline(device) };
+}
+
+export async function dispatchTaskUnderstandToDevice(
+  caller: Caller,
+  input: { taskId: string; revision: number; deviceId?: string | undefined; agentId?: string | undefined; model?: string | undefined },
+): Promise<{ job: BridgeJob }> {
+  if (!bridgeSupported()) throw new Error('当前运行模式不支持外部接管');
+  const taskId = validUuid(input.taskId);
+  const taskRes = await caller.db.from('workbench_tasks').select('id,title,revision,state').eq('id', taskId).maybeSingle();
+  if (taskRes.error) throw new Error(taskRes.error.message);
+  if (!taskRes.data) throw new Error('没找到这件任务');
+  const state = upgradeState(taskRes.data.state);
+  if (state.sample) throw new Error('示例任务仅用于演示，不由外部设备接管');
+  if (state.status !== 'confirming') throw new Error('任务不在等待理解阶段');
+  if (!needsUnderstanding(state)) throw new Error('任务已完成理解或无需重新理解');
+
+  let createdJob!: BridgeJob;
+  let targetDeviceId = '';
+  let createdNew = false;
+
+  await withUserLock(caller.userId, async () => {
+    const { kb, device, deviceId, agentId, matchedAgent, model, online } = await resolveTargetEngineDevice(caller, input);
+    targetDeviceId = deviceId;
+    const existing = activeJobForUnderstand(kb.bridge.jobs, taskId);
+    if (existing) {
+      createdJob = existing;
+      return;
+    }
+
+    const resumeConversationId = latestConversationForTask(kb.bridge.jobs, taskId, deviceId)?.conversationId.trim() ?? '';
+    const deliveryMode = agentId === 'agy-app' ? ('mcp_async' as const) : ('bridge_complete' as const);
+    const runningOnDevice = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'running');
+    const queuedAhead = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'queued').length;
+    const queueReason = computeJobQueueReason(device, runningOnDevice, queuedAhead, { cwd: '', cwdMode: 'direct' });
+    const now = new Date().toISOString();
+
+    createdJob = {
+      id: randomUUID(),
+      kind: 'task_understand',
+      deviceId: device.id,
+      deviceName: device.name,
+      agentId,
+      agentLabel: (matchedAgent?.label || agentId).slice(0, 120),
+      model,
+      cwd: '',
+      cwdMode: 'direct',
+      deliveryMode,
+      conversationId: resumeConversationId,
+      resumeConversationId,
+      queueReason,
+      triggeredBy: '主 AI 引擎接管',
+      taskId,
+      taskTitle: taskRes.data!.title.slice(0, 120),
+      stepId: 'understand',
+      stepTitle: '对齐理解与挑选 SOP',
+      chatScope: '',
+      chatSessionId: '',
+      prompt: `任务「${taskRes.data!.title}」需要梳理目标、列出已知信息和拟定/匹配 SOP。`,
+      status: 'queued',
+      createdAt: now,
+      startedAt: '',
+      finishedAt: '',
+      progress: queueReason,
+      logs: [`${now.slice(11, 19)} ${online ? `已委派给「${device.name}」处理对齐理解` : `设备离线，已排队等「${device.name}」上线`}`],
+      resultSummary: '',
+      error: '',
+      artifacts: [],
+    };
+    createdNew = true;
+    const jobs = [createdJob, ...kb.bridge.jobs].slice(0, BRIDGE_JOB_LIMIT);
+    await saveBridge(caller.db, caller.userId, { jobs });
+  });
+
+  if (createdNew) {
+    wakeDevice(caller.userId, targetDeviceId);
+    log('info', 'bridge.job_dispatched', { kind: 'task_understand', agentId: createdJob.agentId });
+  }
+  return { job: createdJob };
+}
+
+export async function dispatchTaskReviseToDevice(
+  caller: Caller,
+  input: {
+    taskId: string;
+    stepId: string;
+    itemIndex: number;
+    instruction: string;
+    materialIds?: string[] | undefined;
+    images?: ImageRef[] | undefined;
+    deviceId?: string | undefined;
+    agentId?: string | undefined;
+    model?: string | undefined;
+  },
+): Promise<{ job: BridgeJob }> {
+  if (!bridgeSupported()) throw new Error('当前运行模式不支持外部接管');
+  const taskId = validUuid(input.taskId);
+  const instruction = input.instruction.trim().slice(0, 2000);
+  if (!instruction && !input.materialIds?.length && !input.images?.length) throw new Error('请写下想让 AI 怎么修改这张卡片');
+
+  const taskRes = await caller.db.from('workbench_tasks').select('id,title,revision,state').eq('id', taskId).maybeSingle();
+  if (taskRes.error || !taskRes.data) throw new Error('没找到这件任务');
+  const state = upgradeState(taskRes.data.state);
+  const targetOut = state.outputs.find((o) => o.stepId === input.stepId);
+  const targetItem = targetOut?.items[input.itemIndex];
+  if (!targetOut || !targetItem) throw new Error('没找到要修改的成果卡片');
+
+  let createdJob!: BridgeJob;
+  let targetDeviceId = '';
+  const jobId = randomUUID();
+
+  let citedText = '';
+  if (input.materialIds?.length) {
+    const citedRes = await caller.db
+      .from('workbench_materials')
+      .select('title,content')
+      .is('deleted_at' as never, null)
+      .in('id', input.materialIds.slice(0, 10));
+    if (!citedRes.error && citedRes.data?.length) {
+      citedText = citedRes.data
+        .map((m) => `【${m.title}】\n${m.content.slice(0, 3000)}`)
+        .join('\n\n')
+        .slice(0, 8000);
+    }
+  }
+
+  await withUserLock(caller.userId, async () => {
+    const { kb, device, deviceId, agentId, matchedAgent, model, online } = await resolveTargetEngineDevice(caller, input);
+    targetDeviceId = deviceId;
+    const existing = activeJobForRevise(kb.bridge.jobs, taskId, input.stepId, input.itemIndex);
+    if (existing) throw new Error(`「${existing.deviceName}」正在按你的意见修改这张卡片`);
+
+    const resumeConversationId = latestConversationForTask(kb.bridge.jobs, taskId, deviceId)?.conversationId.trim() ?? '';
+    const deliveryMode = agentId === 'agy-app' ? ('mcp_async' as const) : ('bridge_complete' as const);
+    const runningOnDevice = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'running');
+    const queuedAhead = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'queued').length;
+    const queueReason = computeJobQueueReason(device, runningOnDevice, queuedAhead, { cwd: '', cwdMode: 'direct' });
+    const now = new Date().toISOString();
+
+    const promptParts = [
+      `请帮机主修改未确认成果卡片「${targetItem.title}」（itemId: ${targetItem.id}）。`,
+      instruction ? `机主的修改要求：${instruction}` : '请结合所附资料/图片完善这张卡片的内容。',
+      citedText ? `引用资料：\n${citedText}` : '',
+    ].filter(Boolean);
+
+    createdJob = {
+      id: jobId,
+      kind: 'task_revise',
+      deviceId: device.id,
+      deviceName: device.name,
+      agentId,
+      agentLabel: (matchedAgent?.label || agentId).slice(0, 120),
+      model,
+      cwd: '',
+      cwdMode: 'direct',
+      deliveryMode,
+      conversationId: resumeConversationId,
+      resumeConversationId,
+      queueReason,
+      triggeredBy: '主 AI 引擎接管',
+      taskId,
+      taskTitle: taskRes.data!.title.slice(0, 120),
+      stepId: input.stepId.slice(0, 80),
+      stepTitle: `${targetOut.title} · 改卡`.slice(0, 120),
+      itemIndex: input.itemIndex,
+      chatScope: '',
+      chatSessionId: '',
+      prompt: promptParts.join('\n\n').slice(0, 8000),
+      status: 'queued',
+      createdAt: now,
+      startedAt: '',
+      finishedAt: '',
+      progress: queueReason,
+      logs: [`${now.slice(11, 19)} ${online ? `已下发改卡给「${device.name}」` : `设备离线，已排队等「${device.name}」上线`}`],
+      resultSummary: '',
+      error: '',
+      artifacts: [],
+    };
+    const jobs = [createdJob, ...kb.bridge.jobs].slice(0, BRIDGE_JOB_LIMIT);
+    await saveBridge(caller.db, caller.userId, { jobs });
+  });
+
+  storePendingJobImages(jobId, input.images);
+  wakeDevice(caller.userId, targetDeviceId);
+  log('info', 'bridge.job_dispatched', { kind: 'task_revise', agentId: createdJob.agentId });
+  return { job: createdJob };
+}
+
+export async function dispatchChatTurnToDevice(
+  caller: Caller,
+  input: {
+    surface: 'home' | 'tasks' | 'sop' | 'knowledge';
+    scope: string;
+    message: string;
+    taskId?: string | null | undefined;
+    playbookId?: string | null | undefined;
+    sessionId?: string | null | undefined;
+    sessionTitle?: string | undefined;
+    materialIds?: string[] | undefined;
+    images?: ImageRef[] | undefined;
+    deviceId?: string | undefined;
+    agentId?: string | undefined;
+    model?: string | undefined;
+  },
+): Promise<{
+  job: BridgeJob;
+  sessionId: string;
+  userMessage: { id: string; surface: string; role: 'user' | 'ai'; content: string; created_at: string };
+  chatSessions: ChatSessionRecord[];
+}> {
+  if (!bridgeSupported()) throw new Error('当前运行模式不支持外部接管对话');
+  const rawMessage = input.message.trim();
+  const matIds = input.materialIds?.slice(0, 10) ?? [];
+  const imgs = input.images?.slice(0, 3) ?? [];
+  if (!rawMessage && !matIds.length && !imgs.length) throw new Error('请先写下想说的话，或引用资料/附上图片');
+
+  const displayUser = [
+    rawMessage,
+    matIds.length ? `（引用了 ${matIds.length} 份资料）` : '',
+    imgs.length ? `（附了 ${imgs.length} 张图）` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const taskId = input.taskId ? validUuid(input.taskId) : null;
+  const nowIso = new Date().toISOString();
+  const ins = await caller.db
+    .from('workbench_chat_messages')
+    .insert({
+      owner_id: caller.userId,
+      surface: input.surface,
+      role: 'user',
+      content: displayUser.slice(0, 4000),
+      suggestions: asJson([]),
+      ...(taskId ? { task_id: taskId } : {}),
+      created_at: nowIso,
+    } as never)
+    .select('id,surface,role,content,created_at')
+    .single();
+  if (ins.error || !ins.data) throw new Error('消息没有保存成功，请再试一次');
+
+  const rawSid = input.sessionId?.trim() || '';
+  const resolvedSessionId = !rawSid || rawSid === '__new__' || rawSid === '__legacy__' ? randomUUID().slice(0, 12) : rawSid;
+  const jobId = randomUUID();
+  let createdJob!: BridgeJob;
+  let nextSessions: ChatSessionRecord[] = [];
+  let targetDeviceId = '';
+
+  await withUserLock(caller.userId, async () => {
+    const { kb, device, deviceId, agentId, matchedAgent, model, online } = await resolveTargetEngineDevice(caller, input);
+    targetDeviceId = deviceId;
+    const activeChat = activeJobForChat(kb.bridge.jobs, input.scope, resolvedSessionId);
+    if (activeChat) throw new Error('上一个问题还在等 Antigravity 回复，请稍候或先中止');
+
+    nextSessions = recordSessionMessages(kb.chatSessions, {
+      sessionId: resolvedSessionId,
+      scope: input.scope,
+      title: input.sessionTitle?.trim() || makeSessionTitle(rawMessage || displayUser),
+      messageIds: [ins.data!.id],
+      at: nowIso,
+      deviceId,
+    });
+    const resumeConversationId = latestConversationForScope(kb.bridge.jobs, nextSessions, input.scope, resolvedSessionId, deviceId);
+    const deliveryMode = agentId === 'agy-app' ? ('mcp_async' as const) : ('bridge_complete' as const);
+    const runningOnDevice = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'running');
+    const queuedAhead = kb.bridge.jobs.filter((j) => j.deviceId === device.id && j.status === 'queued').length;
+    const queueReason = computeJobQueueReason(device, runningOnDevice, queuedAhead, { cwd: '', cwdMode: 'direct' });
+
+    createdJob = {
+      id: jobId,
+      kind: 'chat_turn',
+      deviceId: device.id,
+      deviceName: device.name,
+      agentId,
+      agentLabel: (matchedAgent?.label || agentId).slice(0, 120),
+      model,
+      cwd: '',
+      cwdMode: 'direct',
+      deliveryMode,
+      conversationId: resumeConversationId,
+      resumeConversationId,
+      queueReason,
+      triggeredBy: '主 AI 引擎接管',
+      taskId: taskId ?? '',
+      taskTitle: input.playbookId ? `SOP:${input.playbookId}` : '',
+      stepId: matIds.join(',').slice(0, 80),
+      stepTitle: input.surface,
+      chatScope: input.scope.slice(0, 80),
+      chatSessionId: resolvedSessionId,
+      prompt: displayUser.slice(0, 8000),
+      status: 'queued',
+      createdAt: nowIso,
+      startedAt: '',
+      finishedAt: '',
+      progress: queueReason,
+      logs: [`${nowIso.slice(11, 19)} ${online ? `已向「${device.name}」投递对话轮次` : `设备离线，对话已排队等「${device.name}」上线`}`],
+      resultSummary: '',
+      error: '',
+      artifacts: [],
+    };
+    const jobs = [createdJob, ...kb.bridge.jobs].slice(0, BRIDGE_JOB_LIMIT);
+    await saveBridge(caller.db, caller.userId, { jobs }, nextSessions);
+  });
+
+  storePendingJobImages(jobId, imgs);
+  wakeDevice(caller.userId, targetDeviceId);
+  log('info', 'bridge.job_dispatched', { kind: 'chat_turn', agentId: createdJob.agentId });
+  return {
+    job: createdJob,
+    sessionId: resolvedSessionId,
+    userMessage: {
+      id: ins.data.id,
+      surface: ins.data.surface,
+      role: 'user',
+      content: ins.data.content,
+      created_at: ins.data.created_at,
+    },
+    chatSessions: nextSessions,
+  };
+}
+
 export async function cancelBridgeJob(caller: Caller, jobId: string): Promise<void> {
   if (!bridgeSupported()) return;
   const id = validUuid(jobId);
@@ -572,7 +1062,9 @@ export async function cancelBridgeJob(caller: Caller, jobId: string): Promise<vo
     const hit = kb.bridge.jobs.find((j) => j.id === id);
     if (!hit || (hit.status !== 'queued' && hit.status !== 'running')) return;
     targetDeviceId = hit.deviceId;
-    if (hit.kind === 'task_step' && hit.taskId) taskToRelease = { taskId: hit.taskId, stepId: hit.stepId };
+    if ((hit.kind === 'task_step' || hit.kind === 'task_understand') && hit.taskId) {
+      taskToRelease = { taskId: hit.taskId, stepId: hit.kind === 'task_understand' ? 'understand' : hit.stepId };
+    }
     const jobs = kb.bridge.jobs.map((j) =>
       j.id === id
         ? {
@@ -580,7 +1072,7 @@ export async function cancelBridgeJob(caller: Caller, jobId: string): Promise<vo
             status: 'cancelled' as const,
             finishedAt: now,
             progress: '已由机主中止',
-            logs: [...j.logs, `${now.slice(11, 19)} 机主中止了本次远程执行`].slice(-BRIDGE_LOG_LIMIT),
+            logs: [...j.logs, `${now.slice(11, 19)} 机主中止了本次等待`].slice(-BRIDGE_LOG_LIMIT),
           }
         : j,
     );
@@ -592,47 +1084,59 @@ export async function cancelBridgeJob(caller: Caller, jobId: string): Promise<vo
     const row = await caller.db.from('workbench_tasks').select('revision,state').eq('id', taskId).maybeSingle();
     const st = row.data ? upgradeState(row.data.state) : null;
     if (row.data && st?.working === stepId) {
-      await agentFailTaskWork(caller, { taskId, revision: row.data.revision, message: '已中止远程设备执行' }).catch(() => undefined);
+      await agentFailTaskWork(caller, { taskId, revision: row.data.revision, message: '已中止外部设备执行' }).catch(() => undefined);
     }
   }
   if (targetDeviceId) wakeDevice(caller.userId, targetDeviceId);
 }
 
+/** 清理已结束的跨设备执行记录（保留排队中和执行中） */
+export async function clearFinishedBridgeJobs(caller: Caller): Promise<{ removed: number }> {
+  if (!bridgeSupported()) return { removed: 0 };
+  let removed = 0;
+  await withUserLock(caller.userId, async () => {
+    const kb = await loadKb(caller.db);
+    const kept = kb.bridge.jobs.filter((j) => j.status === 'queued' || j.status === 'running');
+    removed = kb.bridge.jobs.length - kept.length;
+    if (removed > 0) {
+      await saveBridge(caller.db, caller.userId, { devices: kb.bridge.devices, jobs: kept });
+    }
+  });
+  return { removed };
+}
+
 // ── 当外部 Agent（例如 Antigravity App 可见会话）通过 MCP 交回或失败时，自动同步对应跨设备 Job ──
-export async function syncBridgeJobOnStepSettled(
+async function syncTaskBridgeJob(
   caller: Caller,
-  input: { taskId: string; stepId: string; outcome: 'done' | 'failed'; summary: string },
+  match: (j: BridgeJob) => boolean,
+  outcome: 'done' | 'failed',
+  summary: string,
+  progressDone: string,
 ): Promise<void> {
   if (!bridgeSupported()) return;
   const now = new Date().toISOString();
-  const cleanSummary = input.summary.trim().slice(0, 1000);
+  const cleanSummary = summary.trim().slice(0, 1000);
   let targetDeviceId = '';
 
   await withUserLock(caller.userId, async () => {
     const kb = await loadKb(caller.db);
-    const hit = kb.bridge.jobs.find(
-      (j) =>
-        j.kind === 'task_step' &&
-        j.taskId === input.taskId &&
-        j.stepId === input.stepId &&
-        (j.status === 'running' || j.status === 'queued'),
-    );
+    const hit = kb.bridge.jobs.find((j) => (j.status === 'running' || j.status === 'queued') && match(j));
     if (!hit) return;
     targetDeviceId = hit.deviceId;
     const jobs = kb.bridge.jobs.map((j) =>
       j.id === hit.id
         ? {
             ...j,
-            status: input.outcome,
+            status: outcome,
             finishedAt: now,
             queueReason: '',
-            progress: input.outcome === 'done' ? '已由外部会话经 MCP 交回成果' : '外部会话上报失败',
-            ...(input.outcome === 'done'
+            progress: outcome === 'done' ? progressDone : '外部会话上报失败',
+            ...(outcome === 'done'
               ? { resultSummary: cleanSummary || '已完成执行并经 MCP 写入工作台' }
               : { error: cleanSummary || '外部会话执行失败' }),
             logs: [
               ...j.logs,
-              `${now.slice(11, 19)} ${input.outcome === 'done' ? '已由外部会话经 MCP 自动交回成果' : `外部会话失败：${cleanSummary}`}`,
+              `${now.slice(11, 19)} ${outcome === 'done' ? progressDone : `外部会话失败：${cleanSummary}`}`,
             ].slice(-BRIDGE_LOG_LIMIT),
           }
         : j,
@@ -642,8 +1146,292 @@ export async function syncBridgeJobOnStepSettled(
 
   if (targetDeviceId) {
     wakeDevice(caller.userId, targetDeviceId);
-    log('info', 'bridge.job_synced_mcp', { outcome: input.outcome });
+    log('info', 'bridge.job_synced_mcp', { outcome });
   }
+}
+
+export async function syncBridgeJobOnStepSettled(
+  caller: Caller,
+  input: { taskId: string; stepId: string; outcome: 'done' | 'failed'; summary: string },
+): Promise<void> {
+  return syncTaskBridgeJob(
+    caller,
+    (j) => j.kind === 'task_step' && j.taskId === input.taskId && j.stepId === input.stepId,
+    input.outcome,
+    input.summary,
+    '已由外部会话经 MCP 交回成果',
+  );
+}
+
+export async function syncBridgeJobOnUnderstandSettled(
+  caller: Caller,
+  input: { taskId: string; outcome: 'done' | 'failed'; summary: string },
+): Promise<void> {
+  return syncTaskBridgeJob(
+    caller,
+    (j) => j.kind === 'task_understand' && j.taskId === input.taskId,
+    input.outcome,
+    input.summary,
+    '已由外部会话经 MCP 提交理解与方案',
+  );
+}
+
+export async function syncBridgeJobOnReviseSettled(
+  caller: Caller,
+  input: { taskId: string; stepId: string; outcome: 'done' | 'failed'; summary: string },
+): Promise<void> {
+  return syncTaskBridgeJob(
+    caller,
+    (j) => j.kind === 'task_revise' && j.taskId === input.taskId && j.stepId === input.stepId,
+    input.outcome,
+    input.summary,
+    '已由外部会话经 MCP 修改卡片',
+  );
+}
+
+const sopProposalStepInputSchema = z.object({
+  title: z.string().min(1).max(120),
+  detail: z.string().max(1500).default(''),
+  kind: z
+    .preprocess((v) => (v === 'collect' || v === 'think' || v === 'draft' || v === 'review' ? 'work' : v), z.enum(['work', ...RISKY_KINDS]))
+    .default('work'),
+  requiresConfirmation: z.boolean().default(true),
+  pauseOnQuestion: z.boolean().default(false),
+  needs: z.array(z.enum(['business', 'client', 'knowledge'])).max(3).default([]),
+  ask: z.string().max(300).default(''),
+  output: z.enum(['文档', '表格', '内容', '客户资料']).default('文档'),
+  outputName: z.string().max(120).default(''),
+  outputPath: z.string().max(200).default(''),
+});
+
+export const postWorkbenchReplySchema = z.object({
+  jobId: z.string().uuid(),
+  reply: z.string().min(1).max(5000),
+  kind: z.enum(['opinion', 'question']).default('opinion'),
+  conversationId: z.string().max(120).optional(),
+  suggestions: z.array(z.string().max(40)).max(4).default([]),
+  layout: z
+    .array(
+      z.object({
+        taskId: z.string().uuid(),
+        project: z.string().max(60).default(''),
+        priority: z.enum(['low', 'medium', 'high']).default('medium'),
+        horizon: z.enum(['short', 'long']).default('short'),
+      }),
+    )
+    .max(50)
+    .default([]),
+  taskPlan: z
+    .object({
+      create: z.array(z.string().min(1).max(120)).max(10).default([]),
+      remove: z.array(z.string().uuid()).max(10).default([]),
+    })
+    .optional(),
+  sopProposal: z
+    .object({
+      mode: z.enum(['create', 'update']),
+      playbookId: z.string().uuid().nullable().default(null),
+      title: z.string().min(1).max(120),
+      purpose: z.string().max(500).default(''),
+      note: z.string().max(500).default(''),
+      steps: z.array(sopProposalStepInputSchema).min(1).max(20),
+    })
+    .nullable()
+    .optional(),
+  taskProposal: z
+    .object({
+      type: z.enum(['back', 'redo', 'attach', 'edit_step', 'handoff_sop', 'handoff_knowledge', 'handoff_tasks']),
+      summary: z.string().min(1).max(120),
+      note: z.string().max(1200).default(''),
+      stepTitle: z.string().max(120).default(''),
+    })
+    .nullable()
+    .optional(),
+  kbCategories: z
+    .array(
+      z.object({
+        materialId: z.string().uuid(),
+        category: z.string().min(1).max(130),
+      }),
+    )
+    .max(200)
+    .default([]),
+});
+
+export async function postWorkbenchReply(
+  caller: Caller,
+  rawInput: z.infer<typeof postWorkbenchReplySchema>,
+): Promise<{ ok: true; jobId: string; messageId: string; conversationId: string }> {
+  const input = postWorkbenchReplySchema.parse(rawInput);
+  const kb0 = await loadKb(caller.db);
+  const job = kb0.bridge.jobs.find((j) => j.id === input.jobId && j.kind === 'chat_turn');
+  if (!job) throw new AgentError('没找到对应的右侧对话任务（jobId 无效或不是对话轮次）');
+  if (job.status === 'cancelled') throw new AgentError('机主已经中止了这轮等待，这次不再写入对话');
+
+  const isTaskChat = job.chatScope.startsWith('task:') && !!job.taskId;
+  const surface = (['home', 'tasks', 'sop', 'knowledge'].includes(job.stepTitle) ? job.stepTitle : 'tasks') as 'home' | 'tasks' | 'sop' | 'knowledge';
+  const reply = input.reply.trim().slice(0, 4000);
+  const suggestions = input.suggestions.map((s) => s.trim().slice(0, 40)).filter(Boolean).slice(0, 4);
+
+  let validLayout: BridgeChatReply['layout'] = [];
+  let validTaskPlan: { create: string[]; remove: string[] } | undefined;
+  let validSop: NonNullable<BridgeChatReply['sop']> | null = null;
+  let kbChanged = 0;
+
+  if (!isTaskChat && (surface === 'tasks' || surface === 'home')) {
+    const tRes = await caller.db.from('workbench_tasks').select('id').limit(300);
+    const allowedTaskIds = new Set((tRes.data ?? []).map((x) => x.id));
+    if (surface === 'tasks' && input.layout.length) {
+      validLayout = input.layout
+        .filter((l) => allowedTaskIds.has(l.taskId))
+        .map((l) => ({
+          id: l.taskId,
+          project: cleanProject(l.project),
+          priority: l.priority,
+          horizon: l.horizon,
+        }));
+    }
+    if (surface === 'tasks' && input.taskPlan) {
+      validTaskPlan = {
+        create: input.taskPlan.create.map((x) => x.trim().slice(0, 120)).filter(Boolean).slice(0, 10),
+        remove: input.taskPlan.remove.filter((id) => allowedTaskIds.has(id)).slice(0, 10),
+      };
+    }
+  }
+
+  if (!isTaskChat && input.sopProposal) {
+    const sp = input.sopProposal;
+    const prefix = `mcp-${Date.now().toString(36)}-`;
+    const steps: WorkflowStep[] = sp.steps.map((s, idx) => ({
+      id: `${prefix}${idx + 1}`,
+      title: s.title.trim().slice(0, 120),
+      detail: s.detail.trim().slice(0, 1500),
+      kind: s.kind,
+      requiresConfirmation: s.requiresConfirmation,
+      pauseOnQuestion: s.pauseOnQuestion,
+      needs: s.needs,
+      ask: s.ask.trim().slice(0, 300),
+      output: s.output,
+      outputName: s.outputName.trim().slice(0, 120),
+      outputPath: cleanCategory(s.outputPath),
+    }));
+    let note = sp.note.trim().slice(0, 500) || (sp.mode === 'create' ? '由 Antigravity 起草的新 SOP，待审定试跑' : '由 Antigravity 提议调整步骤');
+    if (sp.mode === 'update' && sp.playbookId) {
+      const pRes = await caller.db.from('workbench_playbooks').select('id,current_version').eq('id', sp.playbookId).maybeSingle();
+      if (pRes.data) {
+        const vRes = await caller.db.from('workbench_versions').select('steps').eq('playbook_id', pRes.data.id).eq('version', pRes.data.current_version).maybeSingle();
+        if (Array.isArray(vRes.data?.steps)) {
+          const oldSteps = vRes.data.steps as WorkflowStep[];
+          const draftList: DraftStep[] = steps.map((x) => ({ ...x }));
+          const restored = restoreSteps(oldSteps, draftList);
+          const diff = diffSteps(oldSteps, draftList);
+          note = `${sp.note.trim() || '提议调整步骤'}（${describeDiff(diff)}）`.slice(0, 500);
+          validSop = {
+            mode: 'update',
+            playbookId: sp.playbookId,
+            title: sp.title.trim().slice(0, 120),
+            purpose: sp.purpose.trim().slice(0, 500),
+            note,
+            steps: restored.map((x, idx) => ({ ...x, id: `${prefix}${idx + 1}` })),
+          };
+        }
+      }
+    }
+    if (!validSop) {
+      validSop = {
+        mode: sp.mode,
+        playbookId: sp.mode === 'update' ? sp.playbookId : null,
+        title: sp.title.trim().slice(0, 120),
+        purpose: sp.purpose.trim().slice(0, 500),
+        note,
+        steps,
+      };
+    }
+  }
+
+  if (!isTaskChat && surface === 'knowledge' && input.kbCategories.length) {
+    const kbFiles = await caller.db
+      .from('workbench_materials')
+      .select('id,category,proposed_category')
+      .eq('kind', 'knowledge')
+      .is('deleted_at' as never, null)
+      .limit(400);
+    if (!kbFiles.error && kbFiles.data) {
+      const validIds = new Set(kbFiles.data.map((f) => f.id));
+      const grouped = new Map<string, string[]>();
+      for (const item of input.kbCategories) {
+        if (!validIds.has(item.materialId)) continue;
+        const cat = cleanCategory(item.category) || UNSORTED;
+        grouped.set(cat, [...(grouped.get(cat) ?? []), item.materialId]);
+      }
+      for (const [cat, ids] of grouped) {
+        const up = await caller.db.from('workbench_materials').update({ proposed_category: cat }).in('id', ids).eq('kind', 'knowledge');
+        if (!up.error) kbChanged += ids.length;
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const ins = await caller.db
+    .from('workbench_chat_messages')
+    .insert({
+      owner_id: caller.userId,
+      surface,
+      role: 'ai',
+      content: reply,
+      suggestions: asJson(suggestions),
+      ...(isTaskChat ? { task_id: job.taskId } : {}),
+      created_at: nowIso,
+    } as never)
+    .select('id')
+    .single();
+  if (ins.error || !ins.data) throw new AgentError('保存回复消息失败，请重试');
+
+  const convId = (input.conversationId?.trim() || job.conversationId).slice(0, 120);
+  const replyPayload: BridgeChatReply = {
+    reply,
+    messageIds: [ins.data.id],
+    kind: input.kind,
+    suggestions,
+    layout: validLayout,
+    ...(validTaskPlan ? { taskPlan: validTaskPlan } : {}),
+    ...(validSop ? { sop: validSop } : {}),
+    ...(isTaskChat && input.taskProposal ? { taskProposal: input.taskProposal } : {}),
+    kbChanged,
+  };
+
+  await withUserLock(caller.userId, async () => {
+    const kb = await loadKb(caller.db);
+    const nextSessions = recordSessionMessages(kb.chatSessions, {
+      sessionId: job.chatSessionId || randomUUID().slice(0, 12),
+      scope: job.chatScope || surface,
+      title: makeSessionTitle(job.prompt || reply),
+      messageIds: [ins.data!.id],
+      at: nowIso,
+      conversationId: convId,
+      deviceId: job.deviceId,
+    });
+    const jobs = kb.bridge.jobs.map((j) =>
+      j.id === job.id
+        ? {
+            ...j,
+            status: 'done' as const,
+            finishedAt: nowIso,
+            queueReason: '',
+            ...(convId ? { conversationId: convId } : {}),
+            progress: '已由 Antigravity 回传回复',
+            resultSummary: reply.slice(0, 400),
+            replyPayload,
+            logs: [...j.logs, `${nowIso.slice(11, 19)} 已经 post_workbench_reply 交回回复`].slice(-BRIDGE_LOG_LIMIT),
+          }
+        : j,
+    );
+    await saveBridge(caller.db, caller.userId, { jobs }, nextSessions);
+  });
+
+  wakeDevice(caller.userId, job.deviceId);
+  log('info', 'bridge.job_synced_mcp', { outcome: 'done' });
+  return { ok: true, jobId: job.id, messageId: ins.data.id, conversationId: convId };
 }
 
 // ── 设备侧 HTTP 接口鉴权、安装令牌交换与回调核心（可脱离 HTTP 单元测试） ──
@@ -756,7 +1544,13 @@ export async function recordDeviceHeartbeat(
 
   let cancelJobIds: string[] = [];
   let hasQueued = false;
-  const agentsSig = (xs: BridgeAgent[]) => xs.map((a) => `${a.id}:${a.available ? 1 : 0}:${runtimeStatusOf(a)}:${a.detail}`).join('|');
+  const agentsSig = (xs: BridgeAgent[]) =>
+    xs
+      .map(
+        (a) =>
+          `${a.id}:${a.available ? 1 : 0}:${runtimeStatusOf(a)}:${a.detail}:${(a.models ?? []).map((m) => m.id).join(',')}`,
+      )
+      .join('|');
   const shouldPersist =
     !prevLive ||
     prevLive.platform !== input.platform ||
@@ -844,6 +1638,91 @@ export async function claimNextJobForDevice(auth: BridgeAuthContext): Promise<{ 
   }
 
   try {
+    if (claimedJob.kind === 'task_understand') {
+      const rowRes = await auth.caller.db.from('workbench_tasks').select('revision').eq('id', claimedJob.taskId).maybeSingle();
+      if (rowRes.error || !rowRes.data) throw new Error('没找到对应的工作台任务');
+      const understandCtx = await agentClaimUnderstanding(auth.caller, { taskId: claimedJob.taskId, revision: rowRes.data.revision });
+      return { job: claimedJob, context: understandCtx };
+    }
+
+    if (claimedJob.kind === 'task_revise') {
+      const rowRes = await auth.caller.db.from('workbench_tasks').select('title,revision,state').eq('id', claimedJob.taskId).maybeSingle();
+      if (rowRes.error || !rowRes.data) throw new Error('没找到对应的工作台任务');
+      const st = upgradeState(rowRes.data.state);
+      const out = st.outputs.find((o) => o.stepId === claimedJob.stepId);
+      const item = out?.items[claimedJob.itemIndex ?? 0];
+      if (!out || !item) throw new Error('对应草稿卡片已被确认或删除');
+      const images = consumePendingJobImages(claimedJob.id);
+      return {
+        job: claimedJob,
+        context: {
+          task_id: claimedJob.taskId,
+          revision: rowRes.data.revision,
+          step_id: claimedJob.stepId,
+          item_id: item.id,
+          item_title: item.title,
+          current_body: item.body,
+          ...(images.length ? { images } : {}),
+        },
+      };
+    }
+
+    if (claimedJob.kind === 'chat_turn') {
+      const surface = claimedJob.stepTitle || 'tasks';
+      const isTaskChat = claimedJob.chatScope.startsWith('task:') && !!claimedJob.taskId;
+      const citedIds = claimedJob.stepId ? claimedJob.stepId.split(',').filter(Boolean) : [];
+      const [kbNow, chatRes, citedRes, sopsRes] = await Promise.all([
+        loadKb(auth.caller.db),
+        (isTaskChat
+          ? auth.caller.db.from('workbench_chat_messages').select('id,surface,role,content,created_at').eq('task_id', claimedJob.taskId)
+          : auth.caller.db.from('workbench_chat_messages').select('id,surface,role,content,created_at').is('task_id', null)
+        )
+          .order('created_at', { ascending: false })
+          .limit(30),
+        citedIds.length
+          ? auth.caller.db.from('workbench_materials').select('id,title,category,content').is('deleted_at' as never, null).in('id', citedIds)
+          : Promise.resolve({ data: [], error: null }),
+        auth.caller.db.from('workbench_playbooks').select('id,title,status,purpose').order('created_at', { ascending: false }).limit(30),
+      ]);
+      const sess = kbNow.chatSessions.find((s) => s.scope === claimedJob.chatScope && s.id === claimedJob.chatSessionId);
+      const rawHistory = chatRes.data ?? [];
+      const scopedHistory = (sess ? rawHistory.filter((m) => sess.messageIds.includes(m.id)) : rawHistory)
+        .slice(0, 12)
+        .reverse()
+        .map((m) => ({ role: m.role, content: m.content.slice(0, 800) }));
+
+      let taskSnapshot: unknown = undefined;
+      if (claimedJob.taskId) {
+        const tRow = await auth.caller.db.from('workbench_tasks').select('id,title,revision,state').eq('id', claimedJob.taskId).maybeSingle();
+        if (tRow.data) {
+          const ts = upgradeState(tRow.data.state);
+          taskSnapshot = {
+            id: tRow.data.id,
+            title: tRow.data.title,
+            revision: tRow.data.revision,
+            status: ts.status,
+            goal: ts.understanding.goal,
+            steps: ts.steps.map((s) => ({ id: s.id, title: s.title, status: s.status })),
+          };
+        }
+      }
+      const images = consumePendingJobImages(claimedJob.id);
+      return {
+        job: claimedJob,
+        context: {
+          surface,
+          scope: claimedJob.chatScope,
+          sessionId: claimedJob.chatSessionId,
+          playbookId: claimedJob.taskTitle.startsWith('SOP:') ? claimedJob.taskTitle.slice(4) : '',
+          history: scopedHistory,
+          citedMaterials: (citedRes.data ?? []).map((m) => ({ id: m.id, title: m.title, category: m.category, content: m.content.slice(0, 6000) })),
+          playbooks: sopsRes.data ?? [],
+          ...(taskSnapshot ? { task: taskSnapshot } : {}),
+          ...(images.length ? { images } : {}),
+        },
+      };
+    }
+
     const rowRes = await auth.caller.db.from('workbench_tasks').select('revision').eq('id', claimedJob.taskId).maybeSingle();
     if (rowRes.error || !rowRes.data) throw new Error('没找到对应的工作台任务');
     const stepCtx = await agentClaimStep(auth.caller, { taskId: claimedJob.taskId, revision: rowRes.data.revision });
@@ -1021,9 +1900,9 @@ export async function failBridgeJob(
     const kb = await loadKb(auth.caller.db);
     const jobs = kb.bridge.jobs.map((j) => {
       if (j.id !== id || j.deviceId !== auth.deviceId) return j;
-      if (j.kind === 'task_step' && j.taskId) {
+      if ((j.kind === 'task_step' || j.kind === 'task_understand') && j.taskId) {
         taskIdToFail = j.taskId;
-        stepIdToFail = j.stepId;
+        stepIdToFail = j.kind === 'task_understand' ? 'understand' : j.stepId;
       }
       return {
         ...j,

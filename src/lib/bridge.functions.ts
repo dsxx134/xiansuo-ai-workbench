@@ -42,6 +42,7 @@ export const updateBridgeDeviceFn = createServerFn({ method: 'POST' })
         maxConcurrency: z.number().int().min(1).max(BRIDGE_CONCURRENCY_MAX).optional(),
         maxLoadAvg: z.number().nonnegative().max(128).optional(),
         minFreeMemMb: z.number().int().nonnegative().max(262144).optional(),
+        tags: z.array(z.string().max(40)).max(12).optional(),
       })
       .parse(d),
   )
@@ -68,6 +69,23 @@ export const removeBridgeDeviceFn = createServerFn({ method: 'POST' })
     return { ok: true };
   });
 
+export const updatePrimaryEngineFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        mode: z.enum(['builtin', 'device']),
+        deviceId: z.string().max(80).optional(),
+        agentId: z.string().max(80).optional(),
+        model: z.string().max(120).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { updatePrimaryEngine } = await import('./bridge.server');
+    return updatePrimaryEngine({ db: context.supabase, userId: context.userId }, data);
+  });
+
 export const dispatchTaskStepFn = createServerFn({ method: 'POST' })
   .middleware([requireUser])
   .inputValidator((d) =>
@@ -78,6 +96,7 @@ export const dispatchTaskStepFn = createServerFn({ method: 'POST' })
         deviceId: z.string().uuid(),
         agentId: z.string().min(1).max(80),
         agentLabel: z.string().max(120).optional(),
+        model: z.string().max(120).optional(),
         cwd: z.string().max(300).optional(),
         cwdMode: z.enum(BRIDGE_CWD_MODES).optional(),
         resumeConversationId: z.string().max(120).optional(),
@@ -90,6 +109,71 @@ export const dispatchTaskStepFn = createServerFn({ method: 'POST' })
   .handler(async ({ data, context }) => {
     const { dispatchTaskStepToDevice } = await import('./bridge.server');
     return dispatchTaskStepToDevice({ db: context.supabase, userId: context.userId }, data);
+  });
+
+export const dispatchTaskUnderstandFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        taskId: z.string().uuid(),
+        revision: z.number().int().nonnegative(),
+        deviceId: z.string().max(80).optional(),
+        agentId: z.string().max(80).optional(),
+        model: z.string().max(120).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { dispatchTaskUnderstandToDevice } = await import('./bridge.server');
+    return dispatchTaskUnderstandToDevice({ db: context.supabase, userId: context.userId }, data);
+  });
+
+export const dispatchTaskReviseFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        taskId: z.string().uuid(),
+        stepId: z.string().min(1).max(80),
+        itemIndex: z.number().int().min(0),
+        instruction: z.string().max(2000).default(''),
+        materialIds: z.array(z.string().uuid()).max(10).optional(),
+        images: z.array(z.object({ name: z.string().max(160), dataUrl: z.string().max(400_000) })).max(3).optional(),
+        deviceId: z.string().max(80).optional(),
+        agentId: z.string().max(80).optional(),
+        model: z.string().max(120).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { dispatchTaskReviseToDevice } = await import('./bridge.server');
+    return dispatchTaskReviseToDevice({ db: context.supabase, userId: context.userId }, data);
+  });
+
+export const dispatchChatTurnFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        surface: z.enum(['home', 'tasks', 'sop', 'knowledge']),
+        scope: z.string().min(1).max(80),
+        message: z.string().max(2000).default(''),
+        taskId: z.string().uuid().nullable().optional(),
+        playbookId: z.string().uuid().nullable().optional(),
+        sessionId: z.string().max(40).nullable().optional(),
+        sessionTitle: z.string().max(80).optional(),
+        materialIds: z.array(z.string().uuid()).max(10).optional(),
+        images: z.array(z.object({ name: z.string().max(160), dataUrl: z.string().max(400_000) })).max(3).optional(),
+        deviceId: z.string().max(80).optional(),
+        agentId: z.string().max(80).optional(),
+        model: z.string().max(120).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { dispatchChatTurnToDevice } = await import('./bridge.server');
+    return dispatchChatTurnToDevice({ db: context.supabase, userId: context.userId }, data);
   });
 
 export const dispatchProbeFn = createServerFn({ method: 'POST' })
@@ -118,4 +202,11 @@ export const cancelBridgeJobFn = createServerFn({ method: 'POST' })
     const { cancelBridgeJob } = await import('./bridge.server');
     await cancelBridgeJob({ db: context.supabase, userId: context.userId }, data.id);
     return { ok: true };
+  });
+
+export const clearBridgeJobsFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .handler(async ({ context }) => {
+    const { clearFinishedBridgeJobs } = await import('./bridge.server');
+    return clearFinishedBridgeJobs({ db: context.supabase, userId: context.userId });
   });

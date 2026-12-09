@@ -7,18 +7,23 @@
 // 6. 可以新开一段会话，也能翻出以前的对话接着聊。
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { SYSTEM_SOP_DEFS, type SystemSopKey } from '@/lib/system-default-sops';
+import { useQueryClient } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
 import { ArrowUp, Check, ChevronDown, History, Loader2, MessageSquarePlus, PenLine, Play, Sparkles, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
+import { useBridgeState } from './DeviceBridgeCard';
 import { SupplementComposer } from './SupplementComposer';
+import { cancelBridgeJobFn } from '@/lib/bridge.functions';
+import { activeJobForChat, isPrimaryDeviceEngine } from '@/lib/device-bridge';
 import type { ImageRef } from '@/lib/workbench-engine';
 import { changePlaybook } from '@/lib/workbench.functions';
 import { LEGACY_SESSION_ID, NEW_SESSION_ID, messagesForSession, sessionsForScope } from '@/lib/chat-sessions';
-import { useWorkbench, type Surface } from '@/lib/workbench-store';
+import { useWorkbench, type SopProposal, type Surface } from '@/lib/workbench-store';
 
 export const CHAT_SLOT_ID = 'chat-side-slot';
 const WIDE = '(min-width: 1280px)';
@@ -114,13 +119,46 @@ export interface Sending { text: string; materialIds: string[]; images: ImageRef
 const StackOpen = createContext<{ open: string | null; setOpen: (k: string | null) => void }>({ open: null, setOpen: () => undefined });
 export function useStackOpen() { return useContext(StackOpen); }
 
+export function SystemSopBanner({ surface }: { surface: SystemSopKey }) {
+  const wb = useWorkbench();
+  const def = SYSTEM_SOP_DEFS.find((d) => d.key === surface);
+  const sysId = wb.kb.systemDefaultSops?.[surface];
+  const pb = sysId ? wb.playbooks.find((p) => p.id === sysId) : null;
+  if (!def) return null;
+  const title = pb?.title || def.title;
+  const version = pb?.current_version ?? 1;
+  return (
+    <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground" data-testid={`system-sop-banner-${surface}`}>
+      <span className="min-w-0 truncate">
+        整理参考：<span className="font-medium text-foreground">《{title}》</span>第 {version} 版
+      </span>
+      <Link
+        to="/playbooks"
+        search={pb ? { open: pb.id } : {}}
+        className="shrink-0 font-medium text-primary hover:underline"
+      >
+        查看或修改
+      </Link>
+    </div>
+  );
+}
+
 export function ChatPanel({
-  title, hint, label, placeholder, testId, onClose, headerExtra, empty, messages, live, chips = [], onChip,
+  title, hint, label, placeholder, testId, onClose, headerExtra, topBanner, empty, messages, live, chips = [], onChip,
   stack = [], openCard, onOpenCard, bubble, draft, onDraft, onSend, onStop, canAttach = true, attachBlocked, disabled = false, sessions, footer,
 }: {
-  title: string; hint: string; label: string; placeholder: string; testId: string; onClose?: (() => void) | undefined; headerExtra?: ReactNode;
+  title: string; hint: string; label: string; placeholder: string; testId: string; onClose?: (() => void) | undefined; headerExtra?: ReactNode; topBanner?: ReactNode;
   empty: string; messages: PanelMessage[];
-  live: { pending?: string; partial?: string; status?: string } | null;
+  live: {
+    pending?: string;
+    partial?: string;
+    status?: string;
+    takeover?: {
+      conversationId?: string | undefined;
+      onCancel: () => void;
+      onFallbackBuiltin: () => void;
+    } | undefined;
+  } | null;
   chips?: readonly string[]; onChip?: ((c: string) => void) | undefined;
   stack?: StackCard[]; openCard?: string | null | undefined; onOpenCard?: ((k: string | null) => void) | undefined;
   // bubble：轮到人工处理时，贴在输入框与吸附层上方、与对话框同宽的气泡页。
@@ -232,6 +270,7 @@ export function ChatPanel({
           {headerExtra}
           {onClose && <button type="button" aria-label="收起对话" title="收起" onClick={onClose} className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-4" /></button>}
         </div>
+        {topBanner}
 
         <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 text-sm" aria-live="polite" aria-label="对话记录">
           {!messages.length && !busy && <p className="text-xs leading-relaxed text-muted-foreground">{empty}</p>}
@@ -248,6 +287,31 @@ export function ChatPanel({
               {live.pending && <div className="ml-6 flex justify-end"><p className="inline-block max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-primary px-3 py-2 leading-relaxed text-primary-foreground">{wb.mask(live.pending)}</p></div>}
               <div className="mr-4 rounded-2xl rounded-bl-md bg-muted px-3 py-2 leading-relaxed" role="status">
                 {live.partial ? <p className="whitespace-pre-wrap break-words">{wb.mask(live.partial)}</p> : <span className="flex items-center gap-2 text-muted-foreground"><Loader2 className="size-4 animate-spin" />{live.status || 'AI 正在想…'}</span>}
+                {live.takeover && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-border/50 pt-1.5 text-xs">
+                    {live.takeover.conversationId && (
+                      <span className="rounded bg-background/80 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        会话 {live.takeover.conversationId.slice(0, 8)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={live.takeover.onCancel}
+                      data-testid="chat-takeover-cancel"
+                      className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                    >
+                      中止
+                    </button>
+                    <button
+                      type="button"
+                      onClick={live.takeover.onFallbackBuiltin}
+                      data-testid="chat-takeover-fallback"
+                      className="font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      等不及，改用内置 DeepSeek
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -390,10 +454,19 @@ export function SopProposalCard({ onCreated }: { onCreated?: (title: string) => 
 // 知识库 / 任务清单 / 业务 SOP 共用的会话与跨板块流转钩子：管理当前会话、历史会话列表、接住从任务页流转过来的专门会话。
 export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => void) {
   const wb = useWorkbench();
+  const qc = useQueryClient();
+  const cancelJob = useServerFn(cancelBridgeJobFn);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState('');
   const [draft, setDraftState] = useState<Sending>({ text: '', materialIds: [], images: [] });
   const setDraft = (patch: Partial<Sending>) => setDraftState((d) => ({ ...d, ...patch }));
+  const lastSentRef = useRef<{ payload: Sending; focus?: { taskId?: string | null; playbookId?: string | null } } | null>(null);
+  const mountedAtRef = useRef(Date.now());
+  const trackedJobIdsRef = useRef<Set<string>>(new Set());
+  const hydratedJobIdsRef = useRef<Set<string>>(new Set());
+
+  const bridgeQ = useBridgeState(isPrimaryDeviceEngine(wb.primaryEngine));
+  const bridgeJobs = bridgeQ.data?.jobs ?? [];
 
   // 接住从别的板块流转过来的任务：自动新开一段专门会话并预填上下文。
   useEffect(() => {
@@ -409,13 +482,42 @@ export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => v
   const scoped = wb.chat.filter((m) => m.surface === surface);
   const sessionList = sessionsForScope(wb.kb.chatSessions, scoped, surface);
   const { resolvedId, messages: rawMsgs } = messagesForSession(wb.kb.chatSessions, scoped, surface, sessionId);
+  const realSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
   const messages: PanelMessage[] = rawMsgs.map((m) => ({ id: m.id, role: m.role === 'user' ? 'user' : 'ai', text: m.content }));
   const last = rawMsgs[rawMsgs.length - 1];
-  const busy = wb.assistant.busy;
+  const activeJob = resolvedId === NEW_SESSION_ID ? null : activeJobForChat(bridgeJobs, surface, realSessionId);
+  if (activeJob) trackedJobIdsRef.current.add(activeJob.id);
+
+  useEffect(() => {
+    let anyDone = false;
+    for (const j of bridgeJobs) {
+      if (j.kind !== 'chat_turn' || j.chatScope !== surface || hydratedJobIdsRef.current.has(j.id)) continue;
+      const isRecent = trackedJobIdsRef.current.has(j.id) || (!!j.finishedAt && Date.parse(j.finishedAt) >= mountedAtRef.current - 5_000);
+      if (!isRecent) continue;
+      if (j.status === 'done') {
+        hydratedJobIdsRef.current.add(j.id);
+        anyDone = true;
+        if (j.replyPayload) {
+          if (j.replyPayload.layout?.length) wb.setLayoutProposal(j.replyPayload.layout);
+          if (j.replyPayload.taskPlan && (j.replyPayload.taskPlan.create.length || j.replyPayload.taskPlan.remove.length)) {
+            wb.setTaskPlan(j.replyPayload.taskPlan);
+          }
+          if (j.replyPayload.sop) wb.setSopProposal(j.replyPayload.sop as SopProposal);
+        }
+      } else if (j.status === 'failed') {
+        hydratedJobIdsRef.current.add(j.id);
+        toast.error(j.error || 'Antigravity 对话失败，可改用内置 DeepSeek');
+      }
+    }
+    if (anyDone) void wb.refresh();
+  }, [bridgeJobs, surface, wb.refresh, wb.setLayoutProposal, wb.setSopProposal, wb.setTaskPlan]);
+
+  const busy = wb.assistant.busy || !!activeJob;
 
   const send = async (payload: Sending, focus?: { taskId?: string | null; playbookId?: string | null }) => {
-    const targetSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
+    const targetSessionId = realSessionId;
     const titleForNew = sessionTitle || undefined;
+    lastSentRef.current = focus ? { payload, focus } : { payload };
     setDraftState({ text: '', materialIds: [], images: [] });
     const nextId = await wb.ask(surface, payload.text, {
       ...focus,
@@ -430,11 +532,53 @@ export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => v
     }
   };
 
+  const cancelActiveJob = async () => {
+    if (!activeJob) return;
+    try {
+      await cancelJob({ data: { jobId: activeJob.id } });
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '没有中止成功');
+    }
+  };
+
+  const fallbackToBuiltin = async () => {
+    if (!activeJob) return;
+    try {
+      await cancelJob({ data: { jobId: activeJob.id } });
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+    } catch {
+      // ignore cancel error so user can still fall back immediately
+    }
+    const lastSent = lastSentRef.current;
+    const fallbackSession = activeJob.chatSessionId || realSessionId;
+    await wb.ask(surface, lastSent?.payload.text || activeJob.prompt, {
+      ...(lastSent?.focus ?? {}),
+      ...(fallbackSession ? { sessionId: fallbackSession } : {}),
+      materialIds: lastSent?.payload.materialIds ?? [],
+      images: lastSent?.payload.images ?? [],
+      forceBuiltin: true,
+    });
+  };
+
+  const live = wb.assistant.busy
+    ? { pending: wb.assistant.pending, partial: wb.assistant.partial, status: wb.assistant.status }
+    : activeJob
+      ? {
+          status: activeJob.progress || activeJob.queueReason || (activeJob.status === 'queued' ? '正在排队等 Antigravity 接单…' : 'Antigravity 正在思考并准备回复…'),
+          takeover: {
+            ...(activeJob.conversationId ? { conversationId: activeJob.conversationId } : {}),
+            onCancel: () => void cancelActiveJob(),
+            onFallbackBuiltin: () => void fallbackToBuiltin(),
+          },
+        }
+      : null;
+
   return {
     draft, setDraft, messages, last, busy,
-    live: busy ? { pending: wb.assistant.pending, partial: wb.assistant.partial, status: wb.assistant.status } : null,
+    live,
     send,
-    stop: wb.stopAsk,
+    stop: () => { if (activeJob) void cancelActiveJob(); else wb.stopAsk(); },
     sessions: {
       current: resolvedId,
       list: sessionList,

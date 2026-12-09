@@ -9,10 +9,31 @@ export const DEVICE_ONLINE_TTL_MS = 45_000;
 export const DEVICE_RECONNECTING_TTL_MS = 120_000;
 export const INSTALL_TOKEN_TTL_MS = 15 * 60_000;
 export const BRIDGE_POLL_WAIT_MAX_SEC = 25;
+export const BRIDGE_MCP_ASYNC_TIMEOUT_MS = 10 * 60_000;
 export const BRIDGE_CONCURRENCY_MAX = 8;
 export const BRIDGE_RECORD_SEC_MIN = 5;
 export const BRIDGE_RECORD_SEC_MAX = 300;
 export const BRIDGE_RECORD_SEC_DEFAULT = 15;
+export const DEFAULT_PRIMARY_ENGINE_MODEL = 'gemini-4-neon-xhigh';
+
+export const primaryEngineSchema = z.object({
+  mode: z.enum(['builtin', 'device']).default('builtin'),
+  deviceId: z.string().max(80).default(''),
+  agentId: z.string().max(80).default('agy-app'),
+  model: z.string().max(120).default(DEFAULT_PRIMARY_ENGINE_MODEL),
+});
+export type PrimaryEngineConfig = z.infer<typeof primaryEngineSchema>;
+
+export const DEFAULT_PRIMARY_ENGINE: PrimaryEngineConfig = {
+  mode: 'builtin',
+  deviceId: '',
+  agentId: 'agy-app',
+  model: DEFAULT_PRIMARY_ENGINE_MODEL,
+};
+
+export function isPrimaryDeviceEngine(engine: PrimaryEngineConfig | null | undefined): boolean {
+  return !!engine && engine.mode === 'device' && !!engine.deviceId.trim();
+}
 
 export const BRIDGE_DEVICE_ROLES = ['dev', 'test', 'general'] as const;
 export type BridgeDeviceRole = (typeof BRIDGE_DEVICE_ROLES)[number];
@@ -97,6 +118,12 @@ export function executorLabel(exec: StepExecutor | null | undefined): string {
   return `${dev} · ${ag}`;
 }
 
+export const bridgeModelOptionSchema = z.object({
+  id: z.string().min(1).max(120),
+  label: z.string().min(1).max(160),
+});
+export type BridgeModelOption = z.infer<typeof bridgeModelOptionSchema>;
+
 export const bridgeAgentSchema = z.object({
   id: z.string().min(1).max(80),
   label: z.string().min(1).max(120),
@@ -107,6 +134,7 @@ export const bridgeAgentSchema = z.object({
   loginHint: z.string().max(240).default(''),
   version: z.string().max(60).default(''),
   supportsResume: z.boolean().default(false),
+  models: z.array(bridgeModelOptionSchema).max(60).optional(),
 });
 export type BridgeAgent = z.infer<typeof bridgeAgentSchema>;
 
@@ -155,13 +183,77 @@ export const bridgeArtifactSchema = z.object({
 });
 export type BridgeArtifact = z.infer<typeof bridgeArtifactSchema>;
 
+export const bridgeChatReplySchema = z.object({
+  reply: z.string().max(8000).default(''),
+  messageIds: z.array(z.string().max(80)).max(10).default([]),
+  kind: z.enum(['opinion', 'question']).default('opinion'),
+  suggestions: z.array(z.string().max(60)).max(6).default([]),
+  layout: z
+    .array(
+      z.object({
+        id: z.string(),
+        project: z.string(),
+        priority: z.enum(['low', 'medium', 'high']),
+        horizon: z.enum(['short', 'long']),
+      }),
+    )
+    .max(60)
+    .default([]),
+  taskPlan: z
+    .object({
+      create: z.array(z.string().max(120)).max(10).default([]),
+      remove: z.array(z.string().max(80)).max(10).default([]),
+    })
+    .optional(),
+  sop: z
+    .object({
+      mode: z.enum(['create', 'update']),
+      playbookId: z.string().nullable(),
+      title: z.string().max(120),
+      purpose: z.string().max(500),
+      note: z.string().max(500),
+      steps: z
+        .array(
+          z.object({
+            id: z.string(),
+            title: z.string(),
+            detail: z.string(),
+            kind: z.enum(['work', 'publish', 'contact', 'spend']),
+            requiresConfirmation: z.boolean(),
+            pauseOnQuestion: z.boolean(),
+            needs: z.array(z.enum(['business', 'client', 'knowledge'])),
+            ask: z.string(),
+            output: z.string(),
+            outputName: z.string(),
+            outputPath: z.string(),
+            status: z.enum(['todo', 'doing', 'done']).optional(),
+          }),
+        )
+        .max(20),
+    })
+    .nullable()
+    .optional(),
+  taskProposal: z
+    .object({
+      type: z.enum(['back', 'redo', 'attach', 'edit_step', 'handoff_sop', 'handoff_knowledge', 'handoff_tasks']),
+      summary: z.string().max(160),
+      note: z.string().max(1500),
+      stepTitle: z.string().max(160).default(''),
+    })
+    .nullable()
+    .optional(),
+  kbChanged: z.number().int().min(0).default(0),
+});
+export type BridgeChatReply = z.infer<typeof bridgeChatReplySchema>;
+
 export const bridgeJobSchema = z.object({
   id: z.string().uuid(),
-  kind: z.enum(['task_step', 'probe']).default('task_step'),
+  kind: z.enum(['task_understand', 'task_step', 'task_revise', 'chat_turn', 'probe']).default('task_step'),
   deviceId: z.string().uuid(),
   deviceName: z.string().max(80).default(''),
   agentId: z.string().min(1).max(80),
   agentLabel: z.string().max(120).default(''),
+  model: z.string().max(120).default(''),
   cwd: z.string().max(300).default(''),
   cwdMode: z.enum(BRIDGE_CWD_MODES).default('direct'),
   deliveryMode: z.enum(['bridge_complete', 'mcp_async']).default('bridge_complete'),
@@ -173,6 +265,9 @@ export const bridgeJobSchema = z.object({
   taskTitle: z.string().max(120).default(''),
   stepId: z.string().max(80).default(''),
   stepTitle: z.string().max(120).default(''),
+  itemIndex: z.number().int().min(0).optional(),
+  chatScope: z.string().max(80).default(''),
+  chatSessionId: z.string().max(60).default(''),
   prompt: z.string().max(8000).default(''),
   recordSeconds: z.number().int().min(BRIDGE_RECORD_SEC_MIN).max(BRIDGE_RECORD_SEC_MAX).optional(),
   status: z.enum(['queued', 'running', 'done', 'failed', 'cancelled']).default('queued'),
@@ -184,12 +279,14 @@ export const bridgeJobSchema = z.object({
   resultSummary: z.string().max(2000).default(''),
   error: z.string().max(500).default(''),
   artifacts: z.array(bridgeArtifactSchema).max(20).catch([]).default([]),
+  replyPayload: bridgeChatReplySchema.optional(),
 });
 export type BridgeJob = z.infer<typeof bridgeJobSchema>;
 
 export const bridgeStateSchema = z.object({
   devices: z.array(bridgeDeviceSchema).max(BRIDGE_DEVICE_LIMIT).catch([]).default([]),
   jobs: z.array(bridgeJobSchema).max(BRIDGE_JOB_LIMIT).catch([]).default([]),
+  primaryEngine: primaryEngineSchema.catch(DEFAULT_PRIMARY_ENGINE).default(DEFAULT_PRIMARY_ENGINE),
 });
 export type BridgeState = z.infer<typeof bridgeStateSchema>;
 
@@ -197,6 +294,7 @@ export interface PublicBridgeState {
   supported: boolean;
   devices: PublicBridgeDevice[];
   jobs: BridgeJob[];
+  primaryEngine: PrimaryEngineConfig;
 }
 
 export function deviceConnectionStatus(
@@ -220,10 +318,12 @@ export function isDeviceOnline(device: Pick<BridgeDevice, 'lastSeenAt' | 'revoke
 export function stripBridgeSecrets(state: BridgeState): {
   devices: Omit<BridgeDevice, 'tokenHash' | 'installTokenHash'>[];
   jobs: BridgeJob[];
+  primaryEngine: PrimaryEngineConfig;
 } {
   return {
     devices: state.devices.map(({ tokenHash: _hash, installTokenHash: _ih, ...rest }) => rest),
     jobs: state.jobs,
+    primaryEngine: state.primaryEngine ?? DEFAULT_PRIMARY_ENGINE,
   };
 }
 
@@ -248,6 +348,42 @@ export function activeJobForStep(jobs: readonly BridgeJob[], taskId: string, ste
   return jobs.find((j) => j.kind === 'task_step' && j.taskId === taskId && j.stepId === stepId && (j.status === 'queued' || j.status === 'running')) ?? null;
 }
 
+export function activeJobForUnderstand(jobs: readonly BridgeJob[], taskId: string): BridgeJob | null {
+  return jobs.find((j) => j.kind === 'task_understand' && j.taskId === taskId && (j.status === 'queued' || j.status === 'running')) ?? null;
+}
+
+export function activeJobForRevise(jobs: readonly BridgeJob[], taskId: string, stepId: string, itemIndex: number): BridgeJob | null {
+  return (
+    jobs.find(
+      (j) =>
+        j.kind === 'task_revise' &&
+        j.taskId === taskId &&
+        j.stepId === stepId &&
+        j.itemIndex === itemIndex &&
+        (j.status === 'queued' || j.status === 'running'),
+    ) ?? null
+  );
+}
+
+export function activeJobForChat(jobs: readonly BridgeJob[], scope: string, sessionId?: string): BridgeJob | null {
+  return (
+    jobs.find(
+      (j) =>
+        j.kind === 'chat_turn' &&
+        j.chatScope === scope &&
+        (!sessionId || j.chatSessionId === sessionId) &&
+        (j.status === 'queued' || j.status === 'running'),
+    ) ?? null
+  );
+}
+
+export function isBridgeJobStale(job: Pick<BridgeJob, 'status' | 'deliveryMode' | 'startedAt' | 'createdAt'>, nowMs = Date.now()): boolean {
+  if (job.status !== 'running' || job.deliveryMode !== 'mcp_async') return false;
+  const ts = Date.parse(job.startedAt || job.createdAt);
+  if (!Number.isFinite(ts)) return false;
+  return nowMs - ts >= BRIDGE_MCP_ASYNC_TIMEOUT_MS;
+}
+
 export function latestJobForStep(jobs: readonly BridgeJob[], taskId: string, stepId: string): BridgeJob | null {
   return jobs.find((j) => j.kind === 'task_step' && j.taskId === taskId && j.stepId === stepId) ?? null;
 }
@@ -261,6 +397,27 @@ export function latestConversationForTask(jobs: readonly BridgeJob[], taskId: st
         (!deviceId || j.deviceId === deviceId),
     ) ?? null
   );
+}
+
+export function latestConversationForScope(
+  jobs: readonly BridgeJob[],
+  sessions: readonly { id: string; scope: string; conversationId?: string; deviceId?: string }[],
+  scope: string,
+  sessionId: string,
+  deviceId?: string,
+): string {
+  if (scope.startsWith('task:')) {
+    const taskId = scope.slice(5);
+    return latestConversationForTask(jobs, taskId, deviceId)?.conversationId.trim() ?? '';
+  }
+  const bound = sessions.find(
+    (s) => s.scope === scope && s.id === sessionId && !!s.conversationId?.trim() && (!deviceId || !s.deviceId || s.deviceId === deviceId),
+  );
+  if (bound?.conversationId) return bound.conversationId.trim();
+  const jobHit = jobs.find(
+    (j) => j.chatScope === scope && j.chatSessionId === sessionId && !!j.conversationId.trim() && (!deviceId || j.deviceId === deviceId),
+  );
+  return jobHit?.conversationId.trim() ?? '';
 }
 
 export function computeJobQueueReason(

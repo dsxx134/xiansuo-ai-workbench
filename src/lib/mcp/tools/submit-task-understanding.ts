@@ -48,6 +48,18 @@ export default defineTool({
       )
       .default([])
       .describe('Source basis for each item in known (1-based index i).'),
+    ask_checks: z
+      .array(
+        z.object({
+          step_title: z.string().min(1).max(120),
+          status: z.enum(['satisfied', 'partial', 'missing']),
+          basis: z.string().max(300).default(''),
+          missing: z.string().max(500).default(''),
+        }),
+      )
+      .max(20)
+      .default([])
+      .describe('Optional check on whether each non-risky step ask is already satisfied or partial based on owner request/materials.'),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   handler: (input, ctx) =>
@@ -72,6 +84,7 @@ export default defineTool({
         priority: input.priority,
         horizon: input.horizon,
         known_basis: input.known_basis,
+        ask_checks: input.ask_checks,
       }),
     ),
 });

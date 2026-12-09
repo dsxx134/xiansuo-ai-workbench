@@ -4,9 +4,14 @@ import { useSavedSkills } from "./SkillsBoard";
 import type { LineBasis } from "@/lib/workbench-engine";
 import { resolveDeliverableDests } from "@/lib/deliverable-dest";
 import { Link } from "@tanstack/react-router";
-import { AlertCircle, ArrowLeft, BookOpen, Check, ChevronDown, Circle, FileOutput, FolderPlus, Hand, HelpCircle, LayoutGrid, Loader2, Pencil, Search, ShieldAlert, Sparkles, UserCheck, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { AlertCircle, ArrowLeft, BookOpen, Check, ChevronDown, Circle, Clock3, FileOutput, FolderPlus, Hand, HelpCircle, Laptop, LayoutGrid, Loader2, Pencil, Search, ShieldAlert, Sparkles, Square, UserCheck, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
+import { toast } from "sonner";
+import { useBridgeState } from "./DeviceBridgeCard";
+import { cancelBridgeJobFn, dispatchTaskUnderstandFn } from "@/lib/bridge.functions";
+import { activeJobForUnderstand, isPrimaryDeviceEngine } from "@/lib/device-bridge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -29,7 +34,40 @@ import { layoutOf, materialName, materialPath, useWorkbench } from "@/lib/workbe
 // review：这件事已经开始后回看当时的理解，只读、只有内容，不带页头和决定区。
 export function TaskConfirm({ id, review = false }: { id: string; review?: boolean }) {
   const wb = useWorkbench();
+  const qc = useQueryClient();
   const t = wb.task;
+  const taskRev = wb.tasks.find((x) => x.id === id)?.revision ?? 0;
+  const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine) && !t.sample && !!wb.userId;
+  const { data: bridge } = useBridgeState(primaryTakeover && !t.understanding.ready);
+  const dispatchUnderstand = useServerFn(dispatchTaskUnderstandFn);
+  const cancelBridgeJob = useServerFn(cancelBridgeJobFn);
+  const [forcedBuiltin, setForcedBuiltin] = useState(false);
+  const autoTriedRef = useRef("");
+  const prevUnderstandJobRef = useRef<string | null>(null);
+  const understandJob = activeJobForUnderstand(bridge?.jobs ?? [], id);
+  const lastFailedUnderstand = (bridge?.jobs ?? []).find(
+    (j) => j.kind === "task_understand" && j.taskId === id && (j.status === "failed" || j.status === "cancelled"),
+  );
+
+  // 主 AI 引擎切到 Antigravity 时，自动向默认设备派发理解（不重复触发，失败或中止后停住等人点）
+  useEffect(() => {
+    if (!primaryTakeover || forcedBuiltin || t.understanding.ready || t.error || t.working || wb.ai.active || understandJob || lastFailedUnderstand) return;
+    const key = `${id}:${taskRev}`;
+    if (autoTriedRef.current === key) return;
+    autoTriedRef.current = key;
+    void dispatchUnderstand({ data: { taskId: id, revision: taskRev } })
+      .then(() => qc.invalidateQueries({ queryKey: ["bridge-state"] }))
+      .catch((e) => {
+        toast.error(e instanceof Error ? e.message : "派发 Antigravity 理解失败");
+      });
+  }, [primaryTakeover, forcedBuiltin, t.understanding.ready, t.error, t.working, wb.ai.active, understandJob?.id, lastFailedUnderstand?.id, id, taskRev]);
+
+  // 当 Antigravity 交回理解后立刻拉取最新任务状态
+  useEffect(() => {
+    const prev = prevUnderstandJobRef.current;
+    if (prev && !understandJob) void wb.refresh();
+    prevUnderstandJobRef.current = understandJob?.id ?? null;
+  }, [understandJob?.id]);
   // 填到一半的补充自动存着，切页面回来还在。
   const [draft, setDraft, clearDraft] = useDraft(draftId(id, review ? "confirm-review" : "confirm"), { extra: "", mats: [] as string[], imgs: [] as ImageRef[], ans: {} as Record<string, string> });
   const extra = draft.extra; const extraMats = draft.mats; const extraImgs = draft.imgs;
@@ -48,10 +86,10 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
   const sopReady = t.sample || (!!t.playbookId && !t.sopDirty);
   const usedIn = (mid: string) => t.steps.flatMap((s, i) => ((t.stepMaterials[s.id] ?? []).includes(mid) ? [i + 1] : []));
   const hasExtra = !!extra.trim() || extraMats.length > 0 || extraImgs.length > 0;
-  const firstStepAsk = !t.sample && t.steps[0] && t.steps[0].kind === "work" && t.steps[0].ask.trim() ? t.steps[0] : null;
+  const firstStepAsk = !t.sample && t.steps[0] && t.steps[0].kind === "work" && t.steps[0].ask.trim() && t.satisfiedAsks?.[t.steps[0].id]?.mode !== "skip" ? t.steps[0] : null;
   const laterStepAsks = t.sample
     ? []
-    : t.steps.map((s, idx) => ({ s, idx })).filter(({ s, idx }) => idx > 0 && s.kind === "work" && s.ask.trim());
+    : t.steps.map((s, idx) => ({ s, idx })).filter(({ s, idx }) => idx > 0 && s.kind === "work" && s.ask.trim() && t.satisfiedAsks?.[s.id]?.mode !== "skip");
   const deliverableDests = resolveDeliverableDests(u.deliverables, {
     steps: t.steps,
     playbookTitle: t.playbookTitle,
@@ -119,6 +157,89 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
             </>
           ) : wb.ai.active || t.sample ? (
             <AiProgressCard status={wb.ai.status || "正在理解你说的话…"} text={wb.ai.text} trace={wb.ai.trace} mask={wb.mask} />
+          ) : understandJob ? (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-medium text-primary">
+                  {understandJob.status === "queued" ? <Clock3 className="size-4" /> : <Loader2 className="size-4 animate-spin" />}
+                  <span>
+                    {understandJob.status === "queued"
+                      ? `Antigravity（${understandJob.deviceName}）· ${understandJob.queueReason || "排队中…"}`
+                      : understandJob.progress || `Antigravity（${understandJob.deviceName}）正在梳理理解…`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void cancelBridgeJob({ data: { id: understandJob.id } }).then(async () => {
+                        await Promise.all([qc.invalidateQueries({ queryKey: ["bridge-state"] }), wb.refresh()]);
+                        toast.success("已中止等待");
+                      })
+                    }
+                  >
+                    <Square className="size-3.5" /> 中止
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={wb.busy}
+                    onClick={async () => {
+                      setForcedBuiltin(true);
+                      await cancelBridgeJob({ data: { id: understandJob.id } }).catch(() => undefined);
+                      await Promise.all([qc.invalidateQueries({ queryKey: ["bridge-state"] }), wb.refresh()]);
+                      void wb.runUnderstandNow();
+                    }}
+                  >
+                    <Sparkles className="size-3.5" /> 等不及，这次改用内置 DeepSeek
+                  </Button>
+                </div>
+              </div>
+              {understandJob.conversationId && (
+                <p className="text-xs text-muted-foreground">
+                  已关联 Antigravity 可见会话 <code className="rounded bg-muted px-1 py-0.5">{understandJob.conversationId.slice(0, 8)}</code>
+                  {understandJob.model ? ` · 模型 ${understandJob.model}` : ""}
+                </p>
+              )}
+            </div>
+          ) : primaryTakeover && !forcedBuiltin ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm text-muted-foreground">
+                {lastFailedUnderstand
+                  ? `Antigravity 理解未完成：${lastFailedUnderstand.error || "已中止"}`
+                  : "已开启 Antigravity App 主引擎接管，等待梳理理解…"}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    autoTriedRef.current = `${id}:${taskRev}`;
+                    void dispatchUnderstand({ data: { taskId: id, revision: taskRev } })
+                      .then(() => qc.invalidateQueries({ queryKey: ["bridge-state"] }))
+                      .catch((e) => toast.error(e instanceof Error ? e.message : "派发失败"));
+                  }}
+                >
+                  <Laptop className="size-3.5" /> 重新交给 Antigravity
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={wb.busy}
+                  onClick={() => {
+                    setForcedBuiltin(true);
+                    void wb.runUnderstandNow();
+                  }}
+                >
+                  <Sparkles className="size-3.5" /> 改用内置 DeepSeek
+                </Button>
+              </div>
+            </div>
           ) : !wb.userId ? (
             <p className="text-sm text-muted-foreground"><button type="button" onClick={() => wb.askLogin("登录后 AI 才能理解并处理这件事")} className="text-primary hover:underline">登录</button>后 AI 才能理解并处理这件事。</p>
           ) : (
@@ -615,29 +736,102 @@ function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill =
               <div className="rounded-xl bg-muted p-3">
                 <p className="mb-1.5 text-xs text-muted-foreground">用到的资料{s.needs.length > 0 && `（这类步骤需要：${s.needs.map((n) => NEED[n] ?? n).join("、")}）`}</p>
                 <MaterialPicker label={picked.length ? "换一换" : "选知识库里的文件"} upload={false} selected={picked} disabled={wb.busy} onAdd={(ids) => wb.act({ type: "stepMaterials", stepId: s.id, ids: [...new Set([...picked, ...ids])] })} onRemove={(mid) => wb.act({ type: "stepMaterials", stepId: s.id, ids: picked.filter((x) => x !== mid) })} />
-                {s.ask.trim() && (
-                  <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
-                    <p className="flex gap-1.5">
-                      <Hand className="mt-0.5 size-3.5 shrink-0" />
-                      <span>开始前你要补充：{s.ask}</span>
-                    </p>
-                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
-                      <span className={index === 0 && hasRightPrefill ? "font-medium text-success" : "text-attention-foreground"}>
-                        {index === 0 ? (hasRightPrefill ? "右侧已填写，点开始即可带入" : "待在右侧决定区补充") : `将在执行第 ${index + 1} 步时于右侧补充`}
-                      </span>
-                      {onJumpRight && (
-                        <button
-                          type="button"
-                          data-testid={`step-ask-jump-${index + 1}`}
-                          onClick={onJumpRight}
-                          className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
-                        >
-                          {index === 0 ? (hasRightPrefill ? "去右侧看 / 改 →" : "去右侧补充 →") : "看右侧说明 →"}
-                        </button>
-                      )}
+                {s.ask.trim() && (() => {
+                  const askCheck = t.satisfiedAsks?.[s.id];
+                  const canToggleAsk = t.status === "confirming" && !t.sample && !wb.demoMode;
+                  if (askCheck?.mode === "skip") {
+                    return (
+                      <div className="mt-2 rounded-md border border-success/35 bg-success/10 p-2 text-xs text-foreground" data-testid={`step-ask-skip-${index + 1}`}>
+                        <p className="flex gap-1.5">
+                          <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
+                          <span>开始前补充：前面已给齐（依据：{askCheck.basis}），开始后直接执行</span>
+                        </p>
+                        {canToggleAsk && (
+                          <div className="mt-1.5 pl-5">
+                            <button
+                              type="button"
+                              disabled={wb.busy}
+                              data-testid={`step-ask-restore-${index + 1}`}
+                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
+                              className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                            >
+                              改为执行前停下等我补充
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                  if (askCheck?.mode === "partial" && askCheck.missing) {
+                    return (
+                      <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground" data-testid={`step-ask-partial-${index + 1}`}>
+                        <p className="flex gap-1.5">
+                          <Hand className="mt-0.5 size-3.5 shrink-0" />
+                          <span>已收到：{askCheck.basis}；还差补充：{askCheck.missing}</span>
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
+                          {canToggleAsk && (
+                            <button
+                              type="button"
+                              disabled={wb.busy}
+                              data-testid={`step-ask-restore-${index + 1}`}
+                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
+                              className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                            >
+                              改为按完整要求停下问
+                            </button>
+                          )}
+                          {onJumpRight && (
+                            <button
+                              type="button"
+                              data-testid={`step-ask-jump-${index + 1}`}
+                              onClick={onJumpRight}
+                              className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
+                            >
+                              {index === 0 ? "去右侧补充 →" : "看右侧说明 →"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
+                      <p className="flex gap-1.5">
+                        <Hand className="mt-0.5 size-3.5 shrink-0" />
+                        <span>开始前你要补充：{s.ask}</span>
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
+                        <span className={index === 0 && hasRightPrefill ? "font-medium text-success" : "text-attention-foreground"}>
+                          {index === 0 ? (hasRightPrefill ? "右侧已填写，点开始即可带入" : "待在右侧决定区补充") : `将在执行第 ${index + 1} 步时于右侧补充`}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {canToggleAsk && (
+                            <button
+                              type="button"
+                              disabled={wb.busy}
+                              data-testid={`step-ask-skip-btn-${index + 1}`}
+                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: true })}
+                              className="underline-offset-4 hover:underline"
+                            >
+                              前面信息已够，开始后直接跑
+                            </button>
+                          )}
+                          {onJumpRight && (
+                            <button
+                              type="button"
+                              data-testid={`step-ask-jump-${index + 1}`}
+                              onClick={onJumpRight}
+                              className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
+                            >
+                              {index === 0 ? (hasRightPrefill ? "去右侧看 / 改 →" : "去右侧补充 →") : "看右侧说明 →"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
               <div className="rounded-xl bg-muted p-3">
                 <p className="mb-1.5 text-xs text-muted-foreground">交出什么、存到哪</p>

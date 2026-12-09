@@ -22,6 +22,9 @@ export const tuneItemSchema = z.object({
   ref_name: z.string().max(200).default(''),
   category: z.string().max(20).default('其他'),
   rationale: z.string().max(600).default(''),
+  signal: z.enum(['positive', 'negative']).catch('negative').default('negative'),
+  exemplar_ref: z.string().max(160).default(''),
+  exemplar_snippet: z.string().max(800).default(''),
 });
 export type TuneItem = z.infer<typeof tuneItemSchema>;
 export const tuneOutputSchema = z.object({
@@ -133,7 +136,7 @@ export function settleTarget(
 // 一句意见模型没给出提议时，也原样记下来等机主处理：意见不能丢。
 export function fallbackItem(message: string): TuneItem {
   const text = message.trim().slice(0, 600);
-  return { said: text, rule: text, target: 'preference', step_title: '', ref_name: '', category: '其他', rationale: '你在任务里说的原话，还没有整理' };
+  return { said: text, rule: text, target: 'preference', step_title: '', ref_name: '', category: '其他', rationale: '你在任务里说的原话，还没有整理', signal: 'negative', exemplar_ref: '', exemplar_snippet: '' };
 }
 
 // 这件事名下的调优：不要了的不显示。

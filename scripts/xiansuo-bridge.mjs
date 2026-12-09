@@ -98,6 +98,42 @@ function inAntigravitySidecar() {
   return Boolean(process.env['ANTIGRAVITY_LS_ADDRESS'] && process.env['ANTIGRAVITY_CSRF_TOKEN']);
 }
 
+let cachedAgyModels = { at: 0, items: [] };
+
+async function probeAgyModels() {
+  const now = Date.now();
+  if (now - cachedAgyModels.at < 10 * 60_000 && cachedAgyModels.items.length) {
+    return cachedAgyModels.items;
+  }
+  const agyExe = await resolveExecutable('agy');
+  if (!agyExe) return cachedAgyModels.items;
+  try {
+    const res = await runSubprocess({
+      exe: agyExe,
+      args: ['models'],
+      cwd: os.homedir(),
+      timeoutMs: 8000,
+    });
+    if (res.code !== 0) return cachedAgyModels.items;
+    const parsed = [];
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || /^Fetching\b/i.test(line)) continue;
+      const parts = line.split(/\t+/);
+      const id = (parts[0] || '').trim().slice(0, 120);
+      if (!id || /\s/.test(id)) continue;
+      const label = (parts[1] || id).trim().slice(0, 160);
+      parsed.push({ id, label });
+    }
+    if (parsed.length) {
+      cachedAgyModels = { at: now, items: parsed.slice(0, 60) };
+    }
+    return cachedAgyModels.items;
+  } catch {
+    return cachedAgyModels.items;
+  }
+}
+
 async function detectAdapters(localCfg) {
   const configured = localCfg.agents && typeof localCfg.agents === 'object' ? localCfg.agents : {};
   const found = new Map();
@@ -105,6 +141,7 @@ async function detectAdapters(localCfg) {
   // 0. Antigravity App 可见会话（官方 Sidecar + agentapi，不抽凭据、不反代）
   const agentapiExe = await resolveExecutable('agentapi');
   const sidecarActive = inAntigravitySidecar();
+  const agyModels = await probeAgyModels();
   if (sidecarActive && agentapiExe) {
     found.set('agy-app', {
       id: 'agy-app',
@@ -116,6 +153,7 @@ async function detectAdapters(localCfg) {
       loginHint: '',
       version: '',
       supportsResume: true,
+      models: agyModels,
       runner: { type: 'agy_app', exe: agentapiExe },
     });
   } else if (agentapiExe) {
@@ -129,6 +167,7 @@ async function detectAdapters(localCfg) {
       loginHint: '运行 node scripts/xiansuo-bridge.mjs setup-sidecar --enable',
       version: '',
       supportsResume: true,
+      models: agyModels,
       runner: null,
     });
   } else {
@@ -142,6 +181,7 @@ async function detectAdapters(localCfg) {
       loginHint: '安装 Antigravity App 后运行 node scripts/xiansuo-bridge.mjs setup-sidecar --enable',
       version: '',
       supportsResume: true,
+      models: agyModels,
       runner: null,
     });
   }
@@ -277,6 +317,7 @@ async function detectAdapters(localCfg) {
       loginHint: item.loginHint,
       version: '',
       supportsResume: item.supportsResume,
+      ...(item.id === 'agy' ? { models: agyModels } : {}),
       runner: exe ? { type: 'cli', exe, buildArgs: item.args } : null,
     });
   }
@@ -314,7 +355,7 @@ async function detectAdapters(localCfg) {
     });
   }
 
-  const publicAgents = [...found.values()].map(({ id, label, kind, available, status, detail, loginHint, version, supportsResume }) => ({
+  const publicAgents = [...found.values()].map(({ id, label, kind, available, status, detail, loginHint, version, supportsResume, models }) => ({
     id,
     label,
     kind,
@@ -324,6 +365,7 @@ async function detectAdapters(localCfg) {
     loginHint,
     version,
     supportsResume,
+    ...(Array.isArray(models) && models.length ? { models } : {}),
   }));
   return { map: found, publicAgents };
 }
@@ -393,8 +435,92 @@ function runSubprocess({ exe, args, cwd, extraEnv, timeoutMs, signal, onOutput }
   });
 }
 
-function buildStepPrompt(job, context, taskFile, { mcpAsync = false } = {}) {
+async function stageContextImages(context, jobsDir, jobId) {
+  const images = Array.isArray(context?.images) ? context.images : [];
+  if (!images.length) return [];
+  const saved = [];
+  for (let i = 0; i < images.length; i += 1) {
+    const img = images[i];
+    const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/.exec(String(img?.dataUrl || ''));
+    if (!m) continue;
+    const rawExt = m[1].toLowerCase().replace('jpeg', 'jpg').replace(/[^a-z0-9]/g, '');
+    const ext = rawExt || 'png';
+    const filePath = path.join(jobsDir, `${jobId}-img-${i + 1}.${ext}`);
+    await writeFile(filePath, Buffer.from(m[2], 'base64'), { mode: 0o600 }).catch(() => undefined);
+    saved.push(`${img.name || `附图${i + 1}`} -> ${filePath}`);
+  }
+  return saved;
+}
+
+function buildStepPrompt(job, context, taskFile, { mcpAsync = false, imagePaths = [] } = {}) {
   if (job.kind === 'probe' || !context) return job.prompt || '请执行本机检查任务并给出结果摘要。';
+
+  if (job.kind === 'task_understand') {
+    const mats = Array.isArray(context.materials)
+      ? context.materials.slice(0, 20).map((m) => `- ${m.id} [${m.kind}${m.folder ? `/${m.folder}` : ''}] ${m.title}: ${String(m.opening || '').slice(0, 120)}`).join('\n')
+      : '';
+    const ownSops = Array.isArray(context.own_sops)
+      ? context.own_sops.map((p) => `- ${p.id}「${p.title}」(${p.status}): ${p.purpose || ''}`).join('\n')
+      : '';
+    const refSops = Array.isArray(context.reference_sops)
+      ? context.reference_sops.map((p) => `- ${p.id}「${p.title}」: ${p.purpose || ''}`).join('\n')
+      : '';
+    return [
+      `你正在通过官方 Sidecar 接管线索 AI 工作台的「对齐理解」阶段。`,
+      `【任务】${job.taskTitle}（task_id: ${context.task_id || job.taskId}, revision: ${context.revision}）`,
+      `【机主原始需求】${context.request || job.prompt || ''}`,
+      context.answer ? `【补充背景】${context.answer}` : '',
+      ownSops ? `【机主已有业务 SOP（优先选用）】\n${ownSops}` : '',
+      refSops ? `【参考草稿 SOP】\n${refSops}` : '',
+      mats ? `【工作台资料清单】\n${mats}` : '',
+      `【完整上下文文件】${taskFile}`,
+      mcpAsync
+        ? `【交回方式（必须遵守）】任务已预先认领理解（task_id=${context.task_id || job.taskId}, revision=${context.revision}）。分析完毕后请直接调用 xiansuo-ai MCP 工具 submit_task_understanding 提交理解、目标、已知清单和 SOP 匹配/拟定；遇到阻断请调用 fail_task_work。绝不代机主确认开始或固化 SOP。`
+        : '请先给出清晰的理解、已知信息、待补问题和推荐步骤。',
+    ].filter(Boolean).join('\n\n');
+  }
+
+  if (job.kind === 'task_revise') {
+    return [
+      `你正在通过官方 Sidecar 接管工作台「单卡改稿」任务。`,
+      `【任务】${job.taskTitle}（task_id: ${context.task_id || job.taskId}, revision: ${context.revision}, step_id: ${context.step_id || job.stepId}, item_id: ${context.item_id}）`,
+      `【目标卡片标题】${context.item_title || ''}`,
+      `【当前草稿正文】\n${String(context.current_body || '').slice(0, 6000)}`,
+      job.prompt ? `【机主修改要求与引用资料】\n${job.prompt}` : '',
+      imagePaths.length ? `【机主附带截图（可用 read_file 查看）】\n${imagePaths.join('\n')}` : '',
+      `【完整上下文文件】${taskFile}`,
+      mcpAsync
+        ? `【交回方式（必须遵守）】改好后请直接调用 xiansuo-ai MCP 工具 update_draft_item（task_id=${context.task_id || job.taskId}, revision=${context.revision}, step_id=${context.step_id || job.stepId}, item_id=${context.item_id}）更新卡片正文；若认为值得沉淀为长期规则，同时反问一次 WHY 并调用 propose_tuning_note。`
+        : '请直接输出修改后的完整卡片正文。',
+    ].filter(Boolean).join('\n\n');
+  }
+
+  if (job.kind === 'chat_turn') {
+    const hist = Array.isArray(context.history) && context.history.length
+      ? context.history.map((h) => `${h.role === 'user' ? '机主' : '助手'}：${h.content}`).join('\n')
+      : '';
+    const cited = Array.isArray(context.citedMaterials) && context.citedMaterials.length
+      ? context.citedMaterials.map((m) => `【引用资料：${m.title}】\n${String(m.content || '').slice(0, 4000)}`).join('\n\n')
+      : '';
+    const sops = Array.isArray(context.playbooks) && context.playbooks.length
+      ? context.playbooks.map((p) => `- ${p.id}「${p.title}」(${p.status}): ${p.purpose || ''}`).join('\n')
+      : '';
+    return [
+      `你正在通过官方 Sidecar 接管线索 AI 工作台右侧对话（板块：${context.surface || job.stepTitle}，scope：${context.scope || job.chatScope}）。`,
+      `【本轮待回写任务】job_id=${job.id}`,
+      context.task ? `【当前任务】${context.task.title}（task_id=${context.task.id}, 状态=${context.task.status}, 目标=${context.task.goal || ''}）` : '',
+      sops ? `【工作台现有 SOP】\n${sops}` : '',
+      hist ? `【本会话最近对话】\n${hist}` : '',
+      `【机主本次发言】\n${job.prompt}`,
+      cited,
+      imagePaths.length ? `【机主附带截图（可用 read_file 查看）】\n${imagePaths.join('\n')}` : '',
+      `【完整上下文文件】${taskFile}`,
+      mcpAsync
+        ? `【回复交回方式（必须遵守）】如有需要可先调用只读 MCP 工具（list_tasks / get_task / search_knowledge / list_sops / list_skills / list_tuning_notes）核实上下文；最后**必须调用 xiansuo-ai MCP 工具 post_workbench_reply**（传 job_id="${job.id}" 与 reply，以及可选 suggestions / task_proposal / sop_proposal / layout / task_plan / kb_categories）把回复和待确认提案推回工作台右侧对话框。所有提案仅作展示、绝不代点确认。`
+        : '请用简洁大白话回答机主的问题或给出方案建议。',
+    ].filter(Boolean).join('\n\n');
+  }
+
   const s = context.step || {};
   const mats = Array.isArray(context.materials)
     ? context.materials.map((m, i) => `${i + 1}. [${m.kind}] ${m.title}\n${String(m.content || '').slice(0, 1500)}`).join('\n\n')
@@ -414,6 +540,7 @@ function buildStepPrompt(job, context, taskFile, { mcpAsync = false } = {}) {
     context.skill ? `【必须遵守的 Skill：${context.skill.title}】\n${String(context.skill.text || '').slice(0, 4000)}` : '',
     prev ? `【前面已完成步骤产出】\n${prev}` : '',
     mats ? `【参考资料】\n${mats}` : '',
+    imagePaths.length ? `【附带截图（可用 read_file 查看）】\n${imagePaths.join('\n')}` : '',
     `【完整任务上下文文件】${taskFile}`,
   ];
   if (mcpAsync) {
@@ -548,10 +675,12 @@ async function runScreenRecorder({ ffmpegExe, job, homeDir, signal, onLog }) {
 
 async function runAgyAppSidecar({ exe, job, prompt, signal, onLog }) {
   const isResume = !!job.resumeConversationId;
+  const model = String(job.model || '').trim();
   const title = `[线索AI] ${(job.stepTitle || job.taskTitle || '跨设备执行').slice(0, 60)}`;
+  const modelArgs = model ? [`--model=${model}`] : [];
   const args = isResume
-    ? ['send-message', '--as-user', `--title=${title}`, job.resumeConversationId, prompt]
-    : ['new-conversation', '--model=flash', `--title=${title}`, prompt];
+    ? ['send-message', '--as-user', ...modelArgs, `--title=${title}`, job.resumeConversationId, prompt]
+    : ['new-conversation', ...modelArgs, `--title=${title}`, prompt];
 
   onLog(isResume ? `正在向原 Antigravity 会话 ${job.resumeConversationId.slice(0, 8)} 续发指令…` : '正在 Antigravity App 拉起新可见会话…');
   const res = await runSubprocess({
@@ -567,7 +696,12 @@ async function runAgyAppSidecar({ exe, job, prompt, signal, onLog }) {
   const idMatch = res.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
   const conversationId = job.resumeConversationId || idMatch?.[0] || '';
 
-  if (job.kind === 'task_step') {
+  const isTakeoverMcp =
+    job.kind === 'task_understand' ||
+    job.kind === 'task_step' ||
+    job.kind === 'task_revise' ||
+    job.kind === 'chat_turn';
+  if (isTakeoverMcp) {
     return {
       mcpAsync: true,
       conversationId,
@@ -622,9 +756,15 @@ async function executeAdapterJob({ adapter, job, context, homeDir, defaultCwd, s
   await mkdir(jobsDir, { recursive: true });
   const taskFile = path.join(jobsDir, `${job.id}.json`);
   await writeFile(taskFile, JSON.stringify({ job, context }, null, 2), { encoding: 'utf8', mode: 0o600 });
+  const imagePaths = await stageContextImages(context, jobsDir, job.id);
 
   if (runner.type === 'agy_app') {
-    const prompt = buildStepPrompt(job, context, taskFile, { mcpAsync: job.kind === 'task_step' });
+    const mcpAsync =
+      job.kind === 'task_understand' ||
+      job.kind === 'task_step' ||
+      job.kind === 'task_revise' ||
+      job.kind === 'chat_turn';
+    const prompt = buildStepPrompt(job, context, taskFile, { mcpAsync, imagePaths });
     return runAgyAppSidecar({ exe: runner.exe, job, prompt, signal, onLog });
   }
 

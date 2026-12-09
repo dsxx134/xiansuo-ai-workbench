@@ -16,6 +16,9 @@ export default defineTool({
     playbook_id: z.string().uuid().optional().describe('Related SOP id when target is sop.'),
     step_title: z.string().max(120).default('').describe('Related SOP step title.'),
     target_ref: z.string().max(200).default('').describe('Existing Skill/SOP name or id, knowledge folder name, or "new:<name>" to propose creating a new incremental Skill or SOP.'),
+    signal: z.enum(['positive', 'negative']).default('negative').describe('Use "positive" when owner praises or confirms a strong benchmark pattern to preserve; "negative" for corrections/pitfalls.'),
+    exemplar_ref: z.string().max(160).default('').describe('Optional benchmark exemplar reference id (e.g. "task:<id>" or "knowledge:<id>").'),
+    exemplar_snippet: z.string().max(800).default('').describe('Representative benchmark excerpt (<= 800 chars) when signal="positive".'),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   handler: (input, ctx) =>
@@ -30,6 +33,9 @@ export default defineTool({
         ...(input.playbook_id ? { playbook_id: input.playbook_id } : {}),
         step_title: input.step_title,
         target_ref: input.target_ref,
+        signal: input.signal,
+        exemplar_ref: input.exemplar_ref,
+        exemplar_snippet: input.exemplar_snippet,
       }),
     ),
 });

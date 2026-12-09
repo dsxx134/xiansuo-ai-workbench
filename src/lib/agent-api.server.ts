@@ -8,7 +8,7 @@ import { type Caller } from './caller.server';
 import { serverAuthMode } from './hosting';
 import { MAX_CHARS, PRESET_CATEGORIES, UNSORTED, cleanCategory, knownPaths } from './knowledge';
 import { findDuplicates, type DupDoc } from './knowledge-dedupe';
-import { dedupeRuleKey, normalizeCategory } from './memory-preferences';
+import { buildPositiveEvidence, dedupeRuleKey, memoryExemplar, memorySignal, normalizeCategory } from './memory-preferences';
 import { kbShape } from './settings-shape';
 import { SAVED_SKILL_LIMIT, savedSkillFields, savedSkillInput, truncateSkill, type SkillRef } from './skills';
 import { TUNE_TARGETS, isNewSopRef, settleTarget } from './tuning';
@@ -20,6 +20,7 @@ import {
   similarSops,
   stepSchema,
   upgradeState,
+  type StepToolBinding,
   type WorkflowStep,
 } from './workbench-engine';
 
@@ -33,6 +34,7 @@ export {
   agentSubmitUnderstanding,
   agentUpdateDraftItem,
 } from './agent-task-exec.server';
+export { postWorkbenchReply as agentPostWorkbenchReply } from './bridge.server';
 
 type Db = SupabaseClient<Database>;
 
@@ -228,6 +230,7 @@ export interface DraftSopStepInput {
   outputName?: string | undefined;
   outputPath?: string | undefined;
   skill?: SkillRef | null | undefined;
+  tools?: StepToolBinding[] | undefined;
 }
 
 export async function agentDraftSop(
@@ -246,7 +249,8 @@ export async function agentDraftSop(
   if (!title) agentFail('请填写 SOP 名称');
   const note = input.note.trim().slice(0, 2000) || '由外部 Agent 起草';
   const prevSkills = new Map<string, SkillRef | null>();
-  if (input.playbook_id && input.steps.some((s) => s.skill === undefined)) {
+  const prevTools = new Map<string, StepToolBinding[]>();
+  if (input.playbook_id && (input.steps.some((s) => s.skill === undefined) || input.steps.some((s) => s.tools === undefined))) {
     const pid = validUuid(input.playbook_id);
     const p = await db
       .from('workbench_playbooks')
@@ -265,6 +269,7 @@ export async function agentDraftSop(
         try {
           for (const prev of z.array(stepSchema).parse(current.steps)) {
             prevSkills.set(prev.id, prev.skill ?? null);
+            if (prev.tools?.length) prevTools.set(prev.id, prev.tools);
           }
         } catch {
           // 忽略旧版非标准步骤解析错误，避免阻塞出新版
@@ -275,6 +280,7 @@ export async function agentDraftSop(
   const parsedSteps: WorkflowStep[] = normalizeSteps(
     input.steps.map((s, i) => {
       const stepId = s.id?.trim() || `s${i + 1}`;
+      const tools = s.tools !== undefined ? s.tools : prevTools.get(stepId);
       return stepSchema.parse({
         id: stepId,
         title: s.title.trim().slice(0, 120),
@@ -288,6 +294,7 @@ export async function agentDraftSop(
         outputName: (s.outputName ?? '').slice(0, 120),
         outputPath: cleanCategory(s.outputPath ?? ''),
         skill: s.skill !== undefined ? s.skill : (prevSkills.get(stepId) ?? null),
+        ...(tools?.length ? { tools } : {}),
       });
     }),
   );
@@ -863,7 +870,7 @@ export async function agentListTuning({ db }: Caller, input: { status?: string; 
   const { tuneStage } = await import('./tuning');
   const rows = await db
     .from('workbench_memories')
-    .select('id,rule,said,rationale,status,target,category,playbook_title,step_title,task_id,source,remark_id,updated_at')
+    .select('id,rule,said,rationale,status,target,category,playbook_title,step_title,task_id,source,remark_id,evidence,updated_at')
     .order('updated_at', { ascending: false })
     .limit(200);
   if (rows.error) agentFail('没有读到调优记录');
@@ -874,6 +881,8 @@ export async function agentListTuning({ db }: Caller, input: { status?: string; 
       rule: m.rule,
       owner_said: m.said,
       why: m.rationale,
+      signal: memorySignal(m.evidence),
+      exemplar: memoryExemplar(m.evidence),
       status: m.status,
       status_text: tuneStage(m.status),
       target: m.target,
@@ -899,6 +908,9 @@ export async function agentProposeTuning(
     playbook_id?: string | undefined;
     step_title?: string | undefined;
     target_ref?: string | undefined;
+    signal?: 'positive' | 'negative' | undefined;
+    exemplar_ref?: string | undefined;
+    exemplar_snippet?: string | undefined;
   },
 ) {
   const rule = input.rule.trim().slice(0, 600);
@@ -945,6 +957,14 @@ export async function agentProposeTuning(
   const finalRef = where.target === 'sop' ? (newSop ? where.ref : '') : where.ref;
 
   const now = new Date().toISOString();
+  const signal = input.signal === 'positive' ? 'positive' : 'negative';
+  const ev = signal === 'positive'
+    ? buildPositiveEvidence({
+        exemplarRef: input.exemplar_ref || (taskId ? `task:${taskId}` : ''),
+        exemplarSnippet: input.exemplar_snippet,
+        title: (input.step_title || finalPbTitle || '标杆样张').trim(),
+      })
+    : [];
   const ins = await db
     .from('workbench_memories')
     .insert({
@@ -960,7 +980,7 @@ export async function agentProposeTuning(
       enabled: true,
       source: taskId ? 'task_tune' : 'chat',
       evidence_count: 1,
-      evidence: asJson([]),
+      evidence: asJson(ev),
       window_days: 7,
       target: where.target,
       target_ref: finalRef,

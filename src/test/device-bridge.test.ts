@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BRIDGE_MCP_ASYNC_TIMEOUT_MS,
+  DEFAULT_PRIMARY_ENGINE,
+  DEFAULT_PRIMARY_ENGINE_MODEL,
   DEVICE_ONLINE_TTL_MS,
   DEVICE_RECONNECTING_TTL_MS,
+  activeJobForChat,
+  activeJobForRevise,
   activeJobForStep,
+  activeJobForUnderstand,
   computeJobQueueReason,
   deviceConnectionStatus,
   executorKey,
   executorLabel,
   formatBridgeToken,
   formatInstallToken,
+  isBridgeJobStale,
   isDeviceExecutor,
   isDeviceOnline,
+  latestConversationForScope,
   latestConversationForTask,
   parseBridgeToken,
   parseInstallToken,
@@ -21,20 +29,26 @@ import {
 import {
   cancelBridgeJob,
   claimNextJobForDevice,
+  clearFinishedBridgeJobs,
   completeBridgeJob,
+  dispatchChatTurnToDevice,
   dispatchProbeJob,
+  dispatchTaskReviseToDevice,
   dispatchTaskStepToDevice,
+  dispatchTaskUnderstandToDevice,
   exchangeInstallToken,
   failBridgeJob,
   getPublicBridgeState,
+  postWorkbenchReply,
   recordDeviceHeartbeat,
   registerBridgeDevice,
   reportBridgeProgress,
   revokeBridgeDevice,
   updateBridgeDevice,
+  updatePrimaryEngine,
   verifySecretHash,
 } from '@/lib/bridge.server';
-import { agentSubmitStepOutput } from '@/lib/agent-task-exec.server';
+import { agentSubmitStepOutput, agentSubmitUnderstanding, agentUpdateDraftItem } from '@/lib/agent-task-exec.server';
 import { kbShape } from '@/lib/settings-shape';
 import { diffSteps, restoreSteps, type DraftStep } from '@/lib/sop-match';
 import { applyAction, initialTask, normalizeSteps, stepSchema, upgradeState, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
@@ -51,6 +65,7 @@ function makeMockDb(initialKb: unknown = {}, initialTaskState?: TaskState) {
   const queryBuilder = (table: string) => {
     let op: 'select' | 'upsert' | 'update' | 'insert' = 'select';
     let patch: Record<string, unknown> = {};
+    let wantSingle = false;
     const filters: Record<string, unknown> = {};
     const b: Record<string, unknown> = {
       select() { return b; },
@@ -63,8 +78,8 @@ function makeMockDb(initialKb: unknown = {}, initialTaskState?: TaskState) {
       is() { return b; },
       order() { return b; },
       limit() { return b; },
-      maybeSingle() { return b; },
-      single() { return b; },
+      maybeSingle() { wantSingle = true; return b; },
+      single() { wantSingle = true; return b; },
       then(resolve: (v: unknown) => void) {
         if (table === 'workbench_settings') {
           if (op === 'upsert') {
@@ -78,8 +93,8 @@ function makeMockDb(initialKb: unknown = {}, initialTaskState?: TaskState) {
             taskRow = { ...taskRow, ...patch };
             return resolve({ data: taskRow, error: null });
           }
-          if (filters['id'] && taskRow && filters['id'] !== taskRow.id) return resolve({ data: null, error: null });
-          return resolve({ data: taskRow, error: null });
+          if (filters['id'] && taskRow && filters['id'] !== taskRow.id) return resolve({ data: wantSingle ? null : [], error: null });
+          return resolve({ data: wantSingle ? taskRow : (taskRow ? [taskRow] : []), error: null });
         }
         return resolve({ data: [], error: null });
       },
@@ -152,6 +167,7 @@ describe('device-bridge pure rules', () => {
         },
       ],
       jobs: [],
+      primaryEngine: DEFAULT_PRIMARY_ENGINE,
     };
     const stripped = stripBridgeSecrets(parsed);
     expect(JSON.stringify(stripped)).not.toContain('secret_sha256_hash_must_never_leak');
@@ -487,6 +503,234 @@ describe('bridge.server lifecycle', () => {
       expect(synced?.conversationId).toBe('44444444-4444-4444-8444-444444444444');
       expect(latestConversationForTask(afterMcp.jobs, '33333333-3333-4333-8333-333333333333')?.id).toBe(stepJob.id);
       expect(computeJobQueueReason({ maxConcurrency: 1, maxLoadAvg: 0, minFreeMemMb: 0, lastSeenAt: new Date().toISOString(), revokedAt: '' }, [], 0, { cwd: '', cwdMode: 'worktree' })).toContain('等待');
+
+      const tagged = await updateBridgeDevice(mock.caller, {
+        id: device.id,
+        tags: [' 主力开发 ', '录屏机', '主力开发', ''],
+      });
+      expect(tagged.tags).toEqual(['主力开发', '录屏机']);
+
+      const cleared = await clearFinishedBridgeJobs(mock.caller);
+      expect(cleared.removed).toBe(3);
+      const afterClear = await getPublicBridgeState(mock.caller);
+      expect(afterClear.devices[0]?.tags).toEqual(['主力开发', '录屏机']);
+      expect(afterClear.jobs).toHaveLength(0);
+    } finally {
+      if (prevAuth === undefined) delete process.env['AUTH_MODE'];
+      else process.env['AUTH_MODE'] = prevAuth;
+    }
+  });
+
+  it('supports primaryEngine preselection (gemini-4-neon-xhigh), agy models heartbeat, L1 understand/revise, L2 chat_turn + session binding, and 10m stale timeout release', async () => {
+    const prevAuth = process.env['AUTH_MODE'];
+    process.env['AUTH_MODE'] = 'local';
+    try {
+      const confirmingTask: TaskState = {
+        ...initialTask('L1+L2 接管梳理任务'),
+        status: 'confirming',
+        working: null,
+        error: null,
+        steps: [],
+      };
+      const chatRows: { id: string; surface: string; role: string; content: string; task_id?: string | null; created_at: string }[] = [];
+      const mockBase = makeMockDb({}, confirmingTask);
+      const baseDb = mockBase.caller.db as unknown as {
+        from: (t: string) => Record<string, unknown>;
+        rpc: (fn: string, args: unknown) => Promise<unknown>;
+      };
+      const db = {
+        from(table: string) {
+          if (table === 'workbench_chat_messages') {
+            return {
+              select: () => ({
+                eq: () => ({ order: () => ({ limit: async () => ({ data: chatRows, error: null }) }) }),
+                is: () => ({ order: () => ({ limit: async () => ({ data: chatRows.filter((c) => !c.task_id), error: null }) }) }),
+              }),
+              insert(rows: Record<string, unknown> | Record<string, unknown>[]) {
+                const arr = Array.isArray(rows) ? rows : [rows];
+                const saved = arr.map((r, i) => ({
+                  id: `chat-${chatRows.length + i + 1}`,
+                  surface: String(r['surface'] ?? 'tasks'),
+                  role: String(r['role'] ?? 'user'),
+                  content: String(r['content'] ?? ''),
+                  task_id: (r['task_id'] as string | null | undefined) ?? null,
+                  created_at: String(r['created_at'] ?? new Date().toISOString()),
+                }));
+                chatRows.push(...saved);
+                return {
+                  select: () => ({
+                    single: async () => ({ data: saved[0], error: null }),
+                  }),
+                };
+              },
+            };
+          }
+          if (table === 'workbench_playbooks') {
+            return {
+              select: () => ({
+                eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
+                order: () => ({ limit: async () => ({ data: [], error: null }) }),
+              }),
+            };
+          }
+          return baseDb.from(table);
+        },
+        rpc: baseDb.rpc,
+      } as unknown as typeof mockBase.caller.db;
+      const caller = { db, userId: USER };
+
+      const reg = await registerBridgeDevice(caller, { name: 'Neon-Mac', role: 'dev' });
+      const auth = { caller, deviceId: reg.device.id, deviceName: reg.device.name };
+      await recordDeviceHeartbeat(auth, {
+        platform: 'darwin-arm64',
+        hostname: 'neon-mac',
+        sidecarMode: true,
+        defaultCwd: '/repo',
+        recentDirs: [],
+        agents: [
+          {
+            id: 'agy-app',
+            label: 'Antigravity App（可见会话）',
+            kind: 'agent',
+            available: true,
+            status: 'available',
+            detail: 'Sidecar',
+            loginHint: '',
+            version: '',
+            supportsResume: true,
+            models: [
+              { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+              { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+            ],
+          },
+        ],
+      });
+
+      const eng = await updatePrimaryEngine(caller, {
+        mode: 'device',
+        deviceId: reg.device.id,
+        agentId: 'agy-app',
+        model: DEFAULT_PRIMARY_ENGINE_MODEL,
+      });
+      expect(eng.mode).toBe('device');
+      expect(eng.model).toBe('gemini-4-neon-xhigh');
+
+      const pub1 = await getPublicBridgeState(caller);
+      expect(pub1.primaryEngine.model).toBe('gemini-4-neon-xhigh');
+      expect((pub1.devices[0]?.agents[0]?.models ?? []).map((m) => m.id)).toContain('gemini-4-neon-xhigh');
+
+      // 1) L1 understand -> claim -> agentSubmitUnderstanding auto-sync
+      const uJob = await dispatchTaskUnderstandToDevice(caller, { taskId: '33333333-3333-4333-8333-333333333333', revision: 1 });
+      expect(uJob.job.kind).toBe('task_understand');
+      expect(uJob.job.model).toBe('gemini-4-neon-xhigh');
+      expect(activeJobForUnderstand([uJob.job], '33333333-3333-4333-8333-333333333333')?.id).toBe(uJob.job.id);
+
+      const uClaimed = await claimNextJobForDevice(auth);
+      expect(uClaimed?.job.id).toBe(uJob.job.id);
+      await reportBridgeProgress(auth, { jobId: uJob.job.id, conversationId: 'conv-l1-l2-001', deliveryMode: 'mcp_async' });
+      const revAfterClaim = mockBase.getTaskRow()!.revision;
+      await agentSubmitUnderstanding(caller, {
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: revAfterClaim,
+        title: 'L1+L2 接管梳理任务',
+        goal: '验证 Antigravity 理解回传',
+        known: ['主引擎已切至 gemini-4-neon-xhigh'],
+        deliverables: ['梳理结论'],
+        steps: [{ title: '拟稿', detail: '写出方案', kind: 'work', requiresConfirmation: true, pauseOnQuestion: false, needs: [], ask: '', output: '文档', outputName: '', outputPath: '' }],
+      });
+      const afterUnderstand = await getPublicBridgeState(caller);
+      expect(afterUnderstand.jobs.find((j) => j.id === uJob.job.id)?.status).toBe('done');
+
+      // 机主确认理解后产出一步未确认草稿，测试 L1 revise -> claim -> agentUpdateDraftItem auto-sync (reuses conv-l1-l2-001)
+      const afterUnderstandTask = mockBase.getTaskRow()!;
+      const adopted = { ...upgradeState(afterUnderstandTask.state), playbookId: SOP_ID, sopDirty: false, sopSource: 'own' as const };
+      const confirmedTask = applyAction(applyAction(adopted, { type: 'start' }), { type: 'tick' });
+      const claimedStep = applyAction(confirmedTask, { type: 'claim', target: confirmedTask.steps[0]!.id });
+      const draftedTask = applyAction(claimedStep, {
+        type: 'output',
+        payload: {
+          stepId: claimedStep.steps[0]!.id,
+          title: '草稿输出',
+          summary: '初版',
+          content: '原正文',
+          items: [{ title: '朋友圈首条', body: '原正文' }],
+          questions: [],
+        },
+      });
+      await baseDb.rpc('apply_workbench_task', {
+        p_id: '33333333-3333-4333-8333-333333333333',
+        p_revision: afterUnderstandTask.revision,
+        p_state: draftedTask as never,
+        p_action: 'output',
+        p_results: [] as never,
+      });
+      const revStepId = draftedTask.steps[0]!.id;
+      const revItemId = draftedTask.outputs[0]!.items[0]!.id;
+
+      const rJob = await dispatchTaskReviseToDevice(caller, {
+        taskId: '33333333-3333-4333-8333-333333333333',
+        stepId: revStepId,
+        itemIndex: 0,
+        instruction: '改得更口语一点',
+      });
+      expect(rJob.job.resumeConversationId).toBe('conv-l1-l2-001');
+      expect(activeJobForRevise([rJob.job], '33333333-3333-4333-8333-333333333333', revStepId, 0)?.id).toBe(rJob.job.id);
+      const rClaimed = await claimNextJobForDevice(auth);
+      expect(rClaimed?.job.id).toBe(rJob.job.id);
+      await agentUpdateDraftItem(caller, {
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: mockBase.getTaskRow()!.revision,
+        stepId: revStepId,
+        itemId: revItemId,
+        body: '改好的口语版正文',
+      });
+      expect((await getPublicBridgeState(caller)).jobs.find((j) => j.id === rJob.job.id)?.status).toBe('done');
+
+      // 3) L2 board chat_turn -> claim -> post_workbench_reply -> 1:1 session binding reused on turn 2
+      const c1 = await dispatchChatTurnToDevice(caller, {
+        surface: 'tasks',
+        scope: 'tasks',
+        message: '帮我把这几件事排个优先级',
+        sessionTitle: '排期整理',
+      });
+      expect(c1.job.kind).toBe('chat_turn');
+      expect(c1.job.model).toBe('gemini-4-neon-xhigh');
+      expect(activeJobForChat([c1.job], 'tasks', c1.sessionId)?.id).toBe(c1.job.id);
+      const c1Claim = await claimNextJobForDevice(auth);
+      expect(c1Claim?.job.id).toBe(c1.job.id);
+      await reportBridgeProgress(auth, { jobId: c1.job.id, conversationId: 'conv-board-888', deliveryMode: 'mcp_async' });
+      const posted = await postWorkbenchReply(caller, {
+        jobId: c1.job.id,
+        reply: '先做核心转化页，再推进其它任务。',
+        kind: 'opinion',
+        suggestions: ['按这个调整排期'],
+        layout: [],
+        taskPlan: { create: ['补充上线检查清单'], remove: [] },
+        kbCategories: [],
+      });
+      expect(posted.conversationId).toBe('conv-board-888');
+      const kbAfterReply = (await (baseDb.from('workbench_settings') as { select: (c: string) => { maybeSingle: () => Promise<{ data: { kb: Record<string, unknown> } }> } }).select('kb').maybeSingle()).data.kb;
+      const sessions = ((kbAfterReply?.['chatSessions'] ?? []) as { id: string; scope: string; conversationId?: string }[]);
+      expect(latestConversationForScope([], sessions, 'tasks', c1.sessionId, reg.device.id)).toBe('conv-board-888');
+
+      // Turn 2 in same sessionId resumes conv-board-888
+      const c2 = await dispatchChatTurnToDevice(caller, {
+        surface: 'tasks',
+        scope: 'tasks',
+        sessionId: c1.sessionId,
+        message: '顺便再加一项录屏验证',
+      });
+      expect(c2.job.resumeConversationId).toBe('conv-board-888');
+
+      // 4) Stale mcp_async timeout auto-release after 10 minutes
+      const c2Claim = await claimNextJobForDevice(auth);
+      expect(c2Claim?.job.id).toBe(c2.job.id);
+      const futureMs = Date.now() + BRIDGE_MCP_ASYNC_TIMEOUT_MS + 1000;
+      expect(isBridgeJobStale({ status: 'running', deliveryMode: 'mcp_async', startedAt: new Date().toISOString(), createdAt: '' }, futureMs)).toBe(true);
+      const afterTimeout = await getPublicBridgeState(caller, futureMs);
+      const timedOutJob = afterTimeout.jobs.find((j) => j.id === c2.job.id);
+      expect(timedOutJob?.status).toBe('failed');
+      expect(timedOutJob?.error).toContain('超时');
     } finally {
       if (prevAuth === undefined) delete process.env['AUTH_MODE'];
       else process.env['AUTH_MODE'] = prevAuth;

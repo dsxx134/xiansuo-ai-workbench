@@ -1,14 +1,15 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
 import { KnowledgeChat } from "@/components/workbench/KnowledgeChat";
 import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { Brain, FolderOpen, FolderTree, Library } from "lucide-react";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { Brain, FolderOpen, FolderTree, Library, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { KnowledgeTree } from "@/components/workbench/KnowledgeBase";
+import { KnowledgeTree, WorkspaceCard } from "@/components/workbench/KnowledgeBase";
+import { KnowledgeBackupCard } from "@/components/workbench/KnowledgeBackupCard";
 import { MemoryVault } from "@/components/workbench/MemoryVault";
 import { PageHeader } from "@/components/workbench/bits";
 import { MaterialTools } from "@/components/workbench/PageTools";
@@ -16,10 +17,11 @@ import { PREVIEW_MEMORIES } from "@/lib/mock/memory-preview";
 import { useWorkbench, type Material, type MaterialDraft } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/materials")({
-  validateSearch: (search: Record<string, unknown>): { tab?: "memory" | "files"; sop?: string } => {
-    const out: { tab?: "memory" | "files"; sop?: string } = {};
+  validateSearch: (search: Record<string, unknown>): { tab?: "memory" | "files"; sop?: string; panel?: "folders" | "backup" } => {
+    const out: { tab?: "memory" | "files"; sop?: string; panel?: "folders" | "backup" } = {};
     if (search["tab"] === "memory" || search["tab"] === "files") out.tab = search["tab"];
     if (typeof search["sop"] === "string" && search["sop"]) out.sop = search["sop"];
+    if (search["panel"] === "folders" || search["panel"] === "backup") out.panel = search["panel"];
     return out;
   },
   head: () => ({
@@ -50,8 +52,19 @@ function MaterialsPage() {
     ? wb.memories.filter((m) => m.status === "pending").length
     : (livePending ?? PREVIEW_MEMORIES.filter((m) => m.status === "pending").length);
   const openConflicts = wb.userId ? wb.kb.conflicts.filter((c) => c.status === "open").length : 0;
-  const setTab = (tab: "files" | "memory") =>
-    void navigate({ to: "/materials", search: tab === "memory" ? { tab, ...(search.sop ? { sop: search.sop } : {}) } : { tab }, replace: true });
+  const setTab = (tab: "files" | "memory") => {
+    const next: { tab: "memory" | "files"; sop?: string; panel?: "folders" | "backup" } = { tab };
+    if (tab === "memory" && search.sop) next.sop = search.sop;
+    if (search.panel) next.panel = search.panel;
+    void navigate({ to: "/materials", search: next, replace: true });
+  };
+  const togglePanel = (target: "folders" | "backup") => {
+    const next: { tab?: "memory" | "files"; sop?: string; panel?: "folders" | "backup" } = {};
+    if (search.tab) next.tab = search.tab;
+    if (search.sop) next.sop = search.sop;
+    if (search.panel !== target) next.panel = target;
+    void navigate({ to: "/materials", search: next, replace: true });
+  };
   const edit = (m: Material) => { setDraft({ id: m.id, kind: m.kind === "client" ? "client" : "business", category: m.category, title: m.title, content: m.content, alias: m.alias, real_name: m.real_name, expectedUpdatedAt: m.updated_at }); window.scrollTo({ top: 0 }); };
 
   // 右侧对话栏：宽屏贴顶到底挂进 AppShell 第三列（可收起），窄屏从右边滑出。导航 + 内容 + 对话，最多三列。
@@ -60,8 +73,33 @@ function MaterialsPage() {
     <div className="mx-auto max-w-4xl min-w-0 px-3.5 pb-24 pt-4 sm:px-5 sm:pt-6 md:px-8">
       <MaterialTools materials={wb.materials} />
       <PageHeader icon={Library} title="知识库" hint="资料与偏好记忆统一沉淀在这里，AI 只依据你确认过的内容做事。">
-        {wb.userId && <Button asChild variant="outline" size="sm"><Link to="/settings"><FolderOpen className="size-4" />{wb.kb.roots.length ? `本地：${wb.kb.roots.slice(0, 2).join("、")}${wb.kb.roots.length > 2 ? ` 等 ${wb.kb.roots.length} 个` : ""}` : "连接本地文件夹"}</Link></Button>}
+        {wb.userId && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant={search.panel === "folders" ? "secondary" : "outline"}
+              size="sm"
+              onClick={() => togglePanel("folders")}
+              aria-expanded={search.panel === "folders"}
+            >
+              <FolderOpen className="size-4" />
+              {wb.kb.roots.length ? `本地文件夹（${wb.kb.roots.length}）` : "本地文件夹"}
+            </Button>
+            <Button
+              type="button"
+              variant={search.panel === "backup" ? "secondary" : "outline"}
+              size="sm"
+              onClick={() => togglePanel("backup")}
+              aria-expanded={search.panel === "backup"}
+            >
+              <ShieldCheck className="size-4" />
+              备份与同步
+            </Button>
+          </div>
+        )}
       </PageHeader>
+      {wb.userId && search.panel === "folders" && <div className="mt-4"><WorkspaceCard /></div>}
+      {wb.userId && search.panel === "backup" && <div className="mt-4"><KnowledgeBackupCard /></div>}
       <TuningCard target="knowledge" />
 
       <div className="mt-5 inline-flex max-w-full flex-wrap rounded-2xl border border-border bg-muted/60 p-1 text-sm" role="tablist" aria-label="知识库板块">

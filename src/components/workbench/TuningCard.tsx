@@ -10,6 +10,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { aiStream } from '@/lib/ai-stream';
 import { getSavedSkillsFn } from '@/lib/skills.functions';
 import { applyTuning, getRemarkThread, retargetTuning } from '@/lib/tuning.functions';
+import { memoryExemplar, memorySignal } from '@/lib/memory-preferences';
 import { KIND_LABEL } from '@/lib/remark-graph';
 import { TARGET_LABEL, TARGET_PAGE, TUNE_TARGETS, isNewSkillRef, isNewSopRef, isStale, makeNewSkillRef, makeNewSopRef, newSkillNameFromRef, newSopNameFromRef, tuneStage, tuneTarget, tuningInbox, tuningOfTask, usesByTask, type TuneTarget } from '@/lib/tuning';
 import { adoptMemoryToSop, settleMemory } from '@/lib/workbench.functions';
@@ -60,10 +61,13 @@ export function TuningCard({ taskId, target, taskLabel, compact = false }: { tas
       {open.length > 0 && <ul className="mt-2 divide-y divide-border/70">{open.map((m) => <TuneRow key={m.id} m={m} skills={skills.data ?? []} showTask={!taskId} compact={compact} {...(!taskId && target ? { lockedTarget: target } : {})} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />)}</ul>}
       {settled.length > 0 && (
         <ul className="mt-2 space-y-1.5 border-t border-border/70 pt-3 text-xs text-muted-foreground" data-testid="tuning-settled">
-          {settled.map((m) => { const t = tuneTarget(m.target); return (
+          {settled.map((m) => { const t = tuneTarget(m.target); const sig = memorySignal(m.evidence); return (
             <li key={m.id} className="flex items-start gap-1.5">
               <Check className="mt-0.5 size-3 shrink-0 text-success" />
-              <span className="min-w-0 flex-1 leading-relaxed"><span className="text-foreground/80">{wb.mask(m.rule)}</span> · {TARGET_LABEL[t]} · {tuneStage(m.status)}<UsedIn m={m} /></span>
+              <span className="min-w-0 flex-1 leading-relaxed">
+                {sig === 'positive' && <span className="mr-1.5 inline-block rounded-full bg-success/15 px-1.5 py-0.5 text-[10px] font-medium text-success" data-testid="tuning-positive-badge">正向保留</span>}
+                <span className="text-foreground/80">{wb.mask(m.rule)}</span> · {TARGET_LABEL[t]} · {tuneStage(m.status)}<UsedIn m={m} />
+              </span>
               {t !== 'preference' && m.status === 'confirmed' && <GoLink target={t} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />}
             </li>
           ); })}
@@ -185,13 +189,29 @@ function TuneRow({ m, skills, showTask, compact, lockedTarget, fromTask }: { m: 
         : APPLY_LABEL[target];
   const sel = 'h-8 max-w-full sm:max-w-44 rounded-lg border-transparent bg-muted px-2 py-1 text-xs text-foreground outline-none transition-colors hover:border-input focus:border-input focus:bg-background';
 
+  const sig = memorySignal(m.evidence);
+  const exemplar = sig === 'positive' ? memoryExemplar(m.evidence) : null;
   const hasSaid = Boolean(m.said && m.said !== m.rule);
   const hasOrigin = hasSaid || Boolean(m.rationale) || Boolean(m.remark_id);
   const originNoun = hasSaid && m.rationale ? '原话与依据' : hasSaid ? '原话' : m.rationale ? '依据' : '前后经过';
 
   return (
     <li className="py-4 first:pt-3 last:pb-1" data-testid="tuning-item">
+      <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+        {sig === 'positive' && (
+          <span className="inline-block rounded-full bg-success/15 px-2 py-0.5 text-[11px] font-medium text-success" data-testid="tuning-positive-badge">
+            正向保留
+          </span>
+        )}
+        {exemplar?.ref && <span className="text-[11px] text-muted-foreground">关联标杆样张</span>}
+      </div>
       <Textarea aria-label="这一条的内容" rows={3} value={rule} maxLength={600} disabled={!!busy} onChange={(e) => setRule(e.target.value)} className="min-h-[4.5rem] resize-y rounded-xl border border-border/60 bg-background/80 px-3 py-2 text-sm leading-relaxed shadow-none transition-colors hover:border-input focus-visible:border-input focus-visible:bg-background focus-visible:ring-1" />
+      {exemplar?.snippet && (
+        <div className="mt-2 rounded-xl border border-success/25 bg-success/5 px-3 py-2 text-xs leading-relaxed text-muted-foreground" data-testid="tuning-exemplar-snippet">
+          <span className="mr-1.5 font-medium text-foreground/80">标杆样张片段：</span>
+          <span className="whitespace-pre-wrap">{wb.mask(exemplar.snippet)}</span>
+        </div>
+      )}
       {(hasOrigin || task || (target !== 'preference' && fromTask)) && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs text-muted-foreground">
           {hasOrigin && (
