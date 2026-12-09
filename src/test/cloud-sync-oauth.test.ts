@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isSyncRedirectUri, workspaceBundleSchema } from '@/lib/workspace-bundle';
 import {
@@ -238,5 +239,91 @@ describe('本地版 <-> 云端 OAuth 同步权限隔离与 Push/Pull 闭环', ()
 
     const afterDisconnect = await disconnectLocalCloudSync(filePath);
     expect(afterDisconnect.connected).toBe(false);
+  });
+
+  it('大数据量推送自动按批 gzip 压缩传输，并在隧道偶发 502 时自动重试恢复', async () => {
+    process.env['AUTH_MODE'] = 'local';
+    let origin = '';
+    let postCount = 0;
+    let gzipCount = 0;
+    let injected502 = false;
+    const receivedMaterials: string[] = [];
+
+    const srv = createServer(async (req, res) => {
+      const u = new URL(req.url || '/', origin);
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const buf = Buffer.concat(chunks);
+
+      if (u.pathname === '/api/sync/bundle' && req.method === 'POST') {
+        postCount += 1;
+        if (!injected502) {
+          injected502 = true;
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'bad gateway' }));
+          return;
+        }
+        const isGzip = (req.headers['content-encoding'] ?? '').toString().includes('gzip');
+        if (isGzip) gzipCount += 1;
+        const raw = isGzip ? gunzipSync(buf).toString('utf8') : buf.toString('utf8');
+        const parsed = JSON.parse(raw) as { dryRun: boolean; bundle: { materials: { title: string }[] } };
+        const count = parsed.bundle.materials.length;
+        if (!parsed.dryRun) {
+          receivedMaterials.push(...parsed.bundle.materials.map((m) => m.title));
+        }
+        const stats = {
+          materials: { added: count, skipped: 0, renamed: 0 },
+          foldersAdded: 0,
+          playbooks: { added: 0, skipped: 0, renamed: 0 },
+          skills: { added: 0, skipped: 0, renamed: 0 },
+          memories: { added: 0, skipped: 0, renamed: 0 },
+          tasks: { added: 0, skipped: 0, renamed: 0 },
+          results: { added: 0, skipped: 0, renamed: 0 },
+          conflicts: { added: 0, skipped: 0, renamed: 0 },
+          totalAdded: count,
+          totalSkipped: 0,
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(parsed.dryRun ? { preview: stats } : { applied: stats }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    servers.push(srv);
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('bad addr');
+    origin = `http://127.0.0.1:${addr.port}`;
+
+    const dir = makeTempDir('xiansuo-chunk-');
+    const filePath = join(dir, 'cloud-sync.json');
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        cloudUrl: origin,
+        accessToken: 'sync-tok',
+        refreshToken: 'sync-rt',
+        expiresAt: Date.now() + 3600_000,
+      }),
+    );
+
+    const { caller, materials } = createMinimalCaller();
+    materials.push(
+      { id: 'm1', kind: 'knowledge', title: '大资料一', category: '知识库', content: '一'.repeat(2500), source: '', path: '', alias: '', real_name: '' },
+      { id: 'm2', kind: 'knowledge', title: '大资料二', category: '知识库', content: '二'.repeat(2500), source: '', path: '', alias: '', real_name: '' },
+      { id: 'm3', kind: 'knowledge', title: '大资料三', category: '知识库', content: '三'.repeat(2500), source: '', path: '', alias: '', real_name: '' },
+    );
+
+    const preview = await previewCloudSyncPush(caller, { filePath, chunkBytes: 8000, retryDelaysMs: [10, 10] });
+    expect(preview.materials.added).toBe(3);
+    expect(injected502).toBe(true);
+    expect(gzipCount).toBeGreaterThanOrEqual(2);
+    expect(postCount).toBeGreaterThanOrEqual(4); // 至少 3 批 + 1 次 502 重试
+
+    const applied = await runCloudSyncPush(caller, { filePath, chunkBytes: 8000, retryDelaysMs: [10, 10] });
+    expect(applied.materials.added).toBe(3);
+    expect(receivedMaterials).toEqual(['大资料一', '大资料二', '大资料三']);
   });
 });
