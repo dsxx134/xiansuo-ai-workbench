@@ -42,10 +42,31 @@ import updateKnowledgeFile from './tools/update-knowledge-file';
 
 // 构建时写入的项目编号；运行时的地址可能是代理，不能当签发方。
 const projectRef = import.meta.env['VITE_SUPABASE_PROJECT_ID'] ?? 'project-ref-unset';
+
+// 生产自托管在 Cloudflare 隧道后运行时，jwksUri 优先走本机回环端口直连自身 /oauth/jwks，
+// 避免绕公网自回环触发 5 秒超时报 503 authorization server unreachable。
+export function resolveWechatJwksUri(
+  env: Record<string, string | undefined> | undefined,
+  publicOrigin: string,
+): string {
+  const explicit = env?.['OAUTH_JWKS_URI']?.trim();
+  if (explicit) return explicit;
+  const port = (env?.['NITRO_PORT'] || env?.['PORT'] || '').trim();
+  if (/^\d{2,5}$/.test(port)) return `http://127.0.0.1:${port}/oauth/jwks`;
+  return `${publicOrigin || 'https://public-url-unset.invalid'}/oauth/jwks`;
+}
+
+const runtimeEnv = typeof process !== 'undefined' ? process.env : undefined;
 const guard =
   CLIENT_AUTH_MODE === 'local' ? undefined
-  : CLIENT_AUTH_MODE === 'wechat' ? auth.oauth.issuer({ issuer: PUBLIC_ORIGIN || 'https://public-url-unset.invalid', resource: `${PUBLIC_ORIGIN || 'https://public-url-unset.invalid'}${MCP_PATH}`, jwksUri: `${PUBLIC_ORIGIN || 'https://public-url-unset.invalid'}/oauth/jwks`, algorithms: ['ES256'] })
-  : auth.oauth.issuer({ issuer: `https://${projectRef}.supabase.co/auth/v1`, acceptedAudiences: 'authenticated' });
+  : CLIENT_AUTH_MODE === 'wechat'
+    ? auth.oauth.issuer({
+        issuer: PUBLIC_ORIGIN || 'https://public-url-unset.invalid',
+        resource: `${PUBLIC_ORIGIN || 'https://public-url-unset.invalid'}${MCP_PATH}`,
+        jwksUri: resolveWechatJwksUri(runtimeEnv, PUBLIC_ORIGIN),
+        algorithms: ['ES256'],
+      })
+    : auth.oauth.issuer({ issuer: `https://${projectRef}.supabase.co/auth/v1`, acceptedAudiences: 'authenticated' });
 
 export default defineMcp({
   name: 'ai-workbench-studio',

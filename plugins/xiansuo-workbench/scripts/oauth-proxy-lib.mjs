@@ -523,11 +523,20 @@ export class McpOAuthProxyClient {
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
     if (this.protocolVersion) headers['mcp-protocol-version'] = this.protocolVersion;
 
-    const res = await this.fetchImpl(this.serverUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(msg),
-    });
+    let res;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      res = await this.fetchImpl(this.serverUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(msg),
+      });
+      if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        await res.text().catch(() => '');
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      break;
+    }
     const sid = res.headers.get('mcp-session-id');
     if (sid) this.sessionId = sid;
     return res;

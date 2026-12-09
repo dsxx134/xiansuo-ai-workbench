@@ -36,6 +36,7 @@ async function startMockOAuthMcpServer() {
   let validRefresh = '';
   let tokenSeq = 1;
   let refreshRevoked = false;
+  let failNext503 = false;
   const issuedCodes = new Map<string, { clientId: string; redirectUri: string; challenge: string }>();
   let origin = '';
 
@@ -118,6 +119,12 @@ async function startMockOAuthMcpServer() {
       }
     }
     if (url.pathname === '/mcp' && req.method === 'POST') {
+      if (failNext503) {
+        failNext503 = false;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'authorization server unreachable' }));
+        return;
+      }
       const auth = req.headers.authorization || '';
       if (!validAccess || auth !== `Bearer ${validAccess}`) {
         res.writeHead(401, {
@@ -160,6 +167,9 @@ async function startMockOAuthMcpServer() {
     revokeAll: () => {
       validAccess = 'revoked';
       refreshRevoked = true;
+    },
+    injectOne503: () => {
+      failNext503 = true;
     },
   };
 }
@@ -237,6 +247,11 @@ describe('MCP OAuth 自动跳转登录代理', () => {
     const r5 = await client.sendJsonRpc({ jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} });
     expect(openedUrls).toHaveLength(3);
     expect((r5[0] as { id?: number })?.id).toBe(5);
+
+    // 6. 服务端偶发瞬态 503 时自动退避重试一次并无缝成功
+    srv.injectOne503();
+    const r6 = await client.sendJsonRpc({ jsonrpc: '2.0', id: 6, method: 'tools/list', params: {} });
+    expect((r6[0] as { id?: number })?.id).toBe(6);
   });
 
   it('install-agy-plugin.mjs --mcp-url 自动写入代理配置（默认标准 lazy 避免 eager 过滤），且不破坏其他 MCP 项', () => {
