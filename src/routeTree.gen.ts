@@ -46,6 +46,7 @@ import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
 import { Route as ApiPublicTelemetryRouteImport } from './routes/api/public/telemetry'
 import { Route as ApiSyncBundleRouteImport } from './routes/api/sync/bundle'
 import { Route as ApiSyncOauthCallbackRouteImport } from './routes/api/sync/oauth-callback'
+import { Route as ApiSyncWatermarkRouteImport } from './routes/api/sync/watermark'
 import { Route as PlaybooksIdVersionsRouteImport } from './routes/playbooks_.$id.versions'
 import { Route as TasksIdIndexRouteImport } from './routes/tasks/$id/index'
 import { Route as TasksIdConfirmRouteImport } from './routes/tasks/$id/confirm'
@@ -237,6 +238,11 @@ const ApiSyncOauthCallbackRoute = ApiSyncOauthCallbackRouteImport.update({
   path: '/api/sync/oauth-callback',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSyncWatermarkRoute = ApiSyncWatermarkRouteImport.update({
+  id: '/api/sync/watermark',
+  path: '/api/sync/watermark',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const PlaybooksIdVersionsRoute = PlaybooksIdVersionsRouteImport.update({
   id: '/playbooks_/$id/versions',
   path: '/playbooks/$id/versions',
@@ -291,6 +297,7 @@ export interface FileRoutesByFullPath {
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
   '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
+  '/api/sync/watermark': typeof ApiSyncWatermarkRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
@@ -333,6 +340,7 @@ export interface FileRoutesByTo {
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
   '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
+  '/api/sync/watermark': typeof ApiSyncWatermarkRoute
   '/playbooks/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id': typeof TasksIdIndexRoute
@@ -376,6 +384,7 @@ export interface FileRoutesById {
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
   '/api/sync/oauth-callback': typeof ApiSyncOauthCallbackRoute
+  '/api/sync/watermark': typeof ApiSyncWatermarkRoute
   '/playbooks_/$id/versions': typeof PlaybooksIdVersionsRoute
   '/tasks/$id/confirm': typeof TasksIdConfirmRoute
   '/tasks/$id/': typeof TasksIdIndexRoute
@@ -420,6 +429,7 @@ export interface FileRouteTypes {
     | '/api/public/telemetry'
     | '/api/sync/bundle'
     | '/api/sync/oauth-callback'
+    | '/api/sync/watermark'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
@@ -462,6 +472,7 @@ export interface FileRouteTypes {
     | '/api/public/telemetry'
     | '/api/sync/bundle'
     | '/api/sync/oauth-callback'
+    | '/api/sync/watermark'
     | '/playbooks/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id'
@@ -504,6 +515,7 @@ export interface FileRouteTypes {
     | '/api/public/telemetry'
     | '/api/sync/bundle'
     | '/api/sync/oauth-callback'
+    | '/api/sync/watermark'
     | '/playbooks_/$id/versions'
     | '/tasks/$id/confirm'
     | '/tasks/$id/'
@@ -547,6 +559,7 @@ export interface RootRouteChildren {
   ApiPublicTelemetryRoute: typeof ApiPublicTelemetryRoute
   ApiSyncBundleRoute: typeof ApiSyncBundleRoute
   ApiSyncOauthCallbackRoute: typeof ApiSyncOauthCallbackRoute
+  ApiSyncWatermarkRoute: typeof ApiSyncWatermarkRoute
   PlaybooksIdVersionsRoute: typeof PlaybooksIdVersionsRoute
   TasksIdConfirmRoute: typeof TasksIdConfirmRoute
   TasksIdIndexRoute: typeof TasksIdIndexRoute
@@ -813,6 +826,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSyncOauthCallbackRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/sync/watermark': {
+      id: '/api/sync/watermark'
+      path: '/api/sync/watermark'
+      fullPath: '/api/sync/watermark'
+      preLoaderRoute: typeof ApiSyncWatermarkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/playbooks_/$id/versions': {
       id: '/playbooks_/$id/versions'
       path: '/playbooks/$id/versions'
@@ -877,6 +897,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPublicTelemetryRoute: ApiPublicTelemetryRoute,
   ApiSyncBundleRoute: ApiSyncBundleRoute,
   ApiSyncOauthCallbackRoute: ApiSyncOauthCallbackRoute,
+  ApiSyncWatermarkRoute: ApiSyncWatermarkRoute,
   PlaybooksIdVersionsRoute: PlaybooksIdVersionsRoute,
   TasksIdConfirmRoute: TasksIdConfirmRoute,
   TasksIdIndexRoute: TasksIdIndexRoute,

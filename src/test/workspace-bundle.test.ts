@@ -258,12 +258,12 @@ describe('全工作台快照包（.xiansuo.zip）编解码与幂等合并', () =
       conflicts: [],
     });
 
-    expect(plan.preview.materials).toEqual({ added: 1, skipped: 0, renamed: 1 });
+    expect(plan.preview.materials).toEqual({ added: 1, updated: 0, deleted: 0, skipped: 0, renamed: 1 });
     expect(plan.materialsToInsert[0]?.title).toContain('恢复');
-    expect(plan.preview.playbooks).toEqual({ added: 1, skipped: 0, renamed: 1 });
+    expect(plan.preview.playbooks).toEqual({ added: 1, updated: 0, deleted: 0, skipped: 0, renamed: 1 });
     expect(plan.playbooksToInsert[0]?.title).toContain('同步副本');
-    expect(plan.preview.skills).toEqual({ added: 1, skipped: 0, renamed: 1 });
-    expect(plan.preview.memories).toEqual({ added: 0, skipped: 1, renamed: 0 });
+    expect(plan.preview.skills).toEqual({ added: 1, updated: 0, deleted: 0, skipped: 0, renamed: 1 });
+    expect(plan.preview.memories).toEqual({ added: 0, updated: 0, deleted: 0, skipped: 1, renamed: 0 });
     expect(plan.preview.foldersAdded).toBe(1);
   });
 

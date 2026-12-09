@@ -80,27 +80,10 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
   };
 });
 
-// 轻量工作台水位戳：跨标签页或外部 Agent 改库后，前端仅凭摘要变化即可决定是否刷新。
+// 轻量工作台水位戳：跨标签页、跨设备同步或外部 Agent 改库后，仅凭摘要变化即可决定是否刷新。
 export const getWorkspaceWatermark = createServerFn({ method: 'GET' }).middleware([requireUser]).handler(async ({ context }) => {
-  const db = context.supabase;
-  const [tasks, mats, pbs, res, mems, st] = await Promise.all([
-    db.from('workbench_tasks').select('updated_at,revision', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
-    db.from('workbench_materials').select('updated_at', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
-    db.from('workbench_playbooks').select('revision,current_version', { count: 'exact' }).order('created_at', { ascending: false }).limit(50),
-    db.from('workbench_results').select('created_at', { count: 'exact' }).order('created_at', { ascending: false }).limit(1),
-    db.from('workbench_memories').select('updated_at', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
-    db.from('workbench_settings').select('updated_at').maybeSingle(),
-  ]);
-  for (const r of [tasks, mats, pbs, res, mems, st]) if (r.error) throw new Error(r.error.message);
-  const pbSig = (pbs.data ?? []).map((p) => `${p.revision}:${p.current_version}`).join(',');
-  const watermark = [
-    `${tasks.count ?? 0}:${tasks.data?.[0]?.updated_at ?? ''}:${tasks.data?.[0]?.revision ?? 0}`,
-    `${mats.count ?? 0}:${mats.data?.[0]?.updated_at ?? ''}`,
-    `${pbs.count ?? 0}:${pbSig}`,
-    `${res.count ?? 0}:${res.data?.[0]?.created_at ?? ''}`,
-    `${mems.count ?? 0}:${mems.data?.[0]?.updated_at ?? ''}`,
-    st.data?.updated_at ?? '',
-  ].join('|');
+  const { computeWorkspaceWatermark } = await import('./workspace-bundle.server');
+  const watermark = await computeWorkspaceWatermark(context.supabase);
   return { watermark };
 });
 
@@ -235,7 +218,8 @@ export const saveMaterial = createServerFn({ method: 'POST' }).middleware([requi
   return r.data as unknown as MaterialRow;
 });
 export const deleteMaterial = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).eq('id', data.id).is('deleted_at' as never, null);
+  const now = new Date().toISOString();
+  const r = await context.supabase.from('workbench_materials').update({ deleted_at: now, updated_at: now } as never).eq('id', data.id).is('deleted_at' as never, null);
   if (r.error) throw new Error('移入回收站失败，请重试');
   await syncMirrorSafe(context.supabase, context.userId);
   return { ok: true };
@@ -370,7 +354,8 @@ export const setWorkspaceName = createServerFn({ method: 'POST' }).middleware([r
 // 手动微调一份文件的分类：有待确认的方案时改方案，否则直接改已固化的分类。
 export const moveKnowledge = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid(), category: z.string().max(130), proposal: z.boolean() }).parse(d)).handler(async ({ data, context }) => {
   const category = cleanCategory(data.category) || UNSORTED;
-  const r = await context.supabase.from('workbench_materials').update(data.proposal ? { proposed_category: category } : { category }).eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null);
+  const now = new Date().toISOString();
+  const r = await context.supabase.from('workbench_materials').update(data.proposal ? { proposed_category: category, updated_at: now } : { category, updated_at: now }).eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null);
   if (r.error) throw new Error('没有改成功，请重试');
   await syncMirrorSafe(context.supabase, context.userId);
   return { ok: true };
@@ -378,6 +363,7 @@ export const moveKnowledge = createServerFn({ method: 'POST' }).middleware([requ
 // 固化（或放弃）AI 提出的分类方案。
 export const settleKnowledge = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ accept: z.boolean() }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
+  const now = new Date().toISOString();
   const ms = await db.from('workbench_materials').select('id,proposed_category').eq('kind', 'knowledge').is('deleted_at' as never, null).not('proposed_category', 'is', null).limit(MAX_MATERIAL_ROWS);
   if (ms.error) throw new Error('读取方案失败，请重试');
   if (data.accept) {
@@ -385,11 +371,11 @@ export const settleKnowledge = createServerFn({ method: 'POST' }).middleware([re
     const groups = new Map<string, string[]>();
     for (const m of ms.data) { const c = cleanCategory(m.proposed_category ?? '') || UNSORTED; groups.set(c, [...(groups.get(c) ?? []), m.id]); }
     for (const [category, ids] of groups) {
-      const r = await db.from('workbench_materials').update({ category, proposed_category: null }).in('id', ids);
+      const r = await db.from('workbench_materials').update({ category, proposed_category: null, updated_at: now }).in('id', ids);
       if (r.error) throw new Error('固化没有完成，请再点一次');
     }
   } else if (ms.data.length) {
-    const r = await db.from('workbench_materials').update({ proposed_category: null }).in('id', ms.data.map((m) => m.id));
+    const r = await db.from('workbench_materials').update({ proposed_category: null, updated_at: now }).in('id', ms.data.map((m) => m.id));
     if (r.error) throw new Error('没有放弃成功，请重试');
   }
   const st = await db.from('workbench_settings').select('kb').maybeSingle();
@@ -451,23 +437,26 @@ async function reorganize(db: Db, userId: string, changes: LayoutChange[], reaso
       metaChanged = true;
     }
   }
+  const now = new Date().toISOString();
   for (const g of groups.values()) {
-    const r = await db.from('workbench_tasks').update(g.value).in('id', g.ids);
+    const r = await db.from('workbench_tasks').update({ ...g.value, updated_at: now }).in('id', g.ids);
     if (r.error) throw new Error('有一部分没有改成功；可以在“还原”里回到改动前');
   }
   if (metaChanged) {
-    const nextMeta: Record<string, { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null }> = {};
+    const nextMeta: Record<string, { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null; updatedAt?: string | null }> = {};
     for (const t of after) {
       if (t.parentId || t.startAt || t.dueDate || t.workflowStatus) {
+        const prevUpdatedAt = kb.taskMeta[t.id]?.updatedAt ?? null;
         nextMeta[t.id] = {
           ...(t.parentId ? { parentId: t.parentId } : {}),
           ...(t.startAt ? { startAt: t.startAt } : {}),
           ...(t.dueDate ? { dueDate: t.dueDate } : {}),
           ...(t.workflowStatus ? { workflowStatus: t.workflowStatus } : {}),
+          updatedAt: ids.has(t.id) ? now : prevUpdatedAt,
         };
       }
     }
-    const r = await db.from('workbench_settings').upsert({ owner_id: userId, kb: json({ ...kb, taskMeta: nextMeta }), updated_at: new Date().toISOString() });
+    const r = await db.from('workbench_settings').upsert({ owner_id: userId, kb: json({ ...kb, taskMeta: nextMeta }), updated_at: now });
     if (r.error) throw new Error('日期、状态或母子关系没有存成功；可以在“还原”里回到改动前');
   }
   return { changed: ids.size };
@@ -521,8 +510,16 @@ export const clearChat = createServerFn({ method: 'POST' }).middleware([requireU
 // ── 删除：每个人只能删自己的；连带的数据在数据库里一次删完，要么全成功要么全不动。──
 // 删任务：过程记录和名下成果一起删；归档到知识库的产出文件默认保留，withFiles 时一起删。
 export const deleteTasks = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(200), withFiles: z.boolean().default(false) }).parse(d)).handler(async ({ data, context }) => {
+  const existing = await context.supabase.from('workbench_tasks').select('id,title').in('id', data.ids);
   const r = await context.supabase.rpc('delete_workbench_tasks', { p_ids: data.ids, p_with_files: data.withFiles });
   if (r.error) throw new Error('删除失败，什么都没有删，请重试');
+  const now = new Date().toISOString();
+  const { recordSyncTombstones } = await import('./workspace-bundle.server');
+  await recordSyncTombstones(
+    context.supabase,
+    context.userId,
+    (existing.data ?? []).map((t) => ({ kind: 'task', id: t.id, key: t.title, deletedAt: now })),
+  );
   return { count: r.data };
 });
 // 删单份成果：任务保留；这一步有多张卡时，任务里对应的那张卡同步去掉。
@@ -540,8 +537,15 @@ export const deleteResult = createServerFn({ method: 'POST' }).middleware([requi
 });
 // 删 SOP：各个版本一起删；用过它的任务保留（任务里存着当时的步骤）。
 export const deletePlaybook = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_playbooks').delete().eq('id', data.id).select('id');
+  const r = await context.supabase.from('workbench_playbooks').delete().eq('id', data.id).select('id,title');
   if (r.error || !r.data.length) throw new Error('删除失败，请重试');
+  const now = new Date().toISOString();
+  const { recordSyncTombstones } = await import('./workspace-bundle.server');
+  await recordSyncTombstones(
+    context.supabase,
+    context.userId,
+    r.data.map((p) => ({ kind: 'playbook', id: p.id, key: p.title, deletedAt: now })),
+  );
   return { ok: true };
 });
 export const restoreSystemDefaultSopFn = createServerFn({ method: 'POST' })
@@ -553,7 +557,8 @@ export const restoreSystemDefaultSopFn = createServerFn({ method: 'POST' })
   });
 // 批量移入回收站：只移入工作台回收站（可恢复），不碰电脑上的文件；引用它的成果保留。
 export const deleteMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', data.ids).is('deleted_at' as never, null).select('id');
+  const now = new Date().toISOString();
+  const r = await context.supabase.from('workbench_materials').update({ deleted_at: now, updated_at: now } as never).in('id', data.ids).is('deleted_at' as never, null).select('id');
   if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试');
   await syncMirrorSafe(context.supabase, context.userId);
   return { count: r.data.length };
@@ -566,7 +571,8 @@ export const deleteCategory = createServerFn({ method: 'POST' }).middleware([req
   const all = await db.from('workbench_materials').select('id,category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(MAX_MATERIAL_ROWS);
   if (all.error) throw new Error('删除失败，请重试');
   const ids = all.data.filter((m) => inside(m.category)).map((m) => m.id);
-  if (ids.length) { const r = await db.from('workbench_materials').update({ deleted_at: new Date().toISOString() } as never).in('id', ids).is('deleted_at' as never, null); if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试'); }
+  const now = new Date().toISOString();
+  if (ids.length) { const r = await db.from('workbench_materials').update({ deleted_at: now, updated_at: now } as never).in('id', ids).is('deleted_at' as never, null); if (r.error) throw new Error('移入回收站失败，什么都没有删，请重试'); }
   const st = await db.from('workbench_settings').select('kb').maybeSingle();
   const kb = kbShape.parse(st.data?.kb ?? {});
   if (kb.folders.some(inside)) { const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, folders: kb.folders.filter((f) => !inside(f)) }) }); if (r.error) throw new Error('文件已删除，但空分类没有去掉，请重试'); }
@@ -585,9 +591,10 @@ export const restoreMaterials = createServerFn({ method: 'POST' }).middleware([r
   if (active.error) throw new Error('检查已有文件失败，请重试');
   const activeRows = (active.data ?? []) as unknown as { path: string }[];
   const taken = new Set(activeRows.map((m) => m.path));
+  const now = new Date().toISOString();
   let count = 0;
   for (const m of trashedRows) {
-    const patch: Record<string, unknown> = { deleted_at: null };
+    const patch: Record<string, unknown> = { deleted_at: null, updated_at: now };
     if (m.path) {
       let target = m.path;
       if (taken.has(target)) { target = `恢复/${m.id.slice(0, 8)}/${m.path}`.slice(0, 500); patch['path'] = target; }
@@ -602,15 +609,31 @@ export const restoreMaterials = createServerFn({ method: 'POST' }).middleware([r
 });
 // 彻底删除回收站里的指定记录（不可恢复；保留电脑原文件与已生成的成果）。
 export const purgeMaterials = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(1).max(MAX_MATERIAL_ROWS) }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_materials').delete().in('id', data.ids).not('deleted_at' as never, 'is', null).select('id');
+  const r = await context.supabase.from('workbench_materials').delete().in('id', data.ids).not('deleted_at' as never, 'is', null).select('id,kind,title');
   if (r.error) throw new Error('彻底删除失败，请重试');
-  return { count: r.data.length };
+  const rows = (r.data ?? []) as unknown as { id: string; kind: string; title: string }[];
+  const now = new Date().toISOString();
+  const { recordSyncTombstones } = await import('./workspace-bundle.server');
+  await recordSyncTombstones(
+    context.supabase,
+    context.userId,
+    rows.map((m) => ({ kind: 'material', id: m.id, key: `${m.kind}:${m.title}`, deletedAt: now })),
+  );
+  return { count: rows.length };
 });
 // 清空回收站（不可恢复；仅清除当前账号已在回收站里的记录）。
 export const emptyTrash = createServerFn({ method: 'POST' }).middleware([requireUser]).handler(async ({ context }) => {
-  const r = await context.supabase.from('workbench_materials').delete().not('deleted_at' as never, 'is', null).select('id');
+  const r = await context.supabase.from('workbench_materials').delete().not('deleted_at' as never, 'is', null).select('id,kind,title');
   if (r.error) throw new Error('清空回收站失败，请重试');
-  return { count: r.data.length };
+  const rows = (r.data ?? []) as unknown as { id: string; kind: string; title: string }[];
+  const now = new Date().toISOString();
+  const { recordSyncTombstones } = await import('./workspace-bundle.server');
+  await recordSyncTombstones(
+    context.supabase,
+    context.userId,
+    rows.map((m) => ({ kind: 'material', id: m.id, key: `${m.kind}:${m.title}`, deletedAt: now })),
+  );
+  return { count: rows.length };
 });
 // 知识库新建一份文字文件（如果目标文件夹还不存在，一并记进文件夹列表）。
 export const createKnowledgeFile = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
@@ -938,7 +961,14 @@ export const adoptMemoryToSop = createServerFn({ method: 'POST' }).middleware([r
 });
 
 export const deleteMemory = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_memories').delete().eq('id', data.id).select('id');
+  const r = await context.supabase.from('workbench_memories').delete().eq('id', data.id).select('id,target,rule');
   if (r.error || !r.data.length) throw new Error('删除失败，请重试');
+  const now = new Date().toISOString();
+  const { recordSyncTombstones } = await import('./workspace-bundle.server');
+  await recordSyncTombstones(
+    context.supabase,
+    context.userId,
+    r.data.map((m) => ({ kind: 'memory', id: m.id, key: `${m.target}::${m.rule}`, deletedAt: now })),
+  );
   return { ok: true };
 });

@@ -4,6 +4,7 @@ import { sopViewPrefSchema, skillViewPrefSchema } from './board-filters';
 import { CHAT_SESSION_LIMIT, chatSessionSchema } from './chat-sessions';
 import { CONFLICT_LIMIT, conflictSchema } from './knowledge-conflict';
 import { DEFAULT_PRIMARY_ENGINE, bridgeStateSchema } from './device-bridge';
+import { SYNC_TOMBSTONE_LIMIT, syncTombstoneSchema } from './sync-tombstones';
 import { tasksViewPrefSchema, WORKFLOW_STATUSES } from './task-tree';
 
 export const viewPrefsSchema = z.object({
@@ -24,6 +25,7 @@ export const kbShape = z.object({
   conflicts: z.array(conflictSchema).max(CONFLICT_LIMIT).catch([]).default([]),
   conflictChecked: z.record(z.string().max(80), z.string().max(40)).catch({}).default({}),
   conflictMutedPairs: z.array(z.string().max(180)).max(200).catch([]).default([]),
+  syncTombstones: z.array(syncTombstoneSchema).max(SYNC_TOMBSTONE_LIMIT).catch([]).default([]),
   chatSessions: z.array(chatSessionSchema).max(CHAT_SESSION_LIMIT).catch([]).default([]),
   mirrorEnabled: z.boolean().catch(true).default(true),
   mirrorDir: z.string().max(400).catch('').default(''),
@@ -35,6 +37,7 @@ export const kbShape = z.object({
       startAt: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
       workflowStatus: z.enum(WORKFLOW_STATUSES).nullable().optional(),
+      updatedAt: z.string().max(40).nullable().optional(),
     }),
   ).catch({}).default({}),
   viewPrefs: viewPrefsSchema,
@@ -44,4 +47,4 @@ export const kbShape = z.object({
     tasks: z.string().uuid().optional(),
   }).catch({}).default({}),
   bridge: bridgeStateSchema.catch({ devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE }).default({ devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE }),
-}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null, taskMeta: {}, viewPrefs: {}, systemDefaultSops: {}, bridge: { devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE } });
+}).catch({ roots: [], folders: [], workspace: '', chat: [], fixedAt: null, skillDirs: [], dupOk: [], conflicts: [], conflictChecked: {}, conflictMutedPairs: [], syncTombstones: [], chatSessions: [], mirrorEnabled: true, mirrorDir: '', mirrorSyncedAt: null, taskMeta: {}, viewPrefs: {}, systemDefaultSops: {}, bridge: { devices: [], jobs: [], primaryEngine: DEFAULT_PRIMARY_ENGINE } });

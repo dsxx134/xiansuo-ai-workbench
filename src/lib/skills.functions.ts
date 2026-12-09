@@ -88,7 +88,16 @@ export const saveSkillFn = createServerFn({ method: 'POST' }).middleware([requir
 
 // 只删这条 Skill；引用它的 SOP 步骤不动，下次运行到时会暂停提醒。
 export const deleteSkillFn = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  const r = await context.supabase.from('workbench_skills').delete().eq('id', data.id).select('id');
+  const r = await context.supabase.from('workbench_skills').delete().eq('id', data.id).select('id,name');
   if (r.error) throw new Error('没有删除成功，请重试');
+  if (r.data?.length) {
+    const now = new Date().toISOString();
+    const { recordSyncTombstones } = await import('./workspace-bundle.server');
+    await recordSyncTombstones(
+      context.supabase,
+      context.userId,
+      r.data.map((s) => ({ kind: 'skill', id: s.id, key: s.name, deletedAt: now })),
+    );
+  }
   return { ok: true };
 });

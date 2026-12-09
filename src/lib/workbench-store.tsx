@@ -15,6 +15,7 @@ import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask,
 import { isDeviceExecutor, isPrimaryDeviceEngine, type PrimaryEngineConfig } from './device-bridge';
 import { dispatchChatTurnFn } from './bridge.functions';
 import { addKnowledgeFolder, adoptMemoryToSop, adoptSop, changeTaskLayout, clearChat, createKnowledgeFile, createTask, deleteCategory, deleteMaterial, deleteMaterials, deleteMemory, deletePlaybook, deleteResult, deleteTasks, emptyTrash, wipeMyData, getWorkspace, getWorkspaceWatermark, importMaterials, mutateTask, purgeMaterials, restoreMaterials, saveMaterial, saveMemory, saveResult, saveSettings, saveViewPrefs, settleMemory, suggestKnowledgePlacement } from './workbench.functions';
+import { notifyLocalWorkspaceWrite } from '@/hooks/use-cloud-auto-sync';
 import { createWorkspaceBroadcaster, isConflictError } from './workspace-sync';
 import { applyChanges, stageOf, turnOf, type Layout, type LayoutChange, type TaskViewPref, type WorkflowStatus } from './task-tree';
 import { type SkillViewPref, type SopViewPref } from './board-filters';
@@ -211,7 +212,10 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   }, [userId]);
   const idle = userId ? '已保存到云端' : GUEST;
 
-  const notifyPeers = () => broadcasterRef.current.notify();
+  const notifyPeers = () => {
+    broadcasterRef.current.notify();
+    notifyLocalWorkspaceWrite();
+  };
   const refresh = async () => {
     if (!userId) return;
     if (refreshingRef.current) return refreshingRef.current;

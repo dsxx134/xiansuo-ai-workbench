@@ -31,7 +31,7 @@ export const settleKnowledgeConflict = createServerFn({ method: 'POST' }).middle
     : data.verdict === 'reopen' && hit
       ? removeMutedPair(kb.conflictMutedPairs, conflictPairKey(hit))
       : kb.conflictMutedPairs;
-  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, conflicts, conflictMutedPairs }) });
+  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, conflicts, conflictMutedPairs }), updated_at: new Date().toISOString() });
   if (r.error) throw new Error('没有保存成功，请重试');
   return { ok: true };
 });
