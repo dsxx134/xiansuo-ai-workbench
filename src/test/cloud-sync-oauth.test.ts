@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isSyncRedirectUri, workspaceBundleSchema } from '@/lib/workspace-bundle';
+import { isSyncRedirectUri, parseManualCloudSyncCallback, workspaceBundleSchema } from '@/lib/workspace-bundle';
 import {
   completeLocalCloudSyncOAuth,
   disconnectLocalCloudSync,
@@ -87,6 +87,20 @@ describe('本地版 <-> 云端 OAuth 同步权限隔离与 Push/Pull 闭环', ()
     expect(isSyncRedirectUri('http://127.0.0.1:45678/api/sync/oauth-callback')).toBe(true);
     expect(isSyncRedirectUri('http://127.0.0.1:45678/callback')).toBe(false);
     expect(isSyncRedirectUri('https://evil.example.com/api/sync/oauth-callback')).toBe(false);
+  });
+
+  it('parseManualCloudSyncCallback 解析完整回跳链接与参数串，并拒绝取消或残缺输入', () => {
+    expect(
+      parseManualCloudSyncCallback(
+        'http://localhost:3300/api/sync/oauth-callback?state=st_abc&iss=https%3A%2F%2Fwork.xiansuoai.com&code=cd_123',
+      ),
+    ).toEqual({ code: 'cd_123', state: 'st_abc' });
+    expect(parseManualCloudSyncCallback('?code=cd_456&state=st_xyz')).toEqual({ code: 'cd_456', state: 'st_xyz' });
+    expect(parseManualCloudSyncCallback('code=cd_789&state=st_999')).toEqual({ code: 'cd_789', state: 'st_999' });
+    expect(() =>
+      parseManualCloudSyncCallback('http://localhost:3300/api/sync/oauth-callback?error=access_denied&state=st_1'),
+    ).toThrow(/取消/);
+    expect(() => parseManualCloudSyncCallback('https://work.xiansuoai.com/settings')).toThrow(/授权链接/);
   });
 
   it('完成 OAuth 授权 -> 推送预检与推送 -> 401 自动静默刷新 -> 拉取预检与拉取 -> 断开连接', async () => {

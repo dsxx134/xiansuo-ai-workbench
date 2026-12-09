@@ -6,6 +6,7 @@ import { requireUser } from './require-user';
 import {
   WORKSPACE_BUNDLE_MAX_BYTES,
   buildWorkspaceBundleZip,
+  parseManualCloudSyncCallback,
   parseWorkspaceBundleZip,
 } from './workspace-bundle';
 
@@ -93,6 +94,16 @@ export const startCloudSyncOAuthFn = createServerFn({ method: 'POST' })
     return startLocalCloudSyncOAuth(origin, {
       ...(data.cloudUrl ? { cloudUrlOverride: data.cloudUrl } : {}),
     });
+  });
+
+export const completeCloudSyncOAuthFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) => z.object({ callbackInput: z.string().trim().min(1).max(2000) }).parse(d))
+  .handler(async ({ data }) => {
+    await assertLocalLoopback();
+    const { code, state } = parseManualCloudSyncCallback(data.callbackInput);
+    const { completeLocalCloudSyncOAuth } = await import('./local-cloud-sync.server');
+    return completeLocalCloudSyncOAuth(code, state);
   });
 
 export const disconnectCloudSyncFn = createServerFn({ method: 'POST' })

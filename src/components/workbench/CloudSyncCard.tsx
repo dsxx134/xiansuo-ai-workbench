@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import type { WorkspaceImportPreview } from "@/lib/workspace-bundle";
 import {
+  completeCloudSyncOAuthFn,
   disconnectCloudSyncFn,
   exportWorkspaceBundleZipFn,
   getCloudSyncStatusFn,
@@ -83,6 +84,7 @@ export function CloudSyncCard() {
   const getSyncStatus = useServerFn(getCloudSyncStatusFn);
   const saveUrl = useServerFn(setCloudSyncUrlFn);
   const startOAuth = useServerFn(startCloudSyncOAuthFn);
+  const completeOAuth = useServerFn(completeCloudSyncOAuthFn);
   const disconnect = useServerFn(disconnectCloudSyncFn);
   const previewPush = useServerFn(previewCloudSyncPushFn);
   const runPush = useServerFn(runCloudSyncPushFn);
@@ -101,6 +103,8 @@ export function CloudSyncCard() {
   const [urlInput, setUrlInput] = useState("");
   const [busy, setBusy] = useState("");
   const [pending, setPending] = useState<PendingConfirm | null>(null);
+  const [showManual, setShowManual] = useState(false);
+  const [manualInput, setManualInput] = useState("");
 
   useEffect(() => {
     if (syncQ.data?.cloudUrl && !urlInput) setUrlInput(syncQ.data.cloudUrl);
@@ -166,10 +170,29 @@ export function CloudSyncCard() {
     try {
       const res = await startOAuth({ data: { cloudUrl: urlInput.trim() || undefined } });
       window.open(res.authUrl, "_blank", "noopener");
-      toast.info("已打开云端 OAuth 登录页，点「同意连接」后会自动回到本机");
+      setShowManual(true);
+      toast.info("已打开云端登录页，点「同意连接」后会自动回到本机；若被内置浏览器拦住，可复制授权链接粘贴到下方");
       void recordEv({ data: { event: "sync.oauth_start", ok: true } }).catch(() => undefined);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "发起云端授权失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleCompleteManualOAuth = async () => {
+    const raw = manualInput.trim();
+    if (!raw) return;
+    setBusy("oauth-manual");
+    try {
+      const res = await completeOAuth({ data: { callbackInput: raw } });
+      setManualInput("");
+      setShowManual(false);
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      toast.success(`已连上云端同步（${res.cloudUrl}），现在可以一键推送或拉取`);
+      void recordEv({ data: { event: "sync.oauth_manual_ok", ok: true } }).catch(() => undefined);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "完成手动授权失败");
     } finally {
       setBusy("");
     }
@@ -299,14 +322,44 @@ export function CloudSyncCard() {
           </div>
 
           {!st.connected ? (
-            <div className="flex flex-wrap items-center gap-3">
-              <Button size="sm" disabled={!!busy} onClick={() => void handleConnectOAuth()}>
-                <Link2 className="size-4" />
-                {busy === "oauth" ? "正在打开授权页…" : "微信登录并连接云端同步"}
-              </Button>
-              <span className="text-xs text-muted-foreground">
-                自动打开浏览器完成授权并回环接码（仅申请只增不删的同步权限，60 天自动续期）。
-              </span>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <Button size="sm" disabled={!!busy} onClick={() => void handleConnectOAuth()}>
+                  <Link2 className="size-4" />
+                  {busy === "oauth" ? "正在打开授权页…" : "微信登录并连接云端同步"}
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  自动打开浏览器完成授权并回环接码（仅申请只增不删的同步权限，60 天自动续期）。
+                </span>
+              </div>
+              {!showManual ? (
+                <button
+                  type="button"
+                  onClick={() => setShowManual(true)}
+                  className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                >
+                  内置浏览器回跳没反应？手动粘贴授权链接
+                </button>
+              ) : (
+                <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/80 p-2.5 sm:flex-row">
+                  <Input
+                    value={manualInput}
+                    onChange={(e) => setManualInput(e.target.value)}
+                    placeholder="把云端页复制的一次性授权链接贴在这里（含 code 和 state）"
+                    aria-label="手动粘贴授权链接"
+                    className="h-8 flex-1 text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-8 shrink-0"
+                    disabled={!!busy || !manualInput.trim()}
+                    onClick={() => void handleCompleteManualOAuth()}
+                  >
+                    {busy === "oauth-manual" ? "连接中…" : "完成连接"}
+                  </Button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
