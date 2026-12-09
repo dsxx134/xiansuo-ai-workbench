@@ -7,6 +7,7 @@ import {
   systemSopDefByKey,
   systemSopKeyForPlaybook,
 } from '@/lib/system-default-sops';
+import { ensureSystemDefaultSops } from '@/lib/system-default-sops.server';
 import { stepSchema } from '@/lib/workbench-engine';
 
 describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读取）', () => {
@@ -47,5 +48,60 @@ describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读�
   it('旧版 workbench_settings.kb 缺少 systemDefaultSops 时安全回退空对象', () => {
     const parsed = kbShape.parse({ roots: [], folders: [] });
     expect(parsed.systemDefaultSops).toEqual({});
+  });
+
+  it('ensureSystemDefaultSops 在空工作台幂等补齐 3 套默认 SOP 及设置映射，二次调用零写入', async () => {
+    let seq = 0;
+    let upserts = 0;
+    const playbooks: unknown[] = [];
+    const versions: unknown[] = [];
+    const mockDb = {
+      from: (table: string) => {
+        if (table === 'workbench_playbooks') {
+          return {
+            insert: (row: Record<string, unknown>) => ({
+              select: () => ({
+                single: async () => {
+                  seq += 1;
+                  const created = { id: `00000000-0000-4000-8000-00000000000${seq}`, status: 'trial', current_version: 1, revision: 1, created_at: '2026-12-09T00:00:00Z', ...row };
+                  playbooks.push(created);
+                  return { data: created, error: null };
+                },
+              }),
+            }),
+          };
+        }
+        if (table === 'workbench_versions') {
+          return {
+            insert: (row: Record<string, unknown>) => ({
+              select: () => ({
+                single: async () => {
+                  const created = { id: `10000000-0000-4000-8000-00000000000${seq}`, created_at: '2026-12-09T00:00:00Z', ...row };
+                  versions.push(created);
+                  return { data: created, error: null };
+                },
+              }),
+            }),
+          };
+        }
+        return {
+          upsert: async () => {
+            upserts += 1;
+            return { error: null };
+          },
+        };
+      },
+    };
+
+    const first = await ensureSystemDefaultSops(mockDb as never, 'owner-1', [], {});
+    expect(first.createdPlaybooks).toHaveLength(3);
+    expect(first.createdVersions).toHaveLength(3);
+    expect(Object.keys(first.updatedKb.systemDefaultSops)).toEqual(['knowledge', 'sop', 'tasks']);
+    expect(upserts).toBe(1);
+
+    const second = await ensureSystemDefaultSops(mockDb as never, 'owner-1', first.createdPlaybooks, first.updatedKb);
+    expect(second.createdPlaybooks).toHaveLength(0);
+    expect(second.createdVersions).toHaveLength(0);
+    expect(upserts).toBe(1);
   });
 });

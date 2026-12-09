@@ -46,8 +46,9 @@ await new Promise((resolve, reject) => {
 
 console.log(`PGLITE_READY ${databaseUrl} (dataDir=${dataRoot})`);
 
-const viteBin = join(root, 'node_modules/.bin', process.platform === 'win32' ? 'vite.cmd' : 'vite');
-const vite = spawn(viteBin, ['dev', '--port', String(appPort), '--strictPort'], {
+// Windows Node 22+ 禁止直接 spawn .cmd（会报 EINVAL），统一用 node 执行 vite.js。
+const viteEntry = join(root, 'node_modules/vite/bin/vite.js');
+const vite = spawn(process.execPath, [viteEntry, 'dev', '--port', String(appPort), '--strictPort'], {
   cwd: root,
   env: {
     ...process.env,

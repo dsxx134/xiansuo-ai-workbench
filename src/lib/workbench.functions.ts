@@ -2,6 +2,7 @@ import { createServerFn } from '@tanstack/react-start';
 import { requireUser } from './require-user';
 import { z } from 'zod';
 import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
+import { SYSTEM_SOP_DEFS } from './system-default-sops';
 import { skillViewPrefSchema, sopViewPrefSchema } from './board-filters';
 import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
 import { kbShape } from './settings-shape';
@@ -43,11 +44,33 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
   for (const r of all) if (r.error) throw new Error(r.error.message);
   const activeMats = ((all[5].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
   const trashedMats = ((all[8].data ?? []) as unknown as MaterialRow[]).map((m) => (m.kind === 'knowledge' ? { ...m, content: m.content.slice(0, 240) } : m));
-  const rawKb = all[4].data ? kbShape.parse(all[4].data.kb) : null;
+  let playbooks = all[2].data ?? [];
+  let versions = all[3].data ?? [];
+  let settingsRow = all[4].data;
+  let rawKb = settingsRow ? kbShape.parse(settingsRow.kb) : null;
+  if (data.offset === 0) {
+    const sysMap = rawKb?.systemDefaultSops;
+    const pbIdSet = new Set(playbooks.map((p) => p.id));
+    const missingSys = SYSTEM_SOP_DEFS.some((def) => {
+      const id = sysMap?.[def.key];
+      return !id || (playbooks.length < 50 && !pbIdSet.has(id));
+    });
+    if (missingSys) {
+      const { ensureSystemDefaultSops } = await import('./system-default-sops.server');
+      const ensured = await ensureSystemDefaultSops(db, context.userId, playbooks, settingsRow?.kb ?? {});
+      if (ensured.createdPlaybooks.length) playbooks = [...ensured.createdPlaybooks, ...playbooks] as typeof playbooks;
+      if (ensured.createdVersions.length) versions = [...ensured.createdVersions, ...versions] as typeof versions;
+      rawKb = ensured.updatedKb;
+      if (!settingsRow) {
+        const refreshed = await db.from('workbench_settings').select('*').maybeSingle();
+        if (!refreshed.error && refreshed.data) settingsRow = refreshed.data;
+      }
+    }
+  }
   const safeKb = rawKb ? { ...rawKb, bridge: stripBridgeSecrets(rawKb.bridge) } : null;
   return {
-    tasks: (all[0].data ?? []).map((t) => ({ ...t, state: json(upgradeState(t.state)) })), results: all[1].data ?? [], playbooks: all[2].data ?? [], versions: all[3].data ?? [],
-    settings: all[4].data ? { ...all[4].data, kb: json(safeKb) } : null,
+    tasks: (all[0].data ?? []).map((t) => ({ ...t, state: json(upgradeState(t.state)) })), results: all[1].data ?? [], playbooks, versions,
+    settings: settingsRow ? { ...settingsRow, kb: json(safeKb) } : null,
     // 知识库文件正文留在云端，页面只拿开头用于识别和搜索。
     materials: activeMats, taskCount: all[0].count ?? 0, resultCount: all[1].count ?? 0,
     chat: (all[6].data ?? []).reverse().map((m) => ({ id: m.id, surface: m.surface, role: m.role, content: m.content, suggestions: z.array(z.string()).catch([]).parse(m.suggestions), created_at: m.created_at })),
