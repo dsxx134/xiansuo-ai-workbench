@@ -1,5 +1,6 @@
 import { SourceBadge } from "./SourceBadge";
 import { DeliverableDestBadge } from "./DeliverableDestBadge";
+import { ParentChildrenStrip } from "./FanOutPanel";
 import { useSavedSkills } from "./SkillsBoard";
 import type { LineBasis } from "@/lib/workbench-engine";
 import { resolveDeliverableDests } from "@/lib/deliverable-dest";
@@ -27,8 +28,10 @@ import { draftId } from "@/lib/drafts";
 import { useDraft } from "@/hooks/use-draft";
 import type { ImageRef, TaskState } from "@/lib/workbench-engine";
 import { WorkflowStatusPicker } from "@/components/workbench/bits";
-import { stageOf } from "@/lib/task-tree";
-import { layoutOf, materialName, materialPath, useWorkbench } from "@/lib/workbench-store";
+import { parentRollupOf, stageOf, todayIso } from "@/lib/task-tree";
+import { skillRefKey, type SkillRef } from "@/lib/skills";
+import { detectSpecificSopNameWarning, generalizeSopName, stepSkillsOf } from "@/lib/sop-skill";
+import { layoutOf, materialName, materialPath, stateOf, useWorkbench } from "@/lib/workbench-store";
 
 // 对齐理解是一件事的第 0 步，和后面每一步一个长相：单列一条流，决定卡在页面里就地回答，底部步骤条贴着聊天框。
 // review：这件事已经开始后回看当时的理解，只读、只有内容，不带页头和决定区。
@@ -83,7 +86,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
   const locked = review || t.status !== "confirming";
   const selectedMaterials = wb.materials.filter((m) => t.materialIds.includes(m.id));
   const editable = !locked && !t.sample && !wb.demoMode;
-  const sopReady = t.sample || (!!t.playbookId && !t.sopDirty);
+  const sopReady = t.sample || (!!t.playbookId && !t.sopDirty) || (t.sopSource === "skill" && !t.sopDirty && t.steps.length > 0);
   const usedIn = (mid: string) => t.steps.flatMap((s, i) => ((t.stepMaterials[s.id] ?? []).includes(mid) ? [i + 1] : []));
   const hasExtra = !!extra.trim() || extraMats.length > 0 || extraImgs.length > 0;
   const firstStepAsk = !t.sample && t.steps[0] && t.steps[0].kind === "work" && t.steps[0].ask.trim() && t.satisfiedAsks?.[t.steps[0].id]?.mode !== "skip" ? t.steps[0] : null;
@@ -268,8 +271,8 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
                 />
               </div>
             </div>
-            <section id="confirm-sop" aria-label="这件事的 SOP" className="scroll-mt-16">
-              <h2 className="mb-2 flex items-center gap-1.5 text-sm font-medium text-primary"><BookOpen className="size-4" />先定 SOP：这件事按哪套流程做</h2>
+            <section id="confirm-sop" aria-label="这件事的做法" className="scroll-mt-16">
+              <h2 className="mb-2 flex items-center gap-1.5 text-sm font-medium text-primary"><BookOpen className="size-4" />先定做法：走通用 SOP 还是单点 Skill 直跑</h2>
               {t.sample ? <p className="mb-3 text-xs text-muted-foreground">{u.basis}</p> : <SopCard t={t} id={id} locked={locked} />}
               {editable
                 ? <ol className="space-y-2" aria-label="SOP 步骤">{t.steps.map((s, i) => <StepCard key={s.id} t={t} index={i} stepId={s.id} id={id} highlighted={flashStep === i} hasRightPrefill={i === 0 && hasExtra} onJumpRight={focusRightStepAsk} />)}</ol>
@@ -454,7 +457,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
     <div className="overflow-hidden rounded-2xl border border-attention/60 bg-attention-soft shadow-md" data-testid="chat-bubble-action">
       <button type="button" aria-expanded={bubbleOpen} onClick={() => setBubbleOpen((v) => !v)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-attention-foreground hover:bg-attention/10">
         <span className="size-1.5 shrink-0 rounded-full bg-attention" />
-        <span className="min-w-0 flex-1 truncate">{needAnswer ? `等你回答 ${qs.length} 个问题后开始` : !sopReady ? "先在左侧定好 SOP，再点开始" : firstStepAsk && !hasExtra ? `第 1 步「${firstStepAsk.title}」待补充，填好后开始` : "确认理解，准备开始"}</span>
+        <span className="min-w-0 flex-1 truncate">{needAnswer ? `等你回答 ${qs.length} 个问题后开始` : !sopReady ? "先在左侧定好执行方式，再点开始" : firstStepAsk && !hasExtra ? `第 1 步「${firstStepAsk.title}」待补充，填好后开始` : "确认理解，准备开始"}</span>
         <ChevronDown className={`size-3.5 shrink-0 transition-transform ${bubbleOpen ? "" : "rotate-180"}`} />
       </button>
       {bubbleOpen && <div id="decide-card" data-testid="decide-pane" className="max-h-[46vh] overflow-y-auto border-t border-attention/30 p-3">{confirmPaneBody}</div>}
@@ -471,11 +474,18 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
           {(() => {
             const row = wb.tasks.find((x) => x.id === id);
             const curLayout = row ? layoutOf(row, wb.kb.taskMeta) : null;
+            const today = todayIso();
+            const treeNodes = wb.tasks.map((r) => ({ ...layoutOf(r, wb.kb.taskMeta), stage: stageOf(stateOf(r)), updatedAt: r.updated_at }));
+            const rollup = parentRollupOf(treeNodes, id, today);
             return (
               <WorkflowStatusPicker
                 compact
                 status={curLayout?.workflowStatus}
                 stage={stageOf(t)}
+                schedule={curLayout ? { startAt: curLayout.startAt, dueDate: curLayout.dueDate } : null}
+                today={today}
+                derivedOverride={rollup.effectiveStatus}
+                derivedHint={rollup.state === "active" ? "由子任务进度自动联动" : rollup.state === "ready_to_close" ? "全部子任务已完结，待确认收口" : undefined}
                 disabled={wb.busy || !row}
                 onChange={(ws) => { void wb.changeLayout([{ id, workflowStatus: ws }]); }}
               />
@@ -485,6 +495,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
         </div>
         <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
         {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
+        {!t.sample && <ParentChildrenStrip taskId={id} />}
         <div className="animate-in fade-in slide-in-from-right-10 duration-300">
           <div id="flow-now" className="mt-6 scroll-mt-4">
             <p className="text-xs text-muted-foreground">现在</p>
@@ -567,16 +578,114 @@ function EditableList({ label, items, locked, edited = false, onSave, refs, rend
 const NEED: Record<string, string> = { business: "我的业务", client: "客户资料", knowledge: "知识库文件" };
 const RISK: Record<string, string> = { publish: "对外发布", contact: "联系客户", spend: "花钱" };
 
-// 引用的是哪套 SOP；没有就在这里把新拟的步骤定成一套，定好才能开始产出。同时支持 AI 语义检索换用已有的自有 SOP（评论 #12）。
+// 引用的是哪套 SOP 或直接按 Skill 执行；支持泛化命名提醒、按需勾选沉淀 0/1/多个通用 Skill，以及 AI 按意思换用自有 SOP。
 function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean }) {
   const wb = useWorkbench();
+  const qc = useQueryClient();
   const own = wb.playbooks.find((p) => p.id === t.playbookId);
-  const [name, setName] = useState(t.playbookTitle || wb.tasks.find((x) => x.id === id)?.title || "");
+  const rawTaskTitle = wb.tasks.find((x) => x.id === id)?.title ?? "";
+  const defaultSopName = t.playbookTitle || generalizeSopName(rawTaskTitle).suggested;
+  const [name, setName] = useState(defaultSopName);
   const [similar, setSimilar] = useState<{ id: string; title: string }[]>([]);
   const [saving, setSaving] = useState(false);
   const [picking, setPicking] = useState(false);
-  const run = async (o: Parameters<typeof wb.adoptSop>[0]) => { setSaving(true); const r = await wb.adoptSop(o); setSaving(false); setSimilar(r.similar); if (r.ok) setPicking(false); return r.ok; };
+  const proposals = t.skillProposals ?? [];
+  const [checkedSkills, setCheckedSkills] = useState<Set<string>>(() => new Set(proposals.filter((p) => !p.savedSkillId).map((p) => p.id)));
+  const [skillNames, setSkillNames] = useState<Record<string, string>>(() => Object.fromEntries(proposals.map((p) => [p.id, p.name])));
+  const [promoteToSop, setPromoteToSop] = useState(false);
+
+  const proposalsKey = proposals.map((p) => `${p.id}:${p.name}:${p.savedSkillId ?? ""}`).join("|");
+
+  useEffect(() => {
+    setName(t.playbookTitle || generalizeSopName(rawTaskTitle).suggested);
+    setPromoteToSop(false);
+  }, [id, t.playbookTitle, rawTaskTitle]);
+
+  useEffect(() => {
+    const nextProposals = t.skillProposals ?? [];
+    setCheckedSkills(new Set(nextProposals.filter((p) => !p.savedSkillId).map((p) => p.id)));
+    setSkillNames(Object.fromEntries(nextProposals.map((p) => [p.id, p.name])));
+  }, [id, proposalsKey]);
+
+  const selectedSaveSkills = () => proposals
+    .filter((p) => !p.savedSkillId && checkedSkills.has(p.id))
+    .map((p) => ({
+      proposalId: p.id,
+      name: (skillNames[p.id] ?? p.name).trim() || p.name,
+      content: p.content || `# ${p.name}\n\n${p.description}`,
+      stepIds: p.stepIds,
+    }));
+
+  const run = async (o: Parameters<typeof wb.adoptSop>[0]) => {
+    setSaving(true);
+    const saveSkills = o.saveSkills ?? (o.mode === "new" || o.mode === "skill" || o.mode === "version" || o.mode === "save_skills" ? selectedSaveSkills() : []);
+    const r = await wb.adoptSop({ ...o, ...(saveSkills.length ? { saveSkills } : {}) });
+    setSaving(false);
+    setSimilar(r.similar);
+    if (r.ok) {
+      setPicking(false);
+      setPromoteToSop(false);
+      if (saveSkills.length) {
+        void qc.invalidateQueries({ queryKey: ["saved-skills"] });
+        if (o.mode === "save_skills") toast.success(`已保存并挂载 ${saveSkills.length} 个通用 Skill`);
+      }
+    }
+    return r.ok;
+  };
   const off = saving || wb.busy || wb.demoMode;
+  const nameWarning = detectSpecificSopNameWarning(name);
+  const attachedSkillNames = [...new Set(t.steps.flatMap((s) => stepSkillsOf(s).map((k) => k.name)))];
+
+  const skillProposalBlock = !locked && proposals.length > 0 ? (
+    <div className="mt-3 rounded-xl border border-primary/25 bg-card p-3 text-xs" data-testid="skill-proposals-box">
+      <p className="font-medium text-foreground">AI 识别出 {proposals.length} 个可跨场景复用的通用 Skill（勾选后随本次一并沉淀并挂到对应步骤）</p>
+      <ul className="mt-2 space-y-2">
+        {proposals.map((p) => {
+          const saved = !!p.savedSkillId;
+          const checked = !saved && checkedSkills.has(p.id);
+          const stepLabels = p.stepIds.map((sid) => {
+            const idx = t.steps.findIndex((x) => x.id === sid);
+            return idx >= 0 ? `第 ${idx + 1} 步` : "";
+          }).filter(Boolean);
+          return (
+            <li key={p.id} className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2">
+              <input
+                type="checkbox"
+                disabled={off || saved}
+                checked={saved || checked}
+                onChange={() => setCheckedSkills((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(p.id)) next.delete(p.id);
+                  else next.add(p.id);
+                  return next;
+                })}
+                aria-label={`保存通用 Skill「${p.name}」`}
+                className="mt-1 size-3.5 shrink-0 accent-primary"
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {saved ? (
+                    <span className="font-medium text-success">已保存 Skill：{p.name}</span>
+                  ) : (
+                    <Input
+                      aria-label={`Skill 名称：${p.name}`}
+                      value={skillNames[p.id] ?? p.name}
+                      maxLength={120}
+                      onChange={(e) => setSkillNames((cur) => ({ ...cur, [p.id]: e.target.value }))}
+                      className="h-7 max-w-64 bg-background text-xs font-medium"
+                    />
+                  )}
+                  {stepLabels.length > 0 && <span className="rounded-full bg-primary-soft px-2 py-0.5 text-[10px] text-primary">挂到 {stepLabels.join("、")}</span>}
+                </div>
+                {p.reason && <p className="text-[11px] text-muted-foreground">{p.reason}</p>}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  ) : null;
+
   const switcher = !locked && wb.playbooks.length > 0 ? (
     <div className="mt-2.5 w-full border-t border-border/60 pt-2.5">
       {!picking ? (
@@ -594,8 +703,40 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <Check className="size-4 shrink-0 text-success" />
         <span className="min-w-0 flex-1"><span className="font-medium">引用你的 SOP「{t.playbookTitle}」</span> · 第 {t.playbookVersion} 版 · {own?.status === "fixed" ? "已固化" : "试跑中"}{t.sopWhy && <span className="block text-xs text-muted-foreground">{wb.mask(t.sopWhy)}</span>}</span>
+        {!locked && proposals.some((p) => !p.savedSkillId && checkedSkills.has(p.id)) && (
+          <Button size="sm" disabled={off} onClick={() => void run({ mode: "save_skills" })}>
+            {saving ? "保存中…" : "保存勾选的 Skill 并挂载"}
+          </Button>
+        )}
         <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: wb.tasks.find((x) => x.id === id)?.title ?? "这件事", confirm: !locked })} className="shrink-0 text-xs text-primary">去业务 SOP 里微调</Link>
       </div>
+      {skillProposalBlock}
+      {switcher}
+    </div>
+  );
+  if (t.sopSource === "skill" && !t.sopDirty && !locked && !promoteToSop) return (
+    <div className="mb-3 rounded-xl border border-success/40 bg-success-soft px-4 py-3 text-sm" data-testid="sop-card">
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5">
+        <Check className="mt-0.5 size-4 shrink-0 text-success" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">单点任务按 Skill 直接执行（不新建业务 SOP）</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {attachedSkillNames.length ? `已挂载 Skill：${attachedSkillNames.join(" + ")}` : "只做这次单一专业产出，避免往 SOP 库里造假 SOP。"}
+            {t.sopWhy ? ` · ${wb.mask(t.sopWhy)}` : ""}
+          </p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {proposals.some((p) => !p.savedSkillId && checkedSkills.has(p.id)) && (
+            <Button size="sm" disabled={off} onClick={() => void run({ mode: "skill" })}>
+              {saving ? "保存中…" : "保存勾选的 Skill 并挂载"}
+            </Button>
+          )}
+          <button type="button" onClick={() => setPromoteToSop(true)} className="text-xs font-medium text-primary hover:underline">
+            改存为通用 SOP
+          </button>
+        </div>
+      </div>
+      {skillProposalBlock}
       {switcher}
     </div>
   );
@@ -608,13 +749,14 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
         <Button size="sm" disabled={off} onClick={() => void run({ mode: "version" })}>{saving ? "正在保存…" : `存为「${t.playbookTitle}」的新一版`}</Button>
         <Button size="sm" variant="outline" className="bg-card" disabled={off} onClick={() => void run({ mode: "original" })}>还是按原来的步骤</Button>
       </div>
+      {skillProposalBlock}
       {switcher}
     </div>
   );
   return (
     <div className="mb-3 rounded-xl border-2 border-attention/50 bg-attention-soft p-4 text-sm" data-testid="sop-card">
       <p className="font-medium">{t.sopSource === "reference" ? `这是参考草稿「${t.playbookTitle}」，还没经你审定` : "这件事还没有 SOP，先一起定一套"}</p>
-      <p className="mt-1 text-xs text-attention-foreground">{wb.mask(t.sopWhy)}{t.sopWhy ? " " : ""}下面是 AI 拟的初步方案：逐步核对、微调，没问题就存成你自己的 SOP，然后才开始产出。这件事会是它的第一次试跑。</p>
+      <p className="mt-1 text-xs text-attention-foreground">{wb.mask(t.sopWhy)}{t.sopWhy ? " " : ""}单点专业活可直接按 Skill 跑（不污染 SOP 库）；多阶段可反复复用的闭环流程请起一个通用名称（去掉日期、人名、场次）存为 SOP。</p>
       {similar.length > 0 ? (
         <div className="mt-3 rounded-lg bg-card p-3 text-foreground">
           <p className="font-medium">你已经有差不多的一套了，要并进去吗？</p>
@@ -625,11 +767,27 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
           </div>
         </div>
       ) : (
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Input aria-label="SOP 名称" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} placeholder="给这套 SOP 起个名字" className="h-9 min-w-0 flex-1 bg-card" />
-          <Button size="sm" disabled={off || !name.trim()} onClick={() => void run({ mode: "new", title: name.trim() })}>{saving ? "正在保存…" : "核对无误，存为我的 SOP"}</Button>
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input aria-label="SOP 名称" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} placeholder="给通用流程起个跨场景名称（不带日期人名）" className="h-9 min-w-0 flex-1 bg-card" />
+            <Button size="sm" disabled={off || !name.trim()} onClick={() => void run({ mode: "new", title: name.trim() })}>{saving ? "正在保存…" : "核对无误，存为我的 SOP"}</Button>
+            <Button size="sm" variant="outline" className="bg-card" data-testid="run-as-skill-btn" disabled={off} onClick={() => void run({ mode: "skill" })}>
+              {saving ? "处理中…" : "单点活按 Skill 直跑（不建 SOP）"}
+            </Button>
+          </div>
+          {nameWarning && (
+            <p className="flex items-center justify-between gap-2 text-xs text-attention-foreground">
+              <span>⚠️ {nameWarning}</span>
+              {generalizeSopName(name).changed && (
+                <button type="button" onClick={() => setName(generalizeSopName(name).suggested)} className="shrink-0 font-medium text-primary hover:underline">
+                  一键泛化为「{generalizeSopName(name).suggested}」
+                </button>
+              )}
+            </p>
+          )}
         </div>
       )}
+      {skillProposalBlock}
       {switcher}
     </div>
   );
@@ -699,14 +857,27 @@ function SmartSopPicker({ taskInput, currentId, disabled, onPick, onClose }: { t
 // 一步一张卡：用什么资料、开始前要你补什么、AI 做什么、交出什么、存到哪。每一处都能直接改。
 function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill = false, onJumpRight }: { t: TaskState; index: number; stepId: string; id: string; highlighted?: boolean; hasRightPrefill?: boolean; onJumpRight?: () => void }) {
   const wb = useWorkbench();
+  const { data: savedSkills } = useSavedSkills();
   const s = t.steps.find((x) => x.id === stepId);
   const [editing, setEditing] = useState(false);
   const [d, setD] = useState({ title: "", detail: "", ask: "", outputName: "" });
   if (!s) return null;
   const risky = s.kind !== "work";
   const picked = t.stepMaterials[s.id] ?? [];
+  const boundSkills = stepSkillsOf(s);
   const missing = !!s.outputPath && !wb.kbPaths.includes(s.outputPath);
-  const patch = (p: { title?: string; detail?: string; ask?: string; requiresConfirmation?: boolean; pauseOnQuestion?: boolean; outputName?: string; outputPath?: string }) => wb.act({ type: "step", stepId: s.id, patch: p });
+  const patch = (p: { title?: string; detail?: string; ask?: string; skill?: SkillRef | null; skills?: SkillRef[]; requiresConfirmation?: boolean; pauseOnQuestion?: boolean; outputName?: string; outputPath?: string }) => wb.act({ type: "step", stepId: s.id, patch: p });
+  const canEditSkills = t.status === "confirming" && !t.sample && !wb.demoMode && !risky;
+  const addStepSkill = (skillId: string) => {
+    const sk = (savedSkills ?? []).find((x) => x.id === skillId);
+    if (!sk) return;
+    const next = stepSkillsOf({ skills: [...boundSkills, { id: sk.id, name: sk.name }] }).slice(0, 6);
+    void patch({ skill: next[0] ?? null, skills: next });
+  };
+  const removeStepSkill = (key: string) => {
+    const next = boundSkills.filter((r) => skillRefKey(r) !== key);
+    void patch({ skill: next[0] ?? null, skills: next });
+  };
   const goBuild = () => wb.setReturnTo({ taskId: id, label: `${wb.tasks.find((x) => x.id === id)?.title ?? "这件事"} · 第 ${index + 1} 步`, confirm: true });
   return (
     <li id={`confirm-step-${index + 1}`} className={`rounded-2xl border bg-card p-4 text-sm transition-all ${highlighted ? "border-primary ring-2 ring-primary/35" : "border-border"}`} data-testid={`step-${index + 1}`}>
@@ -848,6 +1019,38 @@ function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill =
                 )}
                 {!s.outputPath && <p className="mt-2 text-xs text-attention-foreground">还没定存到哪，选一个位置。</p>}
               </div>
+            </div>
+          )}
+          {!editing && !risky && (boundSkills.length > 0 || (canEditSkills && (savedSkills?.length ?? 0) > 0)) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs" data-testid={`step-skills-${index + 1}`}>
+              <span className="text-muted-foreground">Skill：</span>
+              {boundSkills.map((ref) => {
+                const k = skillRefKey(ref);
+                return (
+                  <span key={k} className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] text-foreground">
+                    <span>{ref.name}</span>
+                    {canEditSkills && (
+                      <button type="button" disabled={wb.busy} onClick={() => removeStepSkill(k)} aria-label={`移除 Skill ${ref.name}`} className="text-muted-foreground hover:text-destructive">
+                        <X className="size-3" />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+              {canEditSkills && boundSkills.length < 6 && (savedSkills ?? []).some((sk) => !boundSkills.some((b) => skillRefKey(b) === `saved::${sk.id}`)) && (
+                <select
+                  aria-label={`第 ${index + 1} 步挂载 Skill`}
+                  value=""
+                  disabled={wb.busy}
+                  onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
+                  className="h-6 rounded-full border border-input bg-card px-2 text-[11px] text-muted-foreground hover:border-primary"
+                >
+                  <option value="">+ 挂载 Skill</option>
+                  {(savedSkills ?? [])
+                    .filter((sk) => !boundSkills.some((b) => skillRefKey(b) === `saved::${sk.id}`))
+                    .map((sk) => <option key={sk.id} value={sk.id}>{sk.name}</option>)}
+                </select>
+              )}
             </div>
           )}
           {!editing && !risky && (

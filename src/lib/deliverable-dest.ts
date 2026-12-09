@@ -1,5 +1,6 @@
 // 产出物沉淀去向解析（纯规则）：识别每项待交付物最终落在知识库、业务 SOP、Skill 还是任务成果，并具体到对象与对应步骤。
 import type { WorkflowStep } from './workbench-engine';
+import { stepSkillsOf } from './sop-skill';
 
 export type DeliverableBoard = 'knowledge' | 'sop' | 'skill' | 'task' | 'unset';
 
@@ -75,7 +76,8 @@ export function resolveDeliverableDests(
     const text = raw.trim();
     const stepIndex = matchStepIndex(text, i, steps);
     const step = stepIndex >= 0 ? steps[stepIndex] : undefined;
-    const skillName = step?.skill?.name?.trim() || undefined;
+    const boundSkills = step ? stepSkillsOf(step) : [];
+    const skillName = boundSkills.map((k) => k.name.trim()).filter(Boolean).join(' + ') || undefined;
     const baseStepInfo = step
       ? {
           stepIndex,

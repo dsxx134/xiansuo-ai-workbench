@@ -4,13 +4,15 @@ import { z } from 'zod';
 import { REMARK_LIMIT, remarkInputSchema } from './remark-graph';
 import { SYSTEM_SOP_DEFS } from './system-default-sops';
 import { skillViewPrefSchema, sopViewPrefSchema } from './board-filters';
-import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema } from './workbench-engine';
+import { applyAction, cleanRuns, dropResultItem, imageRefSchema, initialTask, normalizeSteps, resultsFor, similarSops, stepSchema, upgradeState, userActionSchema, type TaskState } from './workbench-engine';
 import { kbShape } from './settings-shape';
 import { isPrimaryDeviceEngine, stripBridgeSecrets } from './device-bridge';
 import { MAX_CHARS, MAX_FILES, UNSORTED, cleanCategory } from './knowledge';
 import { MEMORY_CATEGORIES, buildPositiveEvidence, mergePreferenceIntoSteps, normalizeCategory } from './memory-preferences';
 import { findBuiltin } from './builtin-playbooks';
-import { applyChanges, changedIds, layoutChangeSchema, layoutSchema, tasksViewPrefSchema, type Layout, type LayoutChange, type WorkflowStatus } from './task-tree';
+import { SAVED_SKILL_LIMIT, savedSkillFields, skillRefSchema, type SkillRef } from './skills';
+import { buildSkillMarkdownFromSop, fanOutOriginKey, generalizeSopName, stepSkillsOf } from './sop-skill';
+import { DATETIME_RE, MAX_TASK_DEPTH, applyChanges, changedIds, layoutChangeSchema, layoutSchema, tasksViewPrefSchema, type Layout, type LayoutChange, type WorkflowStatus } from './task-tree';
 import { buildNewSopSteps, isNewSopRef, newSopNameFromRef } from './tuning';
 import { sameTimestamp } from './workspace-sync';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -124,36 +126,136 @@ export const mutateTask = createServerFn({ method: 'POST' }).middleware([require
   return { ...r.data, state: json(state), revision: applied.data };
 });
 
-// 确认页里把步骤定成自己的 SOP：new=新建一套，version=存成已有那套的新一版，original=退回那套现在的步骤。
-// 新建前先查重：已经有差不多的一套时不建，先把相近的列出来让人选（除非明确说确实要新建）。
+// 确认页里把步骤定成自己的 SOP 或启用单点 Skill 直跑：
+// new=新建一套通用 SOP，version=存成已有那套的新一版，original=退回那套现在的步骤，skill=单点任务按 Skill 直跑（不建假 SOP），save_skills=仅保存勾选的通用 Skill 并回挂到当前任务步骤。
+// 可同时把机主勾选的泛化 Skill 草案一次写入账号 Skill 库并自动回挂到对应步骤。
+const saveSkillProposalInput = z.object({
+  proposalId: z.string().max(60).optional(),
+  name: z.string().min(1).max(120),
+  content: z.string().min(1).max(12000),
+  stepIds: z.array(z.string().max(80)).max(20).default([]),
+});
 export const adoptSop = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
-  taskId: z.string().uuid(), revision: z.number().int().nonnegative(), mode: z.enum(['new', 'version', 'original']),
+  taskId: z.string().uuid(), revision: z.number().int().nonnegative(), mode: z.enum(['new', 'version', 'original', 'skill', 'save_skills']),
   title: z.string().max(120).default(''), targetId: z.string().uuid().optional(), force: z.boolean().default(false),
+  saveSkills: z.array(saveSkillProposalInput).max(6).default([]),
 }).parse(d)).handler(async ({ data, context }) => {
   const db = context.supabase;
   const r = await db.from('workbench_tasks').select('*').eq('id', data.taskId).single();
   if (r.error) throw new Error('没找到这件事');
   if (r.data.revision !== data.revision) throw new Error('这件事已在其他页面变化，请刷新后重试');
   const prev = upgradeState(r.data.state);
-  if (prev.sample || prev.status !== 'confirming' || !prev.understanding.ready || !prev.steps.length) throw new Error('现在不能定 SOP');
-  const steps = normalizeSteps(z.array(stepSchema).parse(prev.steps));
-  const [pb, vs] = await Promise.all([db.from('workbench_playbooks').select('id,title,current_version,revision').limit(200), db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(500)]);
-  if (pb.error || vs.error) throw new Error('读取你的 SOP 失败，请重试');
-  const stepsOf = (id: string, version: number) => z.array(stepSchema).catch([]).parse(vs.data.find((v) => v.playbook_id === id && v.version === version)?.steps ?? []);
+  if (prev.sample || prev.status !== 'confirming' || !prev.understanding.ready || !prev.steps.length) throw new Error('现在不能调整执行方式');
+  let steps = normalizeSteps(z.array(stepSchema).parse(prev.steps));
+  let nextSkillProposals = prev.skillProposals ? [...prev.skillProposals] : undefined;
+
+  // 若是新建/更新/退回 SOP，先读 SOP 库并在新建前查重，避免用户取消时提前写入孤儿 Skill。
+  let pbList: { id: string; title: string; current_version: number; revision: number }[] = [];
+  let verList: { playbook_id: string; version: number; steps: unknown }[] = [];
+  const stepsOf = (id: string, version: number) => z.array(stepSchema).catch([]).parse(verList.find((v) => v.playbook_id === id && v.version === version)?.steps ?? []);
+  if (data.mode === 'new' || data.mode === 'version' || data.mode === 'original') {
+    const [pb, vs] = await Promise.all([
+      db.from('workbench_playbooks').select('id,title,current_version,revision').limit(200),
+      db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(500),
+    ]);
+    if (pb.error || vs.error) throw new Error('读取你的 SOP 失败，请重试');
+    pbList = pb.data ?? [];
+    verList = vs.data ?? [];
+    if (data.mode === 'new') {
+      const title = data.title.trim();
+      if (!title) throw new Error('给这套 SOP 起个名字');
+      const similar = data.force ? [] : similarSops(title, steps, pbList.map((p) => ({ id: p.id, title: p.title, steps: stepsOf(p.id, p.current_version) })));
+      if (similar.length) return { similar: similar.map((x) => ({ id: x.id, title: x.title })), row: null };
+    }
+  }
+
+  // 若机主勾选了建议新建的通用 Skill（original 退回原版时不写入），幂等入库（同名复用已有、遵守上限）并自动回挂到对应非高风险步骤。
+  if (data.saveSkills.length > 0 && data.mode !== 'original') {
+    const existingSkillsRes = await db.from('workbench_skills').select('id,name').limit(SAVED_SKILL_LIMIT + 10);
+    if (existingSkillsRes.error) throw new Error('读取 Skill 库失败，请重试');
+    const existingSkills = [...(existingSkillsRes.data ?? [])];
+    const savedByStep = new Map<string, SkillRef[]>();
+    const savedProposalIdMap = new Map<string, string>();
+    for (const item of data.saveSkills) {
+      const fields = savedSkillFields({ name: generalizeSopName(item.name).suggested || item.name, content: item.content });
+      const hit = existingSkills.find((s) => s.name.trim().toLowerCase() === fields.name.trim().toLowerCase());
+      let skillRef: SkillRef;
+      if (hit) {
+        skillRef = { id: hit.id, name: hit.name };
+      } else {
+        if (existingSkills.length >= SAVED_SKILL_LIMIT) {
+          throw new Error(`账号里最多保存 ${SAVED_SKILL_LIMIT} 个 Skill，请先到「Skill」板块清理后再新建`);
+        }
+        const ins = await db
+          .from('workbench_skills')
+          .insert({ owner_id: context.userId, name: fields.name, description: fields.description, content: fields.content })
+          .select('id,name')
+          .single();
+        if (ins.error || !ins.data) throw new Error(`保存 Skill「${fields.name}」失败，请重试`);
+        skillRef = { id: ins.data.id, name: ins.data.name };
+        existingSkills.push(ins.data);
+      }
+      if (item.proposalId) savedProposalIdMap.set(item.proposalId, skillRef.id);
+      const firstWork = steps.find((st) => st.kind === 'work');
+      const targetSteps = item.stepIds.length ? item.stepIds : firstWork ? [firstWork.id] : [];
+      for (const sid of targetSteps) {
+        const list = savedByStep.get(sid) ?? [];
+        list.push(skillRef);
+        savedByStep.set(sid, list);
+      }
+    }
+    steps = normalizeSteps(steps.map((st) => {
+      const extra = savedByStep.get(st.id);
+      if (!extra?.length || st.kind !== 'work') return st;
+      const merged = stepSkillsOf({ skill: st.skill, skills: [...(st.skills ?? []), ...extra] }).slice(0, 6);
+      return { ...st, skill: merged[0] ?? null, skills: merged };
+    }));
+    if (nextSkillProposals && savedProposalIdMap.size > 0) {
+      nextSkillProposals = nextSkillProposals.map((p) => {
+        const sid = savedProposalIdMap.get(p.id);
+        return sid ? { ...p, savedSkillId: sid } : p;
+      });
+    }
+  }
+
+  if (data.mode === 'save_skills') {
+    if (!prev.playbookId) {
+      const state = applyAction(prev, { type: 'skillRun', steps, ...(nextSkillProposals ? { skillProposals: nextSkillProposals } : {}) });
+      const applied = await db.rpc('apply_workbench_task', { p_id: data.taskId, p_revision: data.revision, p_state: json(state), p_action: 'skillRun', p_results: [] });
+      if (applied.error) throw new Error(applied.error.message);
+      return { similar: [], row: { ...r.data, state: json(state), revision: applied.data } };
+    }
+    const state = applyAction(prev, {
+      type: 'sop',
+      playbookId: prev.playbookId,
+      version: prev.playbookVersion,
+      title: prev.playbookTitle || '我的 SOP',
+      steps,
+      ...(nextSkillProposals ? { skillProposals: nextSkillProposals } : {}),
+    });
+    const applied = await db.rpc('apply_workbench_task', { p_id: data.taskId, p_revision: data.revision, p_state: json(state), p_action: 'sop', p_results: [] });
+    if (applied.error) throw new Error(applied.error.message);
+    return { similar: [], row: { ...r.data, state: json(state), revision: applied.data } };
+  }
+
+  if (data.mode === 'skill') {
+    const state = applyAction(prev, { type: 'skillRun', steps, ...(nextSkillProposals ? { skillProposals: nextSkillProposals } : {}) });
+    const applied = await db.rpc('apply_workbench_task', { p_id: data.taskId, p_revision: data.revision, p_state: json(state), p_action: 'skillRun', p_results: [] });
+    if (applied.error) throw new Error(applied.error.message);
+    return { similar: [], row: { ...r.data, state: json(state), revision: applied.data } };
+  }
+
   let sop: { playbookId: string; version: number; title: string; steps?: typeof steps };
   if (data.mode === 'new') {
     const title = data.title.trim();
-    if (!title) throw new Error('给这套 SOP 起个名字');
-    const similar = data.force ? [] : similarSops(title, steps, pb.data.map((p) => ({ id: p.id, title: p.title, steps: stepsOf(p.id, p.current_version) })));
-    if (similar.length) return { similar: similar.map((x) => ({ id: x.id, title: x.title })), row: null };
     const p = await db.from('workbench_playbooks').insert({ owner_id: context.userId, title, purpose: prev.understanding.goal.slice(0, 500) }).select().single();
     if (p.error) throw new Error('SOP 没有存成功，请重试');
     const v = await db.from('workbench_versions').insert({ owner_id: context.userId, playbook_id: p.data.id, version: 1, steps: json(steps), change_note: `从任务「${r.data.title}」新建` });
     if (v.error) throw new Error('SOP 没有存成功，请重试');
-    sop = { playbookId: p.data.id, version: 1, title };
+    sop = { playbookId: p.data.id, version: 1, title, steps };
   } else {
     const id = data.targetId ?? prev.playbookId;
-    const p = pb.data.find((x) => x.id === id);
+    const p = pbList.find((x) => x.id === id);
     if (!p) throw new Error('没找到这套 SOP');
     if (data.mode === 'original') {
       const original = stepsOf(p.id, p.current_version);
@@ -162,10 +264,10 @@ export const adoptSop = createServerFn({ method: 'POST' }).middleware([requireUs
     } else {
       const v = await db.rpc('publish_workbench_version', { p_id: p.id, p_revision: p.revision, p_steps: json(steps), p_note: `在任务「${r.data.title}」里调整` });
       if (v.error) throw new Error(v.error.message);
-      sop = { playbookId: p.id, version: v.data, title: p.title };
+      sop = { playbookId: p.id, version: v.data, title: p.title, steps };
     }
   }
-  const state = applyAction(prev, { type: 'sop', ...sop });
+  const state = applyAction(prev, { type: 'sop', ...sop, ...(nextSkillProposals ? { skillProposals: nextSkillProposals } : {}) });
   const applied = await db.rpc('apply_workbench_task', { p_id: data.taskId, p_revision: data.revision, p_state: json(state), p_action: 'sop', p_results: [] });
   if (applied.error) throw new Error(applied.error.message);
   return { similar: [], row: { ...r.data, state: json(state), revision: applied.data } };
@@ -443,15 +545,18 @@ async function reorganize(db: Db, userId: string, changes: LayoutChange[], reaso
     if (r.error) throw new Error('有一部分没有改成功；可以在“还原”里回到改动前');
   }
   if (metaChanged) {
-    const nextMeta: Record<string, { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null; updatedAt?: string | null }> = {};
+    const nextMeta: Record<string, { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null; fanOutOrigin?: { sourceTaskId: string; sourceStepId: string; sourceItemId: string } | null; updatedAt?: string | null }> = {};
     for (const t of after) {
-      if (t.parentId || t.startAt || t.dueDate || t.workflowStatus) {
-        const prevUpdatedAt = kb.taskMeta[t.id]?.updatedAt ?? null;
+      const prevEntry = kb.taskMeta[t.id];
+      const prevOrigin = prevEntry?.fanOutOrigin ?? null;
+      if (t.parentId || t.startAt || t.dueDate || t.workflowStatus || prevOrigin) {
+        const prevUpdatedAt = prevEntry?.updatedAt ?? null;
         nextMeta[t.id] = {
           ...(t.parentId ? { parentId: t.parentId } : {}),
           ...(t.startAt ? { startAt: t.startAt } : {}),
           ...(t.dueDate ? { dueDate: t.dueDate } : {}),
           ...(t.workflowStatus ? { workflowStatus: t.workflowStatus } : {}),
+          ...(prevOrigin ? { fanOutOrigin: prevOrigin } : {}),
           updatedAt: ids.has(t.id) ? now : prevUpdatedAt,
         };
       }
@@ -971,4 +1076,291 @@ export const deleteMemory = createServerFn({ method: 'POST' }).middleware([requi
     r.data.map((m) => ({ kind: 'memory', id: m.id, key: `${m.target}::${m.rule}`, deletedAt: now })),
   );
   return { ok: true };
+});
+
+// 存量单点 SOP 一键转为通用 Skill（默认保留原 SOP 不做破坏性删除，同名 Skill 须显式勾选 overwrite 才覆盖）。
+export const convertPlaybookToSkill = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  playbookId: z.string().uuid(),
+  skillName: z.string().max(120).optional(),
+  removeSop: z.boolean().default(false),
+  overwrite: z.boolean().default(false),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const pb = await db.from('workbench_playbooks').select('id,title,purpose,current_version').eq('id', data.playbookId).single();
+  if (pb.error || !pb.data) throw new Error('没找到这套 SOP');
+  const ver = await db.from('workbench_versions').select('steps').eq('playbook_id', pb.data.id).eq('version', pb.data.current_version).single();
+  if (ver.error || !ver.data) throw new Error('读取 SOP 步骤失败');
+  const steps = z.array(stepSchema).parse(ver.data.steps);
+  const built = buildSkillMarkdownFromSop({ title: data.skillName?.trim() || pb.data.title, purpose: pb.data.purpose, steps });
+  const fields = savedSkillFields({ name: built.name, content: built.content });
+  const existing = await db.from('workbench_skills').select('id,name').limit(SAVED_SKILL_LIMIT + 10);
+  if (existing.error) throw new Error('读取现有 Skill 列表失败，请重试');
+  const existingList = existing.data ?? [];
+  const hit = existingList.find((s) => s.name.trim().toLowerCase() === fields.name.trim().toLowerCase());
+  let skillId: string;
+  let skillName = fields.name;
+  if (hit) {
+    if (!data.overwrite) {
+      throw new Error(`已存在同名 Skill「${hit.name}」，请换个名字，或勾选「覆盖已有同名 Skill」后再保存`);
+    }
+    const upd = await db.from('workbench_skills').update({ description: fields.description, content: fields.content, updated_at: new Date().toISOString() }).eq('id', hit.id).select('id,name').single();
+    if (upd.error || !upd.data) throw new Error('更新同名 Skill 失败');
+    skillId = upd.data.id;
+    skillName = upd.data.name;
+  } else {
+    if (existingList.length >= SAVED_SKILL_LIMIT) {
+      throw new Error(`账号里最多保存 ${SAVED_SKILL_LIMIT} 个 Skill，请先清理后再转换`);
+    }
+    const ins = await db.from('workbench_skills').insert({ owner_id: context.userId, name: fields.name, description: fields.description, content: fields.content }).select('id,name').single();
+    if (ins.error || !ins.data) throw new Error('保存为 Skill 失败');
+    skillId = ins.data.id;
+    skillName = ins.data.name;
+  }
+  if (data.removeSop) {
+    const del = await db.from('workbench_playbooks').delete().eq('id', pb.data.id).select('id,title');
+    if (del.error || !del.data.length) throw new Error('Skill 已保存，但移除原 SOP 失败，请手动删除');
+    const { recordSyncTombstones } = await import('./workspace-bundle.server');
+    await recordSyncTombstones(db, context.userId, [{ kind: 'playbook', id: pb.data.id, key: pb.data.title, deletedAt: new Date().toISOString() }]);
+  }
+  return { skillId, skillName, removedSop: data.removeSop };
+});
+
+// L1→L2 子任务扇出派发：把 L1 某步产出卡片按机主勾选批量生成挂在 L1 名下的等确认 L2 子任务（幂等去重，绝不自动执行）。
+const fanOutItemInputSchema = z.object({
+  itemId: z.string().min(1).max(80),
+  title: z.string().min(1).max(120),
+  body: z.string().max(60000),
+  startAt: z.string().regex(DATETIME_RE).nullable().optional(),
+  dueDate: z.string().regex(DATETIME_RE).nullable().optional(),
+});
+export const dispatchFanOutChildren = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  sourceTaskId: z.string().uuid(),
+  stepId: z.string().min(1).max(80),
+  targetMode: z.enum(['sop', 'skill']).default('sop'),
+  targetPlaybookId: z.string().uuid().nullable().optional(),
+  targetSkills: z.array(skillRefSchema).max(6).default([]),
+  inheritProject: z.boolean().default(true),
+  inheritPriority: z.boolean().default(true),
+  items: z.array(fanOutItemInputSchema).min(1).max(30),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const srcRes = await db.from('workbench_tasks').select('*').eq('id', data.sourceTaskId).single();
+  if (srcRes.error || !srcRes.data) throw new Error('没找到母任务');
+  const srcRow = srcRes.data;
+  const srcState = upgradeState(srcRow.state);
+  if (srcState.sample) throw new Error('示例任务不支持派发子任务');
+  const srcStep = srcState.steps.find((s) => s.id === data.stepId);
+  if (!srcStep) throw new Error('没找到该扇出步骤');
+  if (srcStep.kind !== 'work') throw new Error('对外发布、联系客户或花钱步骤不支持自动扇出子任务');
+  if (srcStep.status !== 'done') throw new Error('请先确认完成这一步的产出，再派发 L2 子任务');
+  const srcOutput = srcState.outputs.find((o) => o.stepId === data.stepId);
+  if (!srcOutput || srcOutput.held) throw new Error('这一步的产出还没确认通过，暂时不能派发子任务');
+
+  let targetPlaybook: { id: string; title: string; version: number; steps: z.infer<typeof stepSchema>[] } | null = null;
+  if (data.targetMode === 'sop' && data.targetPlaybookId) {
+    const pb = await db.from('workbench_playbooks').select('id,title,current_version').eq('id', data.targetPlaybookId).single();
+    if (pb.error || !pb.data) throw new Error('没找到目标下游业务 SOP');
+    const ver = await db.from('workbench_versions').select('steps').eq('playbook_id', pb.data.id).eq('version', pb.data.current_version).single();
+    if (ver.error || !ver.data) throw new Error('读取下游 SOP 步骤失败');
+    targetPlaybook = {
+      id: pb.data.id,
+      title: pb.data.title,
+      version: pb.data.current_version,
+      steps: normalizeSteps(z.array(stepSchema).parse(ver.data.steps)),
+    };
+  }
+
+  const stRes = await db.from('workbench_settings').select('kb').maybeSingle();
+  if (stRes.error) throw new Error('读取任务层级配置失败');
+  const kb = kbShape.parse(stRes.data?.kb ?? {});
+  // 校验母任务当前深度，确保派发出的子任务不超过最大嵌套层级（6 层）
+  let parentDepth = 1;
+  let anc = kb.taskMeta[data.sourceTaskId]?.parentId ?? null;
+  const seenAnc = new Set<string>([data.sourceTaskId]);
+  while (anc && !seenAnc.has(anc) && parentDepth <= MAX_TASK_DEPTH) {
+    seenAnc.add(anc);
+    parentDepth += 1;
+    anc = kb.taskMeta[anc]?.parentId ?? null;
+  }
+  if (parentDepth >= MAX_TASK_DEPTH) throw new Error(`任务层级已达上限（最多 ${MAX_TASK_DEPTH} 层），不能继续向下派发子任务`);
+
+  const nextMeta = { ...kb.taskMeta };
+  // 只对「仍然存活」的直属子任务做幂等去重，删掉旧 L2 后允许重新派发该张卡
+  const existingChildIds = Object.entries(nextMeta).filter(([, m]) => m.parentId === data.sourceTaskId).map(([id]) => id);
+  const aliveIds = new Set<string>();
+  const existingTitles = new Set<string>();
+  if (existingChildIds.length) {
+    const chRows = await db.from('workbench_tasks').select('id,title').in('id', existingChildIds);
+    if (chRows.error) throw new Error('检查已有子任务失败');
+    for (const c of chRows.data ?? []) {
+      aliveIds.add(c.id);
+      existingTitles.add(c.title.trim().slice(0, 40));
+    }
+  }
+  const existingOrigins = new Set<string>();
+  for (const cid of existingChildIds) {
+    if (!aliveIds.has(cid)) continue;
+    const o = nextMeta[cid]?.fanOutOrigin;
+    if (o) existingOrigins.add(fanOutOriginKey(o));
+  }
+
+  const stepMats = [...new Set([...srcState.materialIds, ...(srcState.stepMaterials[data.stepId] ?? [])])].slice(0, 100);
+  const now = new Date().toISOString();
+  const created: { id: string; title: string }[] = [];
+  let skipped = 0;
+
+  try {
+    for (const item of data.items) {
+      const origin = { sourceTaskId: data.sourceTaskId, sourceStepId: data.stepId, sourceItemId: item.itemId };
+      const key = fanOutOriginKey(origin);
+      const cleanTitle = item.title.trim().slice(0, 120);
+      const titleKey = cleanTitle.slice(0, 40);
+      if (existingOrigins.has(key) || existingTitles.has(titleKey)) {
+        skipped += 1;
+        continue;
+      }
+      const inputText = `【来自母任务「${srcRow.title}」派发】\n主题：${cleanTitle}\n\n${item.body}`.slice(0, 20000);
+      let childState: TaskState;
+      if (targetPlaybook) {
+        const base = initialTask(inputText, {
+          steps: targetPlaybook.steps,
+          playbookId: targetPlaybook.id,
+          playbookVersion: targetPlaybook.version,
+          playbookTitle: targetPlaybook.title,
+        });
+        childState = {
+          ...base,
+          materialIds: stepMats,
+          understanding: {
+            ready: true,
+            goal: `围绕「${cleanTitle}」完成单件交付`,
+            materials: [`来自母任务「${srcRow.title}」已确认卡片`, ...(stepMats.length ? [`继承母任务关联资料 ${stepMats.length} 份`] : [])],
+            deliverables: targetPlaybook.steps.map((s) => s.outputName || s.title),
+            plan: targetPlaybook.steps.map((s) => s.title),
+            question: null,
+            questionWhy: '',
+            options: [],
+            basis: `由母任务扇出，按你的业务 SOP「${targetPlaybook.title}」第 ${targetPlaybook.version} 版准备就绪，等你确认开工`,
+          },
+        };
+      } else if (data.targetMode === 'skill' && data.targetSkills.length > 0) {
+        const skillStep = normalizeSteps([{
+          id: 't1',
+          title: `按 Skill 执行：${cleanTitle.slice(0, 40)}`,
+          detail: `严格按挂载的 Skill 规范完成「${cleanTitle}」的单点产出。`,
+          kind: 'work',
+          requiresConfirmation: true,
+          pauseOnQuestion: false,
+          needs: ['business', 'knowledge'],
+          ask: '',
+          output: '内容',
+          outputName: cleanTitle.slice(0, 40),
+          outputPath: '',
+          skill: data.targetSkills[0] ?? null,
+          skills: data.targetSkills,
+        }]);
+        const base = initialTask(inputText, { steps: skillStep });
+        childState = {
+          ...base,
+          sopSource: 'skill',
+          sopDirty: false,
+          materialIds: stepMats,
+          understanding: {
+            ready: true,
+            goal: `按 Skill「${data.targetSkills.map((s) => s.name).join(' + ')}」完成「${cleanTitle}」`,
+            materials: [`来自母任务「${srcRow.title}」已确认卡片`, ...(stepMats.length ? [`继承母任务关联资料 ${stepMats.length} 份`] : [])],
+            deliverables: [cleanTitle],
+            plan: skillStep.map((s) => s.title),
+            question: null,
+            questionWhy: '',
+            options: [],
+            basis: `由母任务扇出，按 Skill 直接执行（不新建 SOP），等你确认开工`,
+          },
+        };
+      } else {
+        childState = { ...initialTask(inputText), materialIds: stepMats };
+      }
+
+      const ins = await db
+        .from('workbench_tasks')
+        .insert({
+          owner_id: context.userId,
+          title: titleKey,
+          project: data.inheritProject ? srcRow.project : '',
+          priority: data.inheritPriority ? srcRow.priority : 'medium',
+          horizon: 'short',
+          state: json(childState),
+        })
+        .select('id,title')
+        .single();
+      if (ins.error || !ins.data) throw new Error(`派发子任务「${cleanTitle}」失败`);
+      created.push({ id: ins.data.id, title: ins.data.title });
+      existingOrigins.add(key);
+      existingTitles.add(titleKey);
+      nextMeta[ins.data.id] = {
+        parentId: data.sourceTaskId,
+        ...(item.startAt ? { startAt: item.startAt } : {}),
+        ...(item.dueDate ? { dueDate: item.dueDate } : {}),
+        fanOutOrigin: origin,
+        updatedAt: now,
+      };
+    }
+  } finally {
+    if (created.length > 0) {
+      const up = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, taskMeta: nextMeta }), updated_at: now });
+      if (up.error) throw new Error('子任务已创建，但母子挂载与排期保存失败，请刷新重试');
+    }
+  }
+
+  return { created, skipped };
+});
+
+// L1 名下批量确认 L2 子任务开工：只启动信息齐备、无待答问题且首步非高风险的 L2，缺信息或有疑问的明确跳过并说明原因。
+export const batchStartChildTasks = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({
+  parentTaskId: z.string().uuid(),
+  childIds: z.array(z.string().uuid()).min(1).max(30),
+}).parse(d)).handler(async ({ data, context }) => {
+  const db = context.supabase;
+  const stRes = await db.from('workbench_settings').select('kb').maybeSingle();
+  const kb = kbShape.parse(stRes.data?.kb ?? {});
+  const allowedIds = data.childIds.filter((cid) => kb.taskMeta[cid]?.parentId === data.parentTaskId);
+  if (!allowedIds.length) return { startedIds: [] as string[], skipped: [] as { id: string; title: string; reason: string }[] };
+
+  const rowsRes = await db.from('workbench_tasks').select('id,title,revision,state').in('id', allowedIds);
+  if (rowsRes.error) throw new Error('读取子任务失败');
+  const startedIds: string[] = [];
+  const skipped: { id: string; title: string; reason: string }[] = [];
+
+  for (const row of rowsRes.data ?? []) {
+    const st = upgradeState(row.state);
+    if (st.status !== 'confirming') {
+      skipped.push({ id: row.id, title: row.title, reason: '已不在等确认状态' });
+      continue;
+    }
+    if (!st.understanding.ready) {
+      skipped.push({ id: row.id, title: row.title, reason: 'AI 还没完成理解，请先点进确认' });
+      continue;
+    }
+    if (st.understanding.question && !st.answer) {
+      skipped.push({ id: row.id, title: row.title, reason: '有待回答的问题，请单条补充' });
+      continue;
+    }
+    const first = st.steps[0];
+    if (first && (first.kind === 'publish' || first.kind === 'contact' || first.kind === 'spend')) {
+      skipped.push({ id: row.id, title: row.title, reason: '第一步涉及发布/联系/花钱，需单独确认' });
+      continue;
+    }
+    try {
+      const next = applyAction(st, { type: 'start' });
+      const applied = await db.rpc('apply_workbench_task', { p_id: row.id, p_revision: row.revision, p_state: json(next), p_action: 'start', p_results: [] });
+      if (applied.error) {
+        skipped.push({ id: row.id, title: row.title, reason: applied.error.message });
+      } else {
+        startedIds.push(row.id);
+      }
+    } catch (e) {
+      skipped.push({ id: row.id, title: row.title, reason: e instanceof Error ? e.message : '尚未就绪' });
+    }
+  }
+  return { startedIds, skipped };
 });

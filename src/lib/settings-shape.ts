@@ -37,6 +37,11 @@ export const kbShape = z.object({
       startAt: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
       workflowStatus: z.enum(WORKFLOW_STATUSES).nullable().optional(),
+      fanOutOrigin: z.object({
+        sourceTaskId: z.string().uuid(),
+        sourceStepId: z.string().min(1).max(80),
+        sourceItemId: z.string().min(1).max(80),
+      }).nullable().optional(),
       updatedAt: z.string().max(40).nullable().optional(),
     }),
   ).catch({}).default({}),

@@ -1,6 +1,7 @@
 // SOP 两个版本之间的差异：纯规则，只比较不改动。步骤按 id 对应，id 对不上再按标题对应。
 import type { WorkflowStep } from './workbench-engine';
 import { skillRefKey } from './skills';
+import { stepSkillsOf } from './sop-skill';
 
 export interface FieldChange { label: string; before: string; after: string }
 export interface RuleLine { type: 'same' | 'added' | 'removed'; text: string }
@@ -55,7 +56,26 @@ function fieldChanges(a: WorkflowStep, b: WorkflowStep): FieldChange[] {
     ['存到知识库', none(a.outputPath), none(b.outputPath)],
   ];
   const out = rows.filter(([, x, y]) => x !== y).map(([label, before, after]) => ({ label, before, after }));
-  if (skillRefKey(a.skill) !== skillRefKey(b.skill)) out.push({ label: '写法规范（Skill）', before: a.skill?.name || '（无）', after: b.skill?.name || '（无）' });
+  const skA = stepSkillsOf(a);
+  const skB = stepSkillsOf(b);
+  if (skA.map(skillRefKey).join('|') !== skB.map(skillRefKey).join('|')) {
+    out.push({
+      label: '写法规范（Skill）',
+      before: skA.map((s) => s.name).join(' + ') || '（无）',
+      after: skB.map((s) => s.name).join(' + ') || '（无）',
+    });
+  }
+  const fanOutDesc = (s: WorkflowStep) => {
+    const f = s.fanOut;
+    if (!f?.enabled) return '（未开启）';
+    const target = f.targetMode === 'skill'
+      ? `Skill：${f.targetSkills.map((k) => k.name).join(' + ') || '未指定'}`
+      : `SOP：${f.targetPlaybookTitle || '自动匹配'}`;
+    return `${target}${f.extractSchedule ? '（提取排期）' : ''}`;
+  };
+  if (fanOutDesc(a) !== fanOutDesc(b)) {
+    out.push({ label: '子任务扇出（L1→L2）', before: fanOutDesc(a), after: fanOutDesc(b) });
+  }
   return out;
 }
 

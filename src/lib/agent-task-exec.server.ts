@@ -13,7 +13,8 @@ import { PRESET_CATEGORIES, cleanCategory } from './knowledge';
 import { log } from './log.server';
 import { activeMemoriesForRun } from './memory-preferences';
 import { kbShape } from './settings-shape';
-import { isSavedSkill, truncateSkill, type ExternalCall } from './skills';
+import { isSavedSkill, truncateSkill, type ExternalCall, type SkillRef } from './skills';
+import { generalizeSopName, stepSkillsOf } from './sop-skill';
 import { DETAIL_SHOWN, checkPick, settleSop, type DraftStep } from './sop-match';
 import { StepOutputValidationError, validateAndBuildStepOutput } from './step-output-validator';
 import { HORIZONS, PRIORITIES, cleanProject } from './task-tree';
@@ -135,12 +136,13 @@ export async function agentClaimUnderstanding({ db }: Caller, input: { taskId: s
     throw new AgentError(e instanceof Error ? e.message : '现在不能认领理解');
   }
 
-  const [{ mine, builtin }, ms, ps] = await Promise.all([
+  const [{ mine, builtin }, ms, ps, sk] = await Promise.all([
     loadSopCandidates(db),
     db.from('workbench_materials').select('id,kind,category,title,content').is('deleted_at' as never, null).order('created_at', { ascending: false }).limit(200),
     db.from('workbench_tasks').select('project').neq('project', '').limit(500),
+    db.from('workbench_skills').select('id,name,description').order('updated_at', { ascending: false }).limit(80),
   ]);
-  if (ms.error || ps.error) agentFail('读取资料失败');
+  if (ms.error || ps.error || sk.error) agentFail('读取资料失败');
 
   const fixed = state.steps.length > 0;
   return {
@@ -154,6 +156,7 @@ export async function agentClaimUnderstanding({ db }: Caller, input: { taskId: s
     knowledge_categories: [...new Set([...PRESET_CATEGORIES, ...(ms.data ?? []).map((m) => m.category).filter(Boolean)])].slice(0, 80),
     own_sops: fixed ? [] : mine.map((c) => ({ id: c.id, title: c.title, status: c.type, purpose: c.when, version: c.version, steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
     reference_sops: fixed ? [] : builtin.map((c) => ({ id: c.id, title: c.title, purpose: c.when, steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
+    own_skills: (sk.data ?? []).map((s) => ({ id: s.id, name: s.name, description: (s.description ?? '').slice(0, 160) })),
     materials: (ms.data ?? []).map((m) => ({
       id: m.id,
       kind: m.kind,
@@ -174,8 +177,11 @@ export interface SubmitUnderstandingInput {
   deliverables: string[];
   playbook?: string | null;
   adapt?: boolean;
+  execution_mode?: 'sop' | 'skill';
+  sop_title?: string;
   sop_why?: string;
-  steps?: Omit<WorkflowStep, 'id'>[];
+  proposed_skills?: { name: string; description?: string; content?: string; step_titles?: string[]; reason?: string }[];
+  steps?: (Omit<WorkflowStep, 'id'> & { skill_ids?: string[] | undefined })[];
   material_ids?: string[];
   question?: string | null;
   question_why?: string;
@@ -193,27 +199,35 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
   if (state.working !== 'understand' || !needsUnderstanding(state)) {
     agentFail('这件事还没有认领理解，或已经完成理解');
   }
-  const [{ candidates }, ms] = await Promise.all([
+  const [{ candidates }, ms, sk] = await Promise.all([
     loadSopCandidates(db),
     db.from('workbench_materials').select('id,kind,title').is('deleted_at' as never, null).limit(500),
+    db.from('workbench_skills').select('id,name').limit(200),
   ]);
-  if (ms.error) agentFail('读取资料失败');
+  if (ms.error || sk.error) agentFail('读取资料失败');
+  const savedSkills = sk.data ?? [];
+  const skillById = new Map<string, SkillRef>(savedSkills.map((s) => [s.id, { id: s.id, name: s.name }]));
 
   const fixed = state.steps.length > 0;
-  const draftSteps: DraftStep[] = (input.steps ?? []).map((s) => ({
-    title: s.title,
-    detail: s.detail,
-    kind: s.kind,
-    requiresConfirmation: s.requiresConfirmation,
-    pauseOnQuestion: !!s.pauseOnQuestion,
-    needs: s.needs ?? [],
-    ask: s.ask ?? '',
-    output: s.output ?? '文档',
-    outputName: s.outputName ?? '',
-    outputPath: cleanCategory(s.outputPath ?? ''),
-    ...(s.skill !== undefined ? { skill: s.skill } : {}),
-    ...(s.executor !== undefined ? { executor: s.executor } : {}),
-  }));
+  const draftSteps: DraftStep[] = (input.steps ?? []).map((s) => {
+    const byIds = (s.skill_ids ?? []).map((sid) => skillById.get(sid)).filter((x): x is SkillRef => !!x);
+    const mergedSkills = stepSkillsOf({ skill: s.skill, skills: [...(s.skills ?? []), ...byIds] }).slice(0, 6);
+    return {
+      title: s.title,
+      detail: s.detail,
+      kind: s.kind,
+      requiresConfirmation: s.requiresConfirmation,
+      pauseOnQuestion: !!s.pauseOnQuestion,
+      needs: s.needs ?? [],
+      ask: s.ask ?? '',
+      output: s.output ?? '文档',
+      outputName: s.outputName ?? '',
+      outputPath: cleanCategory(s.outputPath ?? ''),
+      skill: mergedSkills[0] ?? null,
+      ...(mergedSkills.length ? { skills: mergedSkills } : {}),
+      ...(s.executor !== undefined ? { executor: s.executor } : {}),
+    };
+  });
 
   const pick = {
     playbook: input.playbook ?? null,
@@ -253,6 +267,31 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
       ? (adapted ? withStepIds(settled.steps.slice(0, 20), 's') : chosen.steps)
       : withStepIds(draftSteps.slice(0, 6), 't');
   const satisfiedAsks = resolveAskChecks(finalSteps, input.ask_checks ?? []);
+  const generalizedNewTitle = generalizeSopName((input.sop_title ?? '').trim() || input.title.trim()).suggested;
+  const isDirectSkillMode = !fixed && !chosen && input.execution_mode === 'skill';
+  const skillProposals = (input.proposed_skills ?? [])
+    .map((psItem, idx) => {
+      const cleanName = generalizeSopName(psItem.name).suggested.slice(0, 120);
+      if (!cleanName || savedSkills.some((s) => s.name.trim().toLowerCase() === cleanName.toLowerCase())) return null;
+      const stepTitles = psItem.step_titles ?? [];
+      const stepIds = finalSteps
+        .filter((st) => st.kind === 'work' && stepTitles.some((t) => {
+          const clean = t.trim();
+          return clean.length > 0 && (st.title.includes(clean) || clean.includes(st.title));
+        }))
+        .map((st) => st.id);
+      const firstWork = finalSteps.find((st) => st.kind === 'work');
+      return {
+        id: `sp-${idx + 1}`,
+        name: cleanName,
+        description: (psItem.description ?? '').trim().slice(0, 300),
+        content: ((psItem.content ?? '').trim() || `# ${cleanName}\n\n${(psItem.description ?? '').trim()}`).slice(0, 12000),
+        stepIds: stepIds.length ? stepIds : firstWork ? [firstWork.id] : [],
+        reason: (psItem.reason ?? '').trim().slice(0, 400),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => !!x)
+    .slice(0, 6);
 
   const payload: UnderstoodPayload = {
     ...(Object.keys(refs).length ? { refs } : {}),
@@ -276,7 +315,9 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
       ? `用业务 SOP「${state.playbookTitle}」第 ${state.playbookVersion} 版`
       : chosen
         ? `${chosen.basis}${adapted ? '，AI 按这件事增改了步骤，等你核对' : ''}`
-        : '这件事还没有你审定过的 SOP，这几步是 AI 新拟的，等你核对',
+        : isDirectSkillMode
+          ? '这是一次单点专业任务，可直接按通用 Skill 执行，无需另建业务 SOP'
+          : '这件事还没有你审定过的 SOP，这几步是 AI 新拟的，等你核对',
     ...(fixed
       ? {}
       : chosen
@@ -293,12 +334,13 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
             steps: finalSteps,
             playbookId: null,
             playbookVersion: 1,
-            playbookTitle: '',
-            sopSource: 'new' as const,
+            playbookTitle: generalizedNewTitle,
+            sopSource: isDirectSkillMode ? ('skill' as const) : ('new' as const),
             sopDirty: false,
             sopWhy: (input.sop_why ?? '').slice(0, 500),
           }),
     ...(Object.keys(satisfiedAsks).length ? { satisfiedAsks } : {}),
+    ...(skillProposals.length ? { skillProposals } : {}),
   };
 
   let next: TaskState;
@@ -428,19 +470,26 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
       .catch(() => log('warn', 'agent.memory_used_failed', { count: usedRows.length }));
   }
 
-  let skillInfo: { title: string; text: string } | null = null;
-  if (step.skill) {
-    const ref = step.skill;
-    if (isSavedSkill(ref)) {
-      const sRow = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
-      if (!sRow.data) agentFail(`这一步引用的 Skill「${ref.name}」已经不在了，请提醒机主在工作台更新`);
-      skillInfo = { title: sRow.data.name, text: truncateSkill(sRow.data.content).text };
-    } else if (serverAuthMode() === 'local') {
-      const st = await db.from('workbench_settings').select('kb').maybeSingle();
-      const { readSkill } = await import('./skills.server');
-      skillInfo = await readSkill(ref, kbShape.parse(st.data?.kb ?? {}).skillDirs);
+  const loadedSkills: { title: string; text: string }[] = [];
+  const attachedSkills = stepSkillsOf(step);
+  if (attachedSkills.length > 0) {
+    let localDirs: string[] | null = null;
+    for (const ref of attachedSkills) {
+      if (isSavedSkill(ref)) {
+        const sRow = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
+        if (!sRow.data) agentFail(`这一步引用的 Skill「${ref.name}」已经不在了，请提醒机主在工作台更新`);
+        loadedSkills.push({ title: sRow.data.name, text: truncateSkill(sRow.data.content).text });
+      } else if (serverAuthMode() === 'local') {
+        if (localDirs === null) {
+          const st = await db.from('workbench_settings').select('kb').maybeSingle();
+          localDirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
+        }
+        const { readSkill } = await import('./skills.server');
+        loadedSkills.push(await readSkill(ref, localDirs));
+      }
     }
   }
+  const skillInfo = loadedSkills[0] ?? null;
 
   const { pastAnswers } = await import('./remarks.server');
   const answered = await pastAnswers(db, 20).catch(() => []);
@@ -468,6 +517,7 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
     supplements: scoped,
     steps_overview: curState.steps.map((s, i) => ({ index: i + 1, id: s.id, title: s.title, status: s.id === step.id ? 'doing' : s.status })),
     ...(skillInfo ? { skill: skillInfo } : {}),
+    ...(loadedSkills.length > 0 ? { skills: loadedSkills } : {}),
     previous_outputs: curState.outputs
       .filter((o) => o.stepId !== step.id)
       .map((o) => ({ step_id: o.stepId, title: o.title, content: o.content.slice(0, 8000), ...humanEdits(o) })),
@@ -525,8 +575,8 @@ export async function agentSubmitStepOutput({ db, userId }: Caller, input: Submi
       chars: totalChars,
     },
   ];
-  if (step.skill) {
-    calls.push({ kind: 'skill', name: step.skill.name.slice(0, 120), at: new Date().toISOString(), ok: true, chars: 0 });
+  for (const ref of stepSkillsOf(step)) {
+    calls.push({ kind: 'skill', name: ref.name.slice(0, 120), at: new Date().toISOString(), ok: true, chars: 0 });
   }
   for (const cc of input.connectorCalls ?? []) {
     const cname = cc.name.trim().slice(0, 120);

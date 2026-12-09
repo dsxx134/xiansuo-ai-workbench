@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, groupResultsByStep, isTerminalWorkflowStatus, parseCol, parseMode, partitionTreesByDone, resolveWorkflowStatus, scheduleBucketOf, setTaskViewRule, settleTaskProposal, sopProgressSummary, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
+import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, deferScheduleToTomorrow, effectiveTaskWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, groupResultsByStep, isTerminalWorkflowStatus, parentRollupOf, parseCol, parseMode, partitionTreesByDone, resolveWorkflowStatus, scheduleBucketOf, setTaskViewRule, settleTaskProposal, sopProgressSummary, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, todayDueTasks, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
 import { PRESET_CATEGORIES, buildTree, relateFolder, withPresets } from '@/lib/knowledge';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -465,5 +465,48 @@ describe('任务清单：HiFox 风格工作流状态与视图偏好保存', () =
     expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'decide' })).toBe('SOP：不销而销朋友圈日更 · 当前第 2/3 步（写成稿 · 待确认）');
     expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'confirm' })).toBe('SOP：不销而销朋友圈日更 · 尚未确认开始（共 3 步）');
     expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'done' })).toBe('SOP：不销而销朋友圈日更 · 全部 3 步已完成');
+  });
+
+  it('今日待开工提醒与母子状态联动：不漏掉今日未开工任务、L2 推进拉升 L1、全终态提示收口且尊重人工终态', () => {
+    const today = '2026-12-09';
+    const nowIso = '2026-12-09T19:00';
+    const overdueUnstarted = task(1, 'confirm', '2026-12-08', { priority: 'medium', dueDate: '2026-12-08T18:00' });
+    const todayRangeUnstarted = task(2, 'confirm', '2026-12-09', { priority: 'high', startAt: '2026-12-09T10:00', dueDate: '2026-12-13T21:00' });
+    const alreadyRunning = task(3, 'running', '2026-12-09', { startAt: '2026-12-09T10:00', dueDate: '2026-12-09T22:00' });
+    const tomorrowTask = task(4, 'confirm', '2026-12-09', { startAt: '2026-12-10T10:00', dueDate: '2026-12-10T18:00' });
+    const manualCanceled = task(5, 'confirm', '2026-12-09', { startAt: '2026-12-09T10:00', workflowStatus: 'canceled' });
+
+    // 即使 todayRangeUnstarted 到达开始日展示态变为 in_progress，因尚未真正开工（stage=confirm），仍被今日待开工捕获，且逾期排最前
+    const due = todayDueTasks([overdueUnstarted, todayRangeUnstarted, alreadyRunning, tomorrowTask, manualCanceled], today, nowIso);
+    expect(due.map((t) => t.id)).toEqual([id(1), id(2)]);
+
+    // 一键顺延明天保留起止跨度（4 天跨度顺延为 12-10 → 12-14）
+    expect(deferScheduleToTomorrow(todayRangeUnstarted, today)).toEqual({
+      startAt: '2026-12-10T10:00',
+      dueDate: '2026-12-14T21:00',
+    });
+
+    // 母子状态联动：任一 L2 推进中 -> L1 自动呈现 active/in_progress，且不再误报为「未开工」
+    const l1 = task(10, 'confirm', '2026-12-09', { startAt: '2026-12-09T09:00', dueDate: '2026-12-15T21:00' });
+    const l2a = task(11, 'running', '2026-12-09', { parentId: id(10), startAt: '2026-12-09T10:00' });
+    const l2b = task(12, 'confirm', '2026-12-09', { parentId: id(10), startAt: '2026-12-10T10:00' });
+    const rollupActive = parentRollupOf([l1, l2a, l2b], id(10), today);
+    expect(rollupActive.state).toBe('active');
+    expect(effectiveTaskWorkflowStatus(l1, [l1, l2a, l2b], today)).toBe('in_progress');
+    expect(todayDueTasks([l1, l2a, l2b], today, nowIso).map((t) => t.id)).toEqual([]);
+
+    // 全部 L2 到达终态（混合 done + canceled）-> L1 返回 ready_to_close 提示收口，绝不自动改成 done
+    const l2aDone = task(11, 'done', '2026-12-09', { parentId: id(10) });
+    const l2bCanceled = task(12, 'confirm', '2026-12-09', { parentId: id(10), workflowStatus: 'canceled' });
+    const rollupClose = parentRollupOf([l1, l2aDone, l2bCanceled], id(10), today);
+    expect(rollupClose.state).toBe('ready_to_close');
+    expect(rollupClose.doneCount).toBe(1);
+    expect(rollupClose.canceledCount).toBe(1);
+    expect(effectiveTaskWorkflowStatus(l1, [l1, l2aDone, l2bCanceled], today)).toBe('review');
+
+    // 机主手动将 L1 设为已取消或已完成 -> 尊重人工覆盖，不被联动冲掉
+    const l1Canceled = task(10, 'confirm', '2026-12-09', { workflowStatus: 'canceled' });
+    expect(parentRollupOf([l1Canceled, l2a], id(10), today).state).toBe('none');
+    expect(effectiveTaskWorkflowStatus(l1Canceled, [l1Canceled, l2a], today)).toBe('canceled');
   });
 });

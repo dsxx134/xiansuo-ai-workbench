@@ -44,7 +44,13 @@ export type SaveMemoryInput = {
 export type SettleMemoryInput = { id: string; status?: 'pending' | 'confirmed' | 'dismissed'; enabled?: boolean; rule?: string; category?: MemoryCategory };
 export type AdoptMemoryInput = { id: string; playbookId?: string; newSopTitle?: string; rule?: string; category?: MemoryCategory };
 export type MaterialDraft = { id?: string; kind: 'business' | 'client'; category: string; title: string; content: string; alias: string; real_name: string; expectedUpdatedAt?: string };
-export type TaskMetaEntry = { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null };
+export type TaskMetaEntry = {
+  parentId?: string | null;
+  startAt?: string | null;
+  dueDate?: string | null;
+  workflowStatus?: WorkflowStatus | null;
+  fanOutOrigin?: { sourceTaskId: string; sourceStepId: string; sourceItemId: string } | null;
+};
 export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[]; conflictMutedPairs: string[]; chatSessions: ChatSessionRecord[]; taskMeta: Record<string, TaskMetaEntry>; viewPrefs: ViewPrefs; systemDefaultSops: Partial<Record<'knowledge' | 'sop' | 'tasks', string | undefined>> }
 export interface ChatHandoff { target: 'sop' | 'knowledge' | 'tasks'; title: string; prompt: string; taskId?: string; playbookId?: string | null }
 export const materialName = (m: Material, demo: boolean) => (demo && m.kind === 'client' ? m.alias || '客户' : m.title);
@@ -82,8 +88,8 @@ interface Ctx {
   primaryEngine: PrimaryEngineConfig;
   runUnderstandNow: () => Promise<void>;
   runStepNow: () => Promise<void>;
-  // 把确认页里的步骤定成你自己的 SOP；已有相近的一套时先返回它们，让你选并入还是新建。
-  adoptSop: (o: { mode: 'new' | 'version' | 'original'; title?: string; targetId?: string; force?: boolean }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
+  // 把确认页里的步骤定成你自己的 SOP 或单点 Skill 直跑；已有相近的一套时先返回它们，让你选并入还是新建。
+  adoptSop: (o: { mode: 'new' | 'version' | 'original' | 'skill' | 'save_skills'; title?: string; targetId?: string; force?: boolean; saveSkills?: { proposalId?: string; name: string; content: string; stepIds: string[] }[] }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
   kbPaths: string[]; addFolder: (path: string) => Promise<boolean>;
   // 跨板块办事时记住从哪件事过来的，顶部留一条“回到刚才那件事”；也可带着上下文在目标板块开专门会话。
   returnTo: { taskId: string; label: string; confirm: boolean } | null; setReturnTo: (r: Ctx['returnTo']) => void;
@@ -416,7 +422,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
       if (!row || snap.busy || !userId) return { ok: false, similar: [] };
       setSaveStatus('保存中…');
       try {
-        const r = await sopAdopt({ data: { taskId: row.id, revision: row.revision, mode: o.mode, title: o.title ?? '', force: !!o.force, ...(o.targetId ? { targetId: o.targetId } : {}) } });
+        const r = await sopAdopt({ data: { taskId: row.id, revision: row.revision, mode: o.mode, title: o.title ?? '', force: !!o.force, ...(o.targetId ? { targetId: o.targetId } : {}), ...(o.saveSkills?.length ? { saveSkills: o.saveSkills } : {}) } });
         setSaveStatus(idle);
         if (!r.row) return { ok: false, similar: r.similar };
         await refresh(); notifyPeers(); return { ok: true, similar: [] };
@@ -511,12 +517,14 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
         const next = new Map(afterList.map((l) => [l.id, l]));
         const nextMeta: Record<string, TaskMetaEntry> = { ...curMeta };
         for (const l of afterList) {
-          if (l.parentId || l.startAt || l.dueDate || l.workflowStatus) {
+          const prevOrigin = curMeta[l.id]?.fanOutOrigin;
+          if (l.parentId || l.startAt || l.dueDate || l.workflowStatus || prevOrigin) {
             nextMeta[l.id] = {
               ...(l.parentId ? { parentId: l.parentId } : {}),
               ...(l.startAt ? { startAt: l.startAt } : {}),
               ...(l.dueDate ? { dueDate: l.dueDate } : {}),
               ...(l.workflowStatus ? { workflowStatus: l.workflowStatus } : {}),
+              ...(prevOrigin ? { fanOutOrigin: prevOrigin } : {}),
             };
           } else {
             delete nextMeta[l.id];

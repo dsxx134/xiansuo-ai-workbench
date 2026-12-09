@@ -12,7 +12,7 @@ import { StepBar, WorkflowStatusBadge, WorkflowStatusPicker } from '@/components
 import {
   HORIZONS, HORIZON_LABEL, HOURS, MAX_TASK_DEPTH, PRIORITIES, PRIORITY_LABEL, UNGROUPED,
   addDaysIso, addHoursIso, ancestorPath, canReparent, cleanProject, datePartOf, depthOf,
-  formatScheduleLabel, hourPartOf, nextHourIso,
+  formatScheduleLabel, hourPartOf, nextHourIso, parentRollupOf,
   type Horizon, type LayoutChange, type Priority, type Stage, type TreeTask, type WorkflowStatus,
 } from '@/lib/task-tree';
 import { useWorkbench } from '@/lib/workbench-store';
@@ -180,6 +180,13 @@ export function TaskCardSheet<T extends TaskCardNode>({
   }
 
   const children = allNodes.filter((n) => n.parentId === task.id);
+  const rollup = parentRollupOf(allNodes, task.id, today);
+  const derivedOverride = rollup.state === 'active' || rollup.state === 'ready_to_close' ? rollup.effectiveStatus : undefined;
+  const derivedHint = rollup.state === 'active'
+    ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
+    : rollup.state === 'ready_to_close'
+      ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
+      : undefined;
   const depth = depthOf(allNodes, task.id);
   const parentCandidates = allNodes.filter((cand) => cand.id === task.parentId || canReparent(allNodes, task.id, cand.id).ok);
   const results = wb.results.filter((r) => r.taskId === task.id);
@@ -263,6 +270,16 @@ export function TaskCardSheet<T extends TaskCardNode>({
                 进入执行页 <ArrowUpRight className="size-3.5" />
               </Link>
             </Button>
+            {rollup.state === 'ready_to_close' && !locked && (
+              <Button
+                type="button"
+                size="sm"
+                className="bg-success text-white hover:opacity-95"
+                onClick={() => onMove({ id: task.id, workflowStatus: 'done' })}
+              >
+                子任务已完结 · 确认收口
+              </Button>
+            )}
             {!locked && (
               <Button
                 type="button"
@@ -289,6 +306,8 @@ export function TaskCardSheet<T extends TaskCardNode>({
                   stage={task.stage}
                   schedule={{ startAt: task.startAt, dueDate: task.dueDate }}
                   today={today}
+                  derivedOverride={derivedOverride}
+                  derivedHint={derivedHint}
                   disabled={locked}
                   onChange={(ws) => onMove({ id: task.id, workflowStatus: ws })}
                 />

@@ -1,7 +1,7 @@
 import { defineTool } from '@lovable.dev/mcp-js';
 import { z } from 'zod';
 import { skillRefSchema } from '../../skills';
-import { stepToolBindingSchema } from '../../workbench-engine';
+import { stepFanOutSchema, stepToolBindingSchema } from '../../workbench-engine';
 import { withCaller } from '../run';
 
 const sopStepSchema = z.object({
@@ -17,7 +17,9 @@ const sopStepSchema = z.object({
   outputName: z.string().max(120).default(''),
   outputPath: z.string().max(130).default(''),
   skill: skillRefSchema.nullable().optional(),
+  skills: z.array(skillRefSchema).max(6).optional(),
   tools: z.array(stepToolBindingSchema).max(6).optional(),
+  fanOut: stepFanOutSchema.nullable().optional(),
 });
 
 export default defineTool({

@@ -473,14 +473,67 @@ export async function applyWorkspaceBundleImport(
     if (r.error) throw new Error('同步更新知识库资料失败，请重试');
   }
 
-  // 2a. SOP + 版本新增
+  // 2a. Skills 新增 / 原地更新 / 墓碑删除（先落 Skill，便于后续 SOP 步骤里的 Skill UUID 重映射）
+  const existingSkillIds = new Set(loaded.skills.map((s) => s.id));
+  const skillIdByNormName = new Map<string, string>(loaded.skills.map((s) => [norm(s.name), s.id]));
+  const skillIdByOldId = new Map<string, string>();
+  for (const sk of bundle.skills) {
+    const targetId = skillIdByNormName.get(norm(sk.name));
+    if (sk.id && targetId) skillIdByOldId.set(sk.id, targetId);
+  }
+  for (const sk of plan.skillsToInsert) {
+    const keepId = isUuid(sk.id) && !existingSkillIds.has(sk.id) ? sk.id : undefined;
+    const r = await db
+      .from('workbench_skills')
+      .insert({
+        ...(keepId ? { id: keepId } : {}),
+        owner_id: userId,
+        name: sk.name,
+        description: sk.description,
+        content: sk.content,
+        ...(sk.updated_at ? { updated_at: sk.updated_at } : {}),
+      })
+      .select('id')
+      .single();
+    if (r.error || !r.data) throw new Error(`导入 Skill《${sk.name}》失败`);
+    existingSkillIds.add(r.data.id);
+    skillIdByNormName.set(norm(sk.name), r.data.id);
+    if (sk.id) skillIdByOldId.set(sk.id, r.data.id);
+  }
+
+  for (const upd of plan.skillsToUpdate) {
+    const r = await db
+      .from('workbench_skills')
+      .update({
+        name: upd.name,
+        description: upd.description,
+        content: upd.content,
+        updated_at: upd.updated_at,
+      })
+      .eq('id', upd.id);
+    if (r.error) throw new Error(`同步更新 Skill《${upd.name}》失败`);
+    skillIdByNormName.set(norm(upd.name), upd.id);
+  }
+
+  if (plan.skillIdsToDelete.length) {
+    const dr = await db.from('workbench_skills').delete().in('id', plan.skillIdsToDelete);
+    if (dr.error) throw new Error('同步清理已删除 Skill 失败');
+  }
+
+  // 3a. SOP + 版本新增（两阶段：先建 playbook 行汇总 pbIdByOldId，再落版本以便步骤里的 fanOut.targetPlaybookId 与 Skill ID 完整重映射）
   const pbIdByNormTitle = new Map<string, string>();
   const existingPbIds = new Set<string>();
   for (const [id, title] of loaded.pbTitleById) {
     pbIdByNormTitle.set(norm(title), id);
     existingPbIds.add(id);
   }
+  const pbIdByOldId = new Map<string, string>();
+  for (const pb of bundle.playbooks) {
+    const hit = pbIdByNormTitle.get(norm(pb.title));
+    if (pb.id && hit) pbIdByOldId.set(pb.id, hit);
+  }
 
+  const insertedPlaybooks: { pb: (typeof plan.playbooksToInsert)[number]; newPbId: string }[] = [];
   for (const pb of plan.playbooksToInsert) {
     const keepId = isUuid(pb.id) && !existingPbIds.has(pb.id) ? pb.id : undefined;
     const ins = await db
@@ -500,12 +553,46 @@ export async function applyWorkspaceBundleImport(
     const newPbId = ins.data.id;
     existingPbIds.add(newPbId);
     pbIdByNormTitle.set(norm(pb.title), newPbId);
+    if (pb.id) pbIdByOldId.set(pb.id, newPbId);
+    insertedPlaybooks.push({ pb, newPbId });
+  }
 
+  const remapSkillRef = (ref: { id: string; name: string } | { dir: string; name: string }) => {
+    if ('dir' in ref) return ref;
+    const mapped = skillIdByOldId.get(ref.id) ?? skillIdByNormName.get(norm(ref.name));
+    return mapped ? { ...ref, id: mapped } : ref;
+  };
+  const remapVersionSteps = (rawSteps: (typeof plan.playbooksToInsert)[number]['versions'][number]['steps']) => {
+    const normList = rawSteps.length ? normalizeSteps(rawSteps) : rawSteps;
+    return normList.map((st) => {
+      const nextSkill = st.skill ? remapSkillRef(st.skill) : null;
+      const nextSkills = st.skills?.length ? st.skills.map(remapSkillRef) : undefined;
+      const nextFanOut = st.fanOut
+        ? {
+            ...st.fanOut,
+            targetPlaybookId: st.fanOut.targetPlaybookId
+              ? (pbIdByOldId.get(st.fanOut.targetPlaybookId)
+                ?? (st.fanOut.targetPlaybookTitle ? pbIdByNormTitle.get(norm(st.fanOut.targetPlaybookTitle)) : undefined)
+                ?? st.fanOut.targetPlaybookId)
+              : null,
+            targetSkills: st.fanOut.targetSkills.map(remapSkillRef),
+          }
+        : undefined;
+      return {
+        ...st,
+        skill: nextSkill,
+        ...(nextSkills ? { skills: nextSkills } : {}),
+        ...(nextFanOut ? { fanOut: nextFanOut } : {}),
+      };
+    });
+  };
+
+  for (const { pb, newPbId } of insertedPlaybooks) {
     const verRows = pb.versions.map((v) => ({
       owner_id: userId,
       playbook_id: newPbId,
       version: v.version,
-      steps: asJson(v.steps.length ? normalizeSteps(v.steps) : v.steps),
+      steps: asJson(remapVersionSteps(v.steps)),
       change_note: v.change_note || '全工作台同步导入',
       ...(v.created_at ? { created_at: v.created_at } : {}),
     }));
@@ -513,14 +600,14 @@ export async function applyWorkspaceBundleImport(
     if (vr.error) throw new Error(`导入 SOP《${pb.title}》版本失败`);
   }
 
-  // 2b. SOP 版本链原地升级与状态收敛（带乐观 revision 校验，步骤经 normalizeSteps 守住高风险确认红线）
+  // 3b. SOP 版本链原地升级与状态收敛（带乐观 revision 校验，步骤经 normalizeSteps 守住高风险确认红线）
   for (const upd of plan.playbooksToUpdate) {
     if (upd.versionsToInsert.length) {
       const verRows = upd.versionsToInsert.map((v) => ({
         owner_id: userId,
         playbook_id: upd.id,
         version: v.version,
-        steps: asJson(v.steps.length ? normalizeSteps(v.steps) : v.steps),
+        steps: asJson(remapVersionSteps(v.steps)),
         change_note: v.change_note || '跨端同步版本',
         ...(v.created_at ? { created_at: v.created_at } : {}),
       }));
@@ -540,46 +627,10 @@ export async function applyWorkspaceBundleImport(
     if (pr.error) throw new Error('同步更新 SOP 状态失败');
   }
 
-  // 2c. SOP 墓碑删除
+  // 3c. SOP 墓碑删除
   if (plan.playbookIdsToDelete.length) {
     const dr = await db.from('workbench_playbooks').delete().in('id', plan.playbookIdsToDelete);
     if (dr.error) throw new Error('同步清理已删除 SOP 失败');
-  }
-
-  // 3a. Skills 新增
-  const existingSkillIds = new Set(loaded.skills.map((s) => s.id));
-  for (const sk of plan.skillsToInsert) {
-    const keepId = isUuid(sk.id) && !existingSkillIds.has(sk.id) ? sk.id : undefined;
-    if (keepId) existingSkillIds.add(keepId);
-    const r = await db.from('workbench_skills').insert({
-      ...(keepId ? { id: keepId } : {}),
-      owner_id: userId,
-      name: sk.name,
-      description: sk.description,
-      content: sk.content,
-      ...(sk.updated_at ? { updated_at: sk.updated_at } : {}),
-    });
-    if (r.error) throw new Error(`导入 Skill《${sk.name}》失败`);
-  }
-
-  // 3b. Skills 原地更新
-  for (const upd of plan.skillsToUpdate) {
-    const r = await db
-      .from('workbench_skills')
-      .update({
-        name: upd.name,
-        description: upd.description,
-        content: upd.content,
-        updated_at: upd.updated_at,
-      })
-      .eq('id', upd.id);
-    if (r.error) throw new Error(`同步更新 Skill《${upd.name}》失败`);
-  }
-
-  // 3c. Skills 墓碑删除
-  if (plan.skillIdsToDelete.length) {
-    const dr = await db.from('workbench_skills').delete().in('id', plan.skillIdsToDelete);
-    if (dr.error) throw new Error('同步清理已删除 Skill 失败');
   }
 
   // 4a. 记忆偏好新增
@@ -746,7 +797,17 @@ export async function applyWorkspaceBundleImport(
   for (const [rawId, meta] of Object.entries(plan.taskMetaToMerge)) {
     const tid = taskIdByOldId.get(rawId) ?? rawId;
     const mappedParent = meta.parentId ? (taskIdByOldId.get(meta.parentId) ?? meta.parentId) : meta.parentId;
-    remappedTaskMeta[tid] = { ...meta, ...(mappedParent !== undefined ? { parentId: mappedParent } : {}) };
+    const mappedOrigin = meta.fanOutOrigin
+      ? {
+          ...meta.fanOutOrigin,
+          sourceTaskId: taskIdByOldId.get(meta.fanOutOrigin.sourceTaskId) ?? meta.fanOutOrigin.sourceTaskId,
+        }
+      : meta.fanOutOrigin;
+    remappedTaskMeta[tid] = {
+      ...meta,
+      ...(mappedParent !== undefined ? { parentId: mappedParent } : {}),
+      ...(mappedOrigin !== undefined ? { fanOutOrigin: mappedOrigin } : {}),
+    };
   }
   const tombstonesChanged =
     JSON.stringify(plan.tombstonesMerged) !== JSON.stringify(loaded.kb.syncTombstones);

@@ -42,13 +42,15 @@ export function WorkflowStatusBadge({
   stage,
   schedule,
   today,
+  derivedOverride,
 }: {
   status?: WorkflowStatus | null | undefined;
   stage: Stage;
   schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null | undefined;
   today?: string | undefined;
+  derivedOverride?: WorkflowStatus | undefined;
 }) {
-  const resolved = resolveWorkflowStatus(status, stage, schedule, today);
+  const resolved = derivedOverride ?? resolveWorkflowStatus(status, stage, schedule, today);
   const s = WORKFLOW_STATUS_STYLE[resolved];
   const Icon = s.icon;
   return (
@@ -64,6 +66,8 @@ export function WorkflowStatusPicker({
   stage,
   schedule,
   today,
+  derivedOverride,
+  derivedHint,
   disabled = false,
   compact = false,
   onChange,
@@ -72,13 +76,15 @@ export function WorkflowStatusPicker({
   stage: Stage;
   schedule?: Pick<Layout, 'startAt' | 'dueDate'> | null | undefined;
   today?: string | undefined;
+  derivedOverride?: WorkflowStatus | undefined;
+  derivedHint?: string | undefined;
   disabled?: boolean | undefined;
   compact?: boolean | undefined;
   onChange: (next: WorkflowStatus | null) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const resolved = resolveWorkflowStatus(status, stage, schedule, today);
-  const autoBySchedule = !status && stage === 'confirm' && resolved === 'in_progress';
+  const resolved = derivedOverride ?? resolveWorkflowStatus(status, stage, schedule, today);
+  const autoBySchedule = !status && !derivedOverride && stage === 'confirm' && resolved === 'in_progress';
   const s = WORKFLOW_STATUS_STYLE[resolved];
   const Icon = s.icon;
   return (
@@ -90,11 +96,13 @@ export function WorkflowStatusPicker({
           data-testid="workflow-status-trigger"
           aria-label={`任务状态：${WORKFLOW_STATUS_LABEL[resolved]}，点一下切换`}
           title={
-            status
-              ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（手动设定，点一下切换）`
-              : autoBySchedule
-                ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（已到计划开始日，自动进入进行中，点一下可改）`
-                : `状态：${WORKFLOW_STATUS_LABEL[resolved]}（按步骤与日期自动判断，点一下可改）`
+            derivedHint
+              ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（${derivedHint}，点一下可手动调整）`
+              : status
+                ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（手动设定，点一下切换）`
+                : autoBySchedule
+                  ? `状态：${WORKFLOW_STATUS_LABEL[resolved]}（已到计划开始日，自动进入进行中，点一下可改）`
+                  : `状态：${WORKFLOW_STATUS_LABEL[resolved]}（按步骤与日期自动判断，点一下可改）`
           }
           onClick={(e) => e.stopPropagation()}
           className={`inline-flex shrink-0 items-center gap-1 rounded-full border font-medium transition-colors ${s.pill} ${

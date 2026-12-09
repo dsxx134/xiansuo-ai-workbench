@@ -19,6 +19,8 @@ import { findDuplicates, type DupDoc } from './knowledge-dedupe';
 import { buildPositiveEvidence, dedupeRuleKey, memoryExemplar, memorySignal, normalizeCategory } from './memory-preferences';
 import { kbShape } from './settings-shape';
 import { SAVED_SKILL_LIMIT, savedSkillFields, savedSkillInput, truncateSkill, type SkillRef } from './skills';
+import { stepSkillsOf } from './sop-skill';
+import { DATETIME_RE, HORIZONS, PRIORITIES, canReparent, cleanProject, type Layout } from './task-tree';
 import { TUNE_TARGETS, isNewSopRef, settleTarget } from './tuning';
 import {
   initialTask,
@@ -28,6 +30,7 @@ import {
   similarSops,
   stepSchema,
   upgradeState,
+  type StepFanOut,
   type StepToolBinding,
   type WorkflowStep,
 } from './workbench-engine';
@@ -76,22 +79,52 @@ export async function agentListTasks({ db }: Caller, input: number | { limit?: n
     .select('id,title,project,priority,horizon,revision,state,updated_at')
     .order('updated_at', { ascending: false });
   q = offset > 0 ? q.range(offset, offset + limit - 1) : q.limit(limit);
-  const r = await q;
+  const [r, st] = await Promise.all([q, db.from('workbench_settings').select('kb').maybeSingle()]);
   if (r.error) agentFail('读取任务失败');
-  return (r.data ?? []).map(taskBrief);
+  const taskMeta = kbShape.parse(st.data?.kb ?? {}).taskMeta;
+  return (r.data ?? []).map((row) => {
+    const m = taskMeta[row.id];
+    return {
+      ...taskBrief(row),
+      parent_id: m?.parentId ?? null,
+      start_at: m?.startAt ?? null,
+      due_date: m?.dueDate ?? null,
+      workflow_status: m?.workflowStatus ?? null,
+      ...(m?.fanOutOrigin ? { fan_out_origin: m.fanOutOrigin } : {}),
+    };
+  });
 }
 
 export async function agentGetTask({ db }: Caller, id: string) {
-  const r = await db
-    .from('workbench_tasks')
-    .select('id,title,project,priority,horizon,revision,state,updated_at')
-    .eq('id', validUuid(id))
-    .maybeSingle();
+  const tid = validUuid(id);
+  const [r, st] = await Promise.all([
+    db
+      .from('workbench_tasks')
+      .select('id,title,project,priority,horizon,revision,state,updated_at')
+      .eq('id', tid)
+      .maybeSingle(),
+    db.from('workbench_settings').select('kb').maybeSingle(),
+  ]);
   if (r.error) agentFail('读取任务失败');
   if (!r.data) agentFail('没找到这件事');
+  const taskMeta = kbShape.parse(st.data?.kb ?? {}).taskMeta;
+  const meta = taskMeta[r.data.id];
+  const rawChildIds = Object.entries(taskMeta).filter(([, m]) => m.parentId === r.data!.id).map(([cid]) => cid);
+  let childIds: string[] = [];
+  if (rawChildIds.length) {
+    const aliveRes = await db.from('workbench_tasks').select('id').in('id', rawChildIds);
+    const aliveSet = new Set((aliveRes.data ?? []).map((x) => x.id));
+    childIds = rawChildIds.filter((cid) => aliveSet.has(cid));
+  }
   const s = upgradeState(r.data.state);
   return {
     ...taskBrief(r.data),
+    parent_id: meta?.parentId ?? null,
+    start_at: meta?.startAt ?? null,
+    due_date: meta?.dueDate ?? null,
+    workflow_status: meta?.workflowStatus ?? null,
+    ...(meta?.fanOutOrigin ? { fan_out_origin: meta.fanOutOrigin } : {}),
+    child_ids: childIds,
     request: s.input,
     answer: s.answer,
     supplements: s.supplements,
@@ -116,6 +149,7 @@ export async function agentGetTask({ db }: Caller, id: string) {
       sop_source: s.sopSource,
       sop_dirty: s.sopDirty,
     },
+    ...(s.skillProposals?.length ? { skill_proposals: s.skillProposals } : {}),
     decisions: s.decisions
       .filter((d) => !d.resolved)
       .map((d) => ({ id: d.id, kind: d.kind, title: d.title, context: d.context, options: d.options })),
@@ -128,6 +162,8 @@ export async function agentGetTask({ db }: Caller, id: string) {
       needs: x.needs,
       output: x.output,
       skill: x.skill ?? null,
+      skills: stepSkillsOf(x),
+      ...(x.fanOut?.enabled ? { fanOut: x.fanOut } : {}),
       needs_owner_confirmation: x.requiresConfirmation,
       pause_on_question: x.pauseOnQuestion,
       ask_owner_first: x.ask,
@@ -211,6 +247,8 @@ export async function agentGetSop({ db }: Caller, id: string) {
       needs: s.needs,
       output: s.output,
       skill: s.skill ?? null,
+      skills: stepSkillsOf(s),
+      ...(s.fanOut?.enabled ? { fanOut: s.fanOut } : {}),
       needs_owner_confirmation: s.requiresConfirmation,
       pause_on_question: s.pauseOnQuestion,
       ask_owner_first: s.ask,
@@ -238,7 +276,9 @@ export interface DraftSopStepInput {
   outputName?: string | undefined;
   outputPath?: string | undefined;
   skill?: SkillRef | null | undefined;
+  skills?: SkillRef[] | undefined;
   tools?: StepToolBinding[] | undefined;
+  fanOut?: StepFanOut | null | undefined;
 }
 
 export async function agentDraftSop(
@@ -256,9 +296,10 @@ export async function agentDraftSop(
   const title = input.title.trim().slice(0, 120);
   if (!title) agentFail('请填写 SOP 名称');
   const note = input.note.trim().slice(0, 2000) || '由外部 Agent 起草';
-  const prevSkills = new Map<string, SkillRef | null>();
+  const prevSkills = new Map<string, SkillRef[]>();
   const prevTools = new Map<string, StepToolBinding[]>();
-  if (input.playbook_id && (input.steps.some((s) => s.skill === undefined) || input.steps.some((s) => s.tools === undefined))) {
+  const prevFanOut = new Map<string, StepFanOut | null>();
+  if (input.playbook_id && input.steps.some((s) => (s.skill === undefined && s.skills === undefined) || s.tools === undefined || s.fanOut === undefined)) {
     const pid = validUuid(input.playbook_id);
     const p = await db
       .from('workbench_playbooks')
@@ -276,8 +317,9 @@ export async function agentDraftSop(
       if (current) {
         try {
           for (const prev of z.array(stepSchema).parse(current.steps)) {
-            prevSkills.set(prev.id, prev.skill ?? null);
+            prevSkills.set(prev.id, stepSkillsOf(prev));
             if (prev.tools?.length) prevTools.set(prev.id, prev.tools);
+            if (prev.fanOut?.enabled) prevFanOut.set(prev.id, prev.fanOut);
           }
         } catch {
           // 忽略旧版非标准步骤解析错误，避免阻塞出新版
@@ -289,6 +331,10 @@ export async function agentDraftSop(
     input.steps.map((s, i) => {
       const stepId = s.id?.trim() || `s${i + 1}`;
       const tools = s.tools !== undefined ? s.tools : prevTools.get(stepId);
+      const fanOut = s.fanOut !== undefined ? s.fanOut : prevFanOut.get(stepId);
+      const mergedSkills = s.skills !== undefined || s.skill !== undefined
+        ? stepSkillsOf({ skill: s.skill, skills: s.skills })
+        : (prevSkills.get(stepId) ?? []);
       return stepSchema.parse({
         id: stepId,
         title: s.title.trim().slice(0, 120),
@@ -301,8 +347,10 @@ export async function agentDraftSop(
         output: s.output ?? '文档',
         outputName: (s.outputName ?? '').slice(0, 120),
         outputPath: cleanCategory(s.outputPath ?? ''),
-        skill: s.skill !== undefined ? s.skill : (prevSkills.get(stepId) ?? null),
+        skill: mergedSkills[0] ?? null,
+        ...(mergedSkills.length ? { skills: mergedSkills } : {}),
         ...(tools?.length ? { tools } : {}),
+        ...(fanOut?.enabled ? { fanOut } : {}),
       });
     }),
   );
@@ -757,16 +805,97 @@ export async function agentReadResult({ db }: Caller, id: string) {
   return r.data;
 }
 
-// 只是把事情放进任务清单：理解、定 SOP、开始，都要机主本人在工作台里点。
-export async function agentCreateTask({ db, userId }: Caller, input: string) {
-  const state = initialTask(input, {});
+// 只是把事情放进任务清单（可选挂接母任务与排期）：理解、定 SOP/Skill、开始，都要机主本人在工作台里点。
+export async function agentCreateTask(
+  { db, userId }: Caller,
+  raw: string | {
+    request: string;
+    parent_id?: string | undefined;
+    start_at?: string | undefined;
+    due_date?: string | undefined;
+    project?: string | undefined;
+    priority?: (typeof PRIORITIES)[number] | undefined;
+    horizon?: (typeof HORIZONS)[number] | undefined;
+    fan_out_origin?: { source_task_id: string; source_step_id: string; source_item_id: string } | undefined;
+  },
+) {
+  const input = typeof raw === 'string' ? { request: raw } : raw;
+  const text = input.request.trim();
+  if (!text) agentFail('请填写任务内容');
+  const startAt = input.start_at ? (DATETIME_RE.test(input.start_at) ? input.start_at : agentFail('start_at 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM')) : undefined;
+  const dueDate = input.due_date ? (DATETIME_RE.test(input.due_date) ? input.due_date : agentFail('due_date 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM')) : undefined;
+  const fanOutOrigin = input.fan_out_origin
+    ? {
+        sourceTaskId: validUuid(input.fan_out_origin.source_task_id),
+        sourceStepId: input.fan_out_origin.source_step_id.trim().slice(0, 80),
+        sourceItemId: input.fan_out_origin.source_item_id.trim().slice(0, 80),
+      }
+    : undefined;
+  if (fanOutOrigin && (!fanOutOrigin.sourceStepId || !fanOutOrigin.sourceItemId)) {
+    agentFail('fan_out_origin 必须包含有效的 source_step_id 与 source_item_id');
+  }
+
+  let parentId: string | undefined;
+  let existingKb: ReturnType<typeof kbShape.parse> | null = null;
+  if (input.parent_id || startAt || dueDate || fanOutOrigin) {
+    const [stRes, allTaskIdsRes] = await Promise.all([
+      db.from('workbench_settings').select('kb').maybeSingle(),
+      input.parent_id ? db.from('workbench_tasks').select('id').limit(2000) : Promise.resolve({ data: [], error: null }),
+    ]);
+    if (stRes.error || allTaskIdsRes.error) agentFail('校验任务层级失败');
+    existingKb = kbShape.parse(stRes.data?.kb ?? {});
+    if (input.parent_id) {
+      parentId = validUuid(input.parent_id);
+      const ownedIds = new Set((allTaskIdsRes.data ?? []).map((x) => x.id));
+      if (!ownedIds.has(parentId)) agentFail('没找到目标母任务，或无权挂接到该任务');
+      const fakeId = '00000000-0000-4000-8000-000000000000';
+      const items: Pick<Layout, 'id' | 'parentId'>[] = [
+        ...(allTaskIdsRes.data ?? []).map((x) => ({ id: x.id, parentId: existingKb!.taskMeta[x.id]?.parentId ?? null })),
+        { id: fakeId, parentId: null },
+      ];
+      const chk = canReparent(items, fakeId, parentId);
+      if (!chk.ok) agentFail(chk.reason ?? '母子层级校验未通过');
+    }
+  }
+
+  const state = initialTask(text, {});
   const r = await db
     .from('workbench_tasks')
-    .insert({ owner_id: userId, title: input.slice(0, 40), state: asJson(state) })
+    .insert({
+      owner_id: userId,
+      title: text.slice(0, 40),
+      ...(input.project ? { project: cleanProject(input.project) } : {}),
+      ...(input.priority ? { priority: input.priority } : {}),
+      ...(input.horizon ? { horizon: input.horizon } : {}),
+      state: asJson(state),
+    })
     .select('id,title,project,priority,horizon,revision,state,updated_at')
     .single();
-  if (r.error) agentFail('没有建成，请重试');
-  return taskBrief(r.data!);
+  if (r.error || !r.data) agentFail('没有建成，请重试');
+
+  if (existingKb && (parentId || startAt || dueDate || fanOutOrigin)) {
+    const now = new Date().toISOString();
+    const nextMeta = {
+      ...existingKb.taskMeta,
+      [r.data.id]: {
+        ...(parentId ? { parentId } : {}),
+        ...(startAt ? { startAt } : {}),
+        ...(dueDate ? { dueDate } : {}),
+        ...(fanOutOrigin ? { fanOutOrigin } : {}),
+        updatedAt: now,
+      },
+    };
+    const up = await db.from('workbench_settings').upsert({ owner_id: userId, kb: asJson({ ...existingKb, taskMeta: nextMeta }), updated_at: now });
+    if (up.error) agentFail('任务已创建，但母子层级或排期保存失败');
+  }
+
+  return {
+    ...taskBrief(r.data),
+    parent_id: parentId ?? null,
+    start_at: startAt ?? null,
+    due_date: dueDate ?? null,
+    ...(fanOutOrigin ? { fan_out_origin: fanOutOrigin } : {}),
+  };
 }
 
 // 机主的 Skill：账号里保存的，加上本机版接入的文件夹（只读名称与说明，不返回正文）。
