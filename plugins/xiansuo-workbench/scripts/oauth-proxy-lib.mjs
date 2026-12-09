@@ -237,6 +237,26 @@ h1{font-size:20px;margin:0 0 10px;color:${color}}p{font-size:14px;color:#475569;
 <body><div class="card"><h1>${title}</h1><p>${body}</p></div></body></html>`;
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
+function isLockOwnerDead(lockPath) {
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const pid = Number(info?.pid);
+    return Number.isInteger(pid) && pid > 0 && !isPidAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
 function tryAcquireLock(lockPath, staleMs) {
   mkdirSync(dirname(lockPath), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -249,7 +269,7 @@ function tryAcquireLock(lockPath, staleMs) {
       if (e?.code !== 'EEXIST') return false;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > staleMs) {
+        if (Date.now() - st.mtimeMs > staleMs || isLockOwnerDead(lockPath)) {
           unlinkSync(lockPath);
           continue;
         }
@@ -277,7 +297,7 @@ async function waitForPeerLogin(serverUrl, storePath, lockPath, prevUpdatedAt, t
     if (entry?.accessToken && entry.updatedAt !== prevUpdatedAt && (!entry.expiresAt || entry.expiresAt > Date.now())) {
       return entry;
     }
-    if (!existsSync(lockPath)) return null;
+    if (!existsSync(lockPath) || isLockOwnerDead(lockPath)) return null;
     await new Promise((r) => setTimeout(r, 350));
   }
   return null;
