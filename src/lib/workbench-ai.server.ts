@@ -16,7 +16,8 @@ import { validateAndBuildStepOutput } from './step-output-validator';
 import { kbShape } from './settings-shape';
 import { TARGET_LABEL, TUNE_ITEM_LIMIT, TUNE_TARGETS, fallbackItem, isNewSopRef, recordUse, settleTarget, tuneItemSchema, tuneOutputSchema } from './tuning';
 import { KIND_LABEL as REMARK_KIND_LABEL, threadsOfTask } from './remark-graph';
-import { isSavedSkill, truncateSkill, type ExternalCall } from './skills';
+import { isSavedSkill, truncateSkill, type ExternalCall, type SkillRef } from './skills';
+import { generalizeSopName, stepSkillsOf } from './sop-skill';
 import { serverAuthMode } from './hosting';
 import { makeSessionTitle, recordSessionMessages, taskScope, type ChatSessionRecord } from './chat-sessions';
 
@@ -118,16 +119,54 @@ const stepJson = {
   properties: {
     title: { type: 'string' }, detail: { type: 'string' }, kind: { type: 'string', enum: ['work', 'publish', 'contact', 'spend'] },
     requiresConfirmation: { type: 'boolean' }, pauseOnQuestion: { type: 'boolean' }, needs: { type: 'array', items: { type: 'string', enum: [...MATERIAL_KINDS] } }, output: { type: 'string', enum: [...OUTPUT_KINDS] }, ask: { type: 'string' }, outputName: { type: 'string' }, outputPath: { type: 'string' },
+    skill_ids: { type: 'array', items: { type: 'string' } },
   },
-  required: ['title', 'detail', 'kind', 'requiresConfirmation', 'pauseOnQuestion', 'needs', 'output', 'ask', 'outputName', 'outputPath'], additionalProperties: false,
+  required: ['title', 'detail', 'kind', 'requiresConfirmation', 'pauseOnQuestion', 'needs', 'output', 'ask', 'outputName', 'outputPath', 'skill_ids'], additionalProperties: false,
 };
-const aiStep = stepSchema.omit({ id: true });
-const withIds = (steps: z.infer<typeof aiStep>[], prefix: string): WorkflowStep[] => normalizeSteps(steps.map((s, i) => ({ ...s, title: s.title.slice(0, 120), detail: s.detail.slice(0, 2000), ask: s.ask.slice(0, 500), outputName: s.outputName.slice(0, 120), outputPath: cleanCategory(s.outputPath), id: `${prefix}${i + 1}` })));
-const STEP_RULES = `每个步骤：title 用老板听得懂的业务语言；detail 写清这一步具体做什么、成果要包含什么；needs 填这一步要用到的资料类别（business=老板自己的业务资料，client=客户资料，knowledge=知识库里的其他文件，可为空）；ask 填开始这一步之前必须由老板本人补充的信息、判断或材料（一句话写清要他给什么），AI 能依据已有资料直接做的步骤填空字符串；output 填成果类型；outputName 填这一步交出的产出物叫什么（12 字以内的通用名称，例如“获客卡点分析”，不带具体客户名）；outputPath 填这份产出物存进知识库的哪个分类，写成“一级/二级”，一级优先用已有分类（${PRESET_CATEGORIES.join('、')}，以及给出的“知识库已有分类”），确实都不合适才起新的；对外发布、联系客户、花钱的步骤这两项填空字符串；涉及对外发布、联系客户、花钱的步骤，kind 分别填 publish、contact、spend，其余填 work；需要老板看过才能往下走的步骤 requiresConfirmation 填 true；不用老板确认但有疑问必须当场停、不能先占位往下走的步骤 pauseOnQuestion 填 true，其余填 false。`;
+const aiStep = stepSchema.omit({ id: true }).extend({ skill_ids: z.array(z.string()).catch([]).default([]) });
+const withIds = (steps: (Omit<WorkflowStep, 'id'> & { skill_ids?: string[] | undefined })[], prefix: string, skillById: ReadonlyMap<string, SkillRef> = new Map()): WorkflowStep[] =>
+  normalizeSteps(steps.map((s, i) => {
+    const { skill_ids, ...rest } = s;
+    const matchedSkills = [...new Set(skill_ids ?? [])].map((sid) => skillById.get(sid)).filter((x): x is SkillRef => !!x).slice(0, 6);
+    const mergedSkills = stepSkillsOf({ skill: rest.skill, skills: [...(rest.skills ?? []), ...matchedSkills] }).slice(0, 6);
+    return {
+      ...rest,
+      title: rest.title.slice(0, 120),
+      detail: rest.detail.slice(0, 2000),
+      ask: rest.ask.slice(0, 500),
+      outputName: rest.outputName.slice(0, 120),
+      outputPath: cleanCategory(rest.outputPath),
+      skill: mergedSkills[0] ?? null,
+      ...(mergedSkills.length ? { skills: mergedSkills } : {}),
+      id: `${prefix}${i + 1}`,
+    };
+  }));
+const STEP_RULES = `每个步骤：title 用老板听得懂的业务语言；detail 写清这一步具体做什么、成果要包含什么；needs 填这一步要用到的资料类别（business=老板自己的业务资料，client=客户资料，knowledge=知识库里的其他文件，可为空）；ask 填开始这一步之前必须由老板本人补充的信息、判断或材料（一句话写清要他给什么），AI 能依据已有资料直接做的步骤填空字符串；output 填成果类型；outputName 填这一步交出的产出物叫什么（12 字以内的通用名称，例如“获客卡点分析”，不带具体客户名）；outputPath 填这份产出物存进知识库的哪个分类，写成“一级/二级”，一级优先用已有分类（${PRESET_CATEGORIES.join('、')}，以及给出的“知识库已有分类”），确实都不合适才起新的；对外发布、联系客户、花钱的步骤这两项填空字符串；skill_ids 从“已有的Skill”里选出这一步适用的 Skill id（可 0 个、1 个或多个，没匹配到就填空数组）；涉及对外发布、联系客户、花钱的步骤，kind 分别填 publish、contact、spend，其余填 work；需要老板看过才能往下走的步骤 requiresConfirmation 填 true；不用老板确认但有疑问必须当场停、不能先占位往下走的步骤 pauseOnQuestion 填 true，其余填 false。`;
 
 const PLACING = 'project 填这件事属于哪个项目：“已有项目”里有贴合的就原样用它的名称，没有就起一个 12 字以内的项目名（按业务线或长期目标来起，例如“内容获客”“客户交付”），不要把单独一件事的名字当项目名。priority：high=有人在等或今天就该推进，medium=本周内，low=不急。horizon：short=几天内能做完，long=要持续多周推进。';
+const proposedSkillJson = {
+  type: 'object',
+  properties: {
+    name: { type: 'string' },
+    description: { type: 'string' },
+    content: { type: 'string' },
+    step_titles: { type: 'array', items: { type: 'string' } },
+    reason: { type: 'string' },
+  },
+  required: ['name', 'description', 'content', 'step_titles', 'reason'],
+  additionalProperties: false,
+};
 const understandOutput = z.object({
   title: z.string(), goal: z.string(), known: z.array(z.string()), deliverables: z.array(z.string()), playbook: z.string().nullable(), adapt: z.boolean(), sop_why: z.string(),
+  execution_mode: z.enum(['sop', 'skill']).catch('sop').default('sop'),
+  sop_title: z.string().catch('').default(''),
+  proposed_skills: z.array(z.object({
+    name: z.string(),
+    description: z.string().catch('').default(''),
+    content: z.string().catch('').default(''),
+    step_titles: z.array(z.string()).catch([]).default([]),
+    reason: z.string().catch('').default(''),
+  })).catch([]).default([]),
   steps: z.array(aiStep), material_ids: z.array(z.string()), question: z.string().nullable(), question_why: z.string(), options: z.array(z.string()), more_questions: z.array(z.string()).catch([]).default([]),
   project: z.string(), priority: z.enum(PRIORITIES), horizon: z.enum(HORIZONS),
   known_basis: z.array(z.object({ i: z.number().int(), from: z.enum(['material', 'said', 'guess']).catch('guess'), material_ids: z.array(z.string()).default([]) })).default([]),
@@ -137,13 +176,17 @@ const understandJson = {
   type: 'object',
   properties: {
     title: { type: 'string' }, goal: { type: 'string' }, known: { type: 'array', items: { type: 'string' } }, deliverables: { type: 'array', items: { type: 'string' } },
-    playbook: { type: ['string', 'null'] }, adapt: { type: 'boolean' }, sop_why: { type: 'string' }, steps: { type: 'array', items: stepJson }, material_ids: { type: 'array', items: { type: 'string' } },
+    playbook: { type: ['string', 'null'] }, adapt: { type: 'boolean' }, sop_why: { type: 'string' },
+    execution_mode: { type: 'string', enum: ['sop', 'skill'] },
+    sop_title: { type: 'string' },
+    proposed_skills: { type: 'array', items: proposedSkillJson },
+    steps: { type: 'array', items: stepJson }, material_ids: { type: 'array', items: { type: 'string' } },
     question: { type: ['string', 'null'] }, question_why: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, more_questions: { type: 'array', items: { type: 'string' } },
     project: { type: 'string' }, priority: { type: 'string', enum: [...PRIORITIES] }, horizon: { type: 'string', enum: [...HORIZONS] },
     known_basis: { type: 'array', items: { type: 'object', properties: { i: { type: 'integer' }, from: { type: 'string', enum: ['material', 'said', 'guess'] }, material_ids: { type: 'array', items: { type: 'string' } } }, required: ['i', 'from', 'material_ids'], additionalProperties: false } },
     ask_checks: { type: 'array', items: { type: 'object', properties: { step_title: { type: 'string' }, status: { type: 'string', enum: ['satisfied', 'partial', 'missing'] }, basis: { type: 'string' }, missing: { type: 'string' } }, required: ['step_title', 'status', 'basis', 'missing'], additionalProperties: false } },
   },
-  required: ['known_basis', 'ask_checks', 'title', 'goal', 'known', 'deliverables', 'playbook', 'adapt', 'sop_why', 'steps', 'material_ids', 'question', 'question_why', 'options', 'more_questions', 'project', 'priority', 'horizon'], additionalProperties: false,
+  required: ['known_basis', 'ask_checks', 'title', 'goal', 'known', 'deliverables', 'playbook', 'adapt', 'sop_why', 'execution_mode', 'sop_title', 'proposed_skills', 'steps', 'material_ids', 'question', 'question_why', 'options', 'more_questions', 'project', 'priority', 'horizon'], additionalProperties: false,
 };
 
 export async function understandResponse(request: Request): Promise<Response> {
@@ -157,13 +200,16 @@ export async function understandResponse(request: Request): Promise<Response> {
   return sse(async (send) => {
     try {
       send('status', { message: '正在读你的说明和业务资料…' });
-      const [pb, vs, ms, ps] = await Promise.all([
+      const [pb, vs, ms, ps, sk] = await Promise.all([
         db.from('workbench_playbooks').select('id,title,current_version,status,purpose').order('created_at', { ascending: false }).limit(50),
         db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(200),
         db.from('workbench_materials').select('id,kind,category,title,content').is('deleted_at' as never, null).order('created_at', { ascending: false }).limit(200),
         db.from('workbench_tasks').select('project').neq('project', '').limit(500),
+        db.from('workbench_skills').select('id,name,description').order('updated_at', { ascending: false }).limit(80),
       ]);
-      for (const r of [pb, vs, ms, ps]) if (r.error) throw new Error('读取你的资料失败，请稍后再试');
+      for (const r of [pb, vs, ms, ps, sk]) if (r.error) throw new Error('读取你的资料失败，请稍后再试');
+      const savedSkills = (sk.data ?? []).map((s) => ({ id: s.id, name: s.name, description: s.description ?? '' }));
+      const skillById = new Map<string, SkillRef>(savedSkills.map((s) => [s.id, { id: s.id, name: s.name }]));
       const fixed = state.steps.length > 0;
       const mine = (pb.data ?? []).flatMap((p) => {
         const v = (vs.data ?? []).find((x) => x.playbook_id === p.id && x.version === p.current_version);
@@ -186,11 +232,13 @@ export async function understandResponse(request: Request): Promise<Response> {
           return o;
         },
         system: `你是一人公司老板的业务助理。老板交代了一件事，你现在只做一件事：讲清你的理解，不要开始做。\n规则：\n1. goal 用一两句业务语言复述老板想完成什么。\n2. known 列出你已经掌握、和这件事有关的资料（来自老板这段话和资料库），每条一句，不要罗列无关资料。\n3. deliverables 列出最后会交给老板的具体成果。\n4. ${fixed ? '老板已经指定了做法，playbook 填 null，adapt 填 false，steps 填空数组，sop_why 填空字符串。' : '先定做法：老板已经有的做法优先，能用就原样用，这一步不改它、也不建议出新版。把这件事和“可用做法”逐套比对，按下面的顺序取第一种成立的情况：(a) 老板自己的做法（类型为“已固化”或“试跑中”）里有一套贴合或大体贴合这类事：playbook 填它的 id，adapt 填 false，steps 填空数组，原样照它做；已固化优先于试跑中。即使你觉得它还差一两步，也不要改、不要在 sop_why 里建议增改步骤：老板跑完之后会自己调。(b) 老板自己的做法都不是做这类事的，但“参考草稿”贴合：playbook 填它的 id；完全贴合就 adapt 填 false、steps 填空数组；只差一两步就 adapt 填 true、steps 填改好之后的完整步骤。(c) 都不贴合：playbook 填 null，adapt 填 false，在 steps 里新拟 2–6 步。不要把不是做这类事的做法硬套上来。sop_why 用一句话说明判断依据：(a) 写为什么这套对得上，(b) 写为什么贴合、增改了哪一步，(c) 写为什么现有的每一套都不适用。说到做到：凡是你在参考草稿上要补、要改、要去掉的步骤，必须真的写进 steps 并把 adapt 填 true；adapt 为 false 时 sop_why 里不要提任何增改。'}\n5. ${STEP_RULES}\n6. material_ids 只填资料库里和这件事直接相关的资料 id；老板提到某位客户时，只选这位客户的资料。\n7. 只有缺了就没法开始或会导致方向跑偏的信息才提问，一共最多 3 个，一个问题只问一件事，不要把几件事堆在一句里：最关键的那个写进 question，question_why 说明为什么要问，options 给 2–4 个可选答案；其余的（最多 2 个）写进 more_questions，每条一个简短问句。不缺就把 question 填 null、options 和 more_questions 填空数组；没有 question 时 more_questions 也必须为空。宁可少问。老板已经有“补充说明”时不要再提问。不要提问索要文件、表格或某位客户的记录：资料库里的“摘要”只是每份资料的开头，正文在后面的步骤里会完整读到；资料库里有可能相关的文件就把它选进 material_ids，确实找不到时在 known 里写一句“资料库里还没找到……”，老板会在确认页自己选或上传。\n8. 不要使用 SOP、Agent、节点、工作流、Prompt 等技术词。\n9. title 是 14 个字以内的事情名称。\n10. ${PLACING}\n11. ${GUARD}\n12. known_basis 给 known 里的每一条标明依据，一条对应一项：i 是这一条在 known 里的序号（从 1 开始）；from 填 material（这一条来自“资料库”里的资料，material_ids 填用到的那几份资料的 id）、said（来自老板这次说的话或补充说明，material_ids 填空数组）或 guess（资料库和老板的话里都没有，是你自己的推测，material_ids 填空数组）。老板要靠它分清哪句有业务文档依据、哪句是推测：不要把推测标成有资料依据。
-13. ask_checks 核对最终选中或新拟做法里每一步的 ask（开始前需要老板补充什么；ask 为空或属于对外发布/联系/花钱的步骤不用管）：如果老板这次说的话、补充说明或选中的资料已经明确给齐了这一步 ask 要的全部核心信息，status 填 satisfied、basis 用一句话引用依据（missing 填空）；如果已经给了一部分、只缺一两项具体补充，status 填 partial、basis 写已收到的部分、missing 只写还差的那一小句增量要求；如果还没给或拿不准，status 填 missing（宁可多问一次，绝不瞎猜跳过）。`,
+13. ask_checks 核对最终选中或新拟做法里每一步的 ask（开始前需要老板补充什么；ask 为空或属于对外发布/联系/花钱的步骤不用管）：如果老板这次说的话、补充说明或选中的资料已经明确给齐了这一步 ask 要的全部核心信息，status 填 satisfied、basis 用一句话引用依据（missing 填空）；如果已经给了一部分、只缺一两项具体补充，status 填 partial、basis 写已收到的部分、missing 只写还差的那一小句增量要求；如果还没给或拿不准，status 填 missing（宁可多问一次，绝不瞎猜跳过）。
+14. execution_mode 与 sop_title、proposed_skills：严格区分「端到端多阶段闭环流程（execution_mode=sop）」和「单一任务/单点专业产出（execution_mode=skill，例如写自我介绍、单场直播对稿锁报价、单次话术或课件产出）」：(a) 若匹配到了老板已有的做法或属于跨多阶段且含人工发布/拍板闭环的流程，execution_mode 填 sop；新拟步骤时 sop_title 必须起一个去掉具体日期、人名、场次的通用流程名称（例如“直播销转对稿与报价口径锁定”，严禁带 12/9、Alex、第1场等一次性词）；(b) 若这件事只是单点专业活且老板没有现成多步流程，execution_mode 填 skill（不造假流程），steps 拟 1–2 个清晰执行步并给每步填好匹配的 skill_ids；(c) 无论 sop 还是 skill 模式，只要任务里包含以后同类场景也能复用的专业写法/核对能力且“已有的Skill”里没有，就在 proposed_skills 里按需提议 0 个、1 个或多个泛化 Skill（每个必须去日期去人名，写清 name、description、核心方法论 content、适用的 step_titles 和 reason），绝不把一次性事件名字当 Skill 名。`,
         user: {
           已有项目: [...new Set((ps.data ?? []).map((x) => x.project))].slice(0, 40),
           老板交代的事: state.input, 老板的补充说明: state.answer ?? '', 已指定的做法: fixed ? { 名称: state.playbookTitle, 步骤: state.steps.map((s) => ({ 名称: s.title, 开始前需要补充: s.ask })) } : null,
           可用做法: fixed ? [] : candidates.map((c) => ({ id: c.id, 名称: c.title, 类型: c.type, 适用情况: c.when, 步骤: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
+          已有的Skill: savedSkills.map((s) => ({ id: s.id, 名称: s.name, 说明: s.description.slice(0, 160) })),
           知识库已有分类: [...new Set((ms.data ?? []).map((m) => m.category).filter(Boolean))].slice(0, 80),
           ...(state.images.length ? { 附带图片: state.images.map((x) => x.name) } : {}),
           资料库: (ms.data ?? []).map((m) => ({ id: m.id, 类别: m.kind === 'client' ? '客户资料' : `${m.kind === 'knowledge' ? '知识库' : '我的业务'}${m.category ? `·${m.category}` : ''}`, 标题: m.title, 摘要: m.content.slice(0, 500) })),
@@ -209,20 +257,55 @@ export async function understandResponse(request: Request): Promise<Response> {
         const sources = b.from === 'material' ? [...new Set(b.material_ids)].filter((x) => titleOf.has(x)).slice(0, 10).map((x) => ({ id: x, title: (titleOf.get(x) ?? '').slice(0, 200) })) : [];
         return [[line.slice(0, 500), { from: b.from === 'material' && !sources.length ? 'guess' as const : b.from, sources }]];
       }));
-      const settledSteps = fixed ? state.steps : chosen ? (adapted ? withIds(settled.steps.slice(0, 20), 's') : chosen.steps) : (out.steps.length ? withIds(out.steps.slice(0, 6), 't') : []);
+      const settledSteps = fixed ? state.steps : chosen ? (adapted ? withIds(settled.steps.slice(0, 20), 's', skillById) : chosen.steps) : (out.steps.length ? withIds(out.steps.slice(0, 6), 't', skillById) : []);
       const satisfiedAsks = resolveAskChecks(settledSteps, out.ask_checks);
+      const generalizedNewTitle = generalizeSopName(out.sop_title.trim() || out.title.trim()).suggested;
+      const skillProposals = (out.proposed_skills ?? [])
+        .map((psItem, idx) => {
+          const cleanName = generalizeSopName(psItem.name).suggested.slice(0, 120);
+          if (!cleanName) return null;
+          // 已存在同名 Skill 则跳过重复提议
+          if (savedSkills.some((s) => s.name.trim().toLowerCase() === cleanName.toLowerCase())) return null;
+          const stepIds = settledSteps
+            .filter((st) => st.kind === 'work' && psItem.step_titles.some((t) => {
+              const clean = t.trim();
+              return clean.length > 0 && (st.title.includes(clean) || clean.includes(st.title));
+            }))
+            .map((st) => st.id);
+          const firstWork = settledSteps.find((st) => st.kind === 'work');
+          return {
+            id: `sp-${idx + 1}`,
+            name: cleanName,
+            description: psItem.description.trim().slice(0, 300),
+            content: (psItem.content.trim() || `# ${cleanName}\n\n${psItem.description.trim()}`).slice(0, 12000),
+            stepIds: stepIds.length ? stepIds : firstWork ? [firstWork.id] : [],
+            reason: psItem.reason.trim().slice(0, 400),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => !!x)
+        .slice(0, 6);
+      const isDirectSkillMode = !fixed && !chosen && out.execution_mode === 'skill';
       const payload: UnderstoodPayload = {
         ...(Object.keys(refs).length ? { refs } : {}),
         goal: out.goal.slice(0, 5000), materials: out.known.slice(0, 30).map((x) => x.slice(0, 500)), deliverables: out.deliverables.slice(0, 30).map((x) => x.slice(0, 500)),
         question: out.question ? out.question.slice(0, 500) : null, questionWhy: out.question_why.slice(0, 500), options: out.options.slice(0, 4).map((x) => x.slice(0, 200)), ...(out.question && out.more_questions.length ? { more: out.more_questions.map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, MAX_MORE_QUESTIONS) } : {}),
         // 老板自己附上的资料始终保留；自己的业务资料对每件事都适用，也始终带上；客户资料只带 AI 判断相关的。
         materialIds: [...new Set([...state.materialIds.filter((x) => ids.has(x)), ...(ms.data ?? []).filter((m) => m.kind === 'business').map((m) => m.id), ...out.material_ids.filter((x) => ids.has(x))])].slice(0, 100),
-        basis: fixed ? `用业务 SOP「${state.playbookTitle}」第 ${state.playbookVersion} 版` : chosen ? `${chosen.basis}${adapted ? '，AI 按这件事增改了步骤，等你核对' : ''}` : '这件事还没有你审定过的 SOP，这几步是 AI 新拟的，等你核对',
+        basis: fixed
+          ? `用业务 SOP「${state.playbookTitle}」第 ${state.playbookVersion} 版`
+          : chosen
+            ? `${chosen.basis}${adapted ? '，AI 按这件事增改了步骤，等你核对' : ''}`
+            : isDirectSkillMode
+              ? '这是一次单点专业任务，可直接按通用 Skill 执行，无需另建业务 SOP'
+              : '这件事还没有你审定过的 SOP，这几步是 AI 新拟的，等你核对',
         ...(fixed ? {} : chosen
           // 大体贴合、只差一两步：仍然引用这一套，改动要你存成新的一版才生效，不另建。
           ? { steps: settledSteps, playbookId: chosen.uuid, playbookVersion: chosen.version, playbookTitle: chosen.title, sopSource: chosen.uuid ? 'own' as const : 'reference' as const, sopDirty: adapted && !!chosen.uuid, sopWhy: settled.why.slice(0, 500) }
-          : { steps: settledSteps, playbookId: null, playbookVersion: 1, playbookTitle: '', sopSource: 'new' as const, sopDirty: false, sopWhy: out.sop_why.slice(0, 500) }),
+          : isDirectSkillMode
+            ? { steps: settledSteps, playbookId: null, playbookVersion: 1, playbookTitle: generalizedNewTitle, sopSource: 'skill' as const, sopDirty: false, sopWhy: out.sop_why.slice(0, 500) }
+            : { steps: settledSteps, playbookId: null, playbookVersion: 1, playbookTitle: generalizedNewTitle, sopSource: 'new' as const, sopDirty: false, sopWhy: out.sop_why.slice(0, 500) }),
         ...(Object.keys(satisfiedAsks).length ? { satisfiedAsks } : {}),
+        ...(skillProposals.length ? { skillProposals } : {}),
       };
       if (!fixed && !payload.steps?.length) throw new Error('AI 没能拟出步骤，请把想要的结果说得更具体一点再试。');
       const next = applyAction(claimed, { type: 'understood', payload });
@@ -319,26 +402,34 @@ export async function runStepResponse(request: Request): Promise<Response> {
       }
       const asked = state.outputs.filter((o) => o.stepId !== step.id).flatMap((o) => o.questions);
       const scoped = scopeSupplements(state, step);
-      // 这一步引用了 Skill：先只读它的说明（账号里保存的，或本机版接入的文件夹），读不到就暂停（不自动重试）。
-      let skill: { title: string; text: string } | null = null;
+      // 这一步引用了一个或多个 Skill：逐个只读说明并合并注入，读不到就暂停（不自动重试）。
+      const loadedSkills: { title: string; text: string }[] = [];
       const calls: ExternalCall[] = [];
-      if (step.skill) {
-        const ref = step.skill;
-        send('status', { message: `正在读取 Skill：${ref.name}…` });
-        if (isSavedSkill(ref)) {
-          const row = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
-          if (!row.data) { log('warn', 'skill.read', { ok: false, source: 'saved' }); throw new Error(`这一步引用的 Skill「${ref.name}」已经不在了，请到「Skill」板块重新添加，或在 SOP 里改掉这一步的引用`); }
-          const cut = truncateSkill(row.data.content);
-          log('info', 'skill.read', { ok: true, source: 'saved', chars: cut.text.length, truncated: cut.truncated });
-          skill = { title: row.data.name, text: cut.text };
-        } else {
-          if (serverAuthMode() !== 'local') throw new Error(`这一步引用了电脑文件夹里的 Skill「${ref.name}」，只能在本机版里运行；网页版请到「Skill」板块上传后重新选择`);
-          const st = await db.from('workbench_settings').select('kb').maybeSingle();
-          const { readSkill } = await import('./skills.server');
-          skill = await readSkill(ref, kbShape.parse(st.data?.kb ?? {}).skillDirs);
+      const attachedSkills = stepSkillsOf(step);
+      if (attachedSkills.length > 0) {
+        let localDirs: string[] | null = null;
+        for (const ref of attachedSkills) {
+          send('status', { message: `正在读取 Skill：${ref.name}…` });
+          let loaded: { title: string; text: string };
+          if (isSavedSkill(ref)) {
+            const sRow = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
+            if (!sRow.data) { log('warn', 'skill.read', { ok: false, source: 'saved' }); throw new Error(`这一步引用的 Skill「${ref.name}」已经不在了，请到「Skill」板块重新添加，或在 SOP 里改掉这一步的引用`); }
+            const cut = truncateSkill(sRow.data.content);
+            log('info', 'skill.read', { ok: true, source: 'saved', chars: cut.text.length, truncated: cut.truncated });
+            loaded = { title: sRow.data.name, text: cut.text };
+          } else {
+            if (serverAuthMode() !== 'local') throw new Error(`这一步引用了电脑文件夹里的 Skill「${ref.name}」，只能在本机版里运行；网页版请到「Skill」板块上传后重新选择`);
+            if (localDirs === null) {
+              const st = await db.from('workbench_settings').select('kb').maybeSingle();
+              localDirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
+            }
+            const { readSkill } = await import('./skills.server');
+            loaded = await readSkill(ref, localDirs);
+          }
+          loadedSkills.push(loaded);
+          calls.push({ kind: 'skill', name: ref.name, at: new Date().toISOString(), ok: true, chars: loaded.text.length });
         }
-        calls.push({ kind: 'skill', name: ref.name, at: new Date().toISOString(), ok: true, chars: skill.text.length });
-        send('status', { message: `正在按 Skill「${skill.title}」${step.title}…` });
+        send('status', { message: `正在按 Skill「${loadedSkills.map((x) => x.title).join(' + ')}」${step.title}…` });
       }
       if (step.kind === 'work' && step.tools?.length) {
         send('status', { message: `正在按步骤配置只读检索外部工具（${step.tools.length} 项）…` });
@@ -369,7 +460,11 @@ export async function runStepResponse(request: Request): Promise<Response> {
           全局与前序补充: scoped.background,
           整件事的步骤: state.steps.map((s, i) => `${i + 1}. ${s.title}${s.id === step.id ? '（现在做这一步）' : s.status === 'done' ? '（已完成）' : ''}`),
           现在要做的这一步: { 名称: step.title, 要求: step.detail, 成果类型: step.output },
-          ...(skill ? { '这一步必须遵守的 Skill 规范': { 名称: skill.title, 说明: skill.text } } : {}),
+          ...(loadedSkills.length === 1
+            ? { '这一步必须遵守的 Skill 规范': { 名称: loadedSkills[0]!.title, 说明: loadedSkills[0]!.text } }
+            : loadedSkills.length > 1
+              ? { '这一步必须同时遵守的多个 Skill 规范': loadedSkills.map((skItem) => ({ 名称: skItem.title, 说明: skItem.text })) }
+              : {}),
           前面已确认的成果: state.outputs.filter((o) => o.stepId !== step.id).map((o) => ({ 名称: o.title, 正文: o.content.slice(0, 8000), ...humanEdits(o) })),
           前面已经问过老板的问题: state.outputs.filter((o) => o.stepId !== step.id && !(o.held && !o.asked)).flatMap((o) => o.questions),
           ...(answered.length ? { 老板以前回答过的问题: answered.map((a) => ({ 问题: a.asked, 回答: a.said })) } : {}),
@@ -419,14 +514,17 @@ export async function draftPlaybookResponse(request: Request): Promise<Response>
   return sse(async (send) => {
     try {
       send('status', { message: 'AI 正在把这段流程拆成步骤…' });
+      const skRes = await c.db.from('workbench_skills').select('id,name,description').order('created_at', { ascending: false }).limit(80);
+      const savedSkills = skRes.data ?? [];
+      const skillById = new Map<string, SkillRef>(savedSkills.map((s) => [s.id, { id: s.id, name: s.name }]));
       const out = await askJson({
         name: 'playbook_draft', parse: (v) => z.object({ title: z.string(), steps: z.array(aiStep) }).parse(v),
         schema: { type: 'object', properties: { title: { type: 'string' }, steps: { type: 'array', items: stepJson } }, required: ['title', 'steps'], additionalProperties: false },
-        system: `你是一人公司老板的业务助理。老板贴了一段自己平时做某件事的流程说明，请把它整理成一套可以重复使用的标准流程：给一个 20 字以内的名称 title，并拆成 2–12 个步骤。忠实于老板写的流程，不要添加他没提到的环节；他写得含糊的地方，在 detail 里保留原意，不要自行发挥。${STEP_RULES} ${GUARD}`,
-        user: { 老板贴的流程: body.data.text },
+        system: `你是一人公司老板的业务助理。老板贴了一段自己平时做某件事的流程说明，请把它整理成一套可以重复使用的标准流程：给一个 20 字以内的通用名称 title（去掉具体日期、人名和场次），并拆成 2–12 个步骤。忠实于老板写的流程，不要添加他没提到的环节；他写得含糊的地方，在 detail 里保留原意，不要自行发挥。${STEP_RULES} ${GUARD}`,
+        user: { 老板贴的流程: body.data.text, 已有的Skill: savedSkills.map((s) => ({ id: s.id, 名称: s.name, 说明: s.description.slice(0, 160) })) },
       });
       if (!out.steps.length) throw new Error('没能从这段文字里拆出步骤，请写得更具体一些。');
-      send('done', { title: out.title.trim().slice(0, 120) || '新的 SOP', steps: withIds(out.steps.slice(0, 12), `p${Date.now().toString(36)}-`) });
+      send('done', { title: generalizeSopName(out.title.trim()).suggested.slice(0, 120) || '新的 SOP', steps: withIds(out.steps.slice(0, 12), `p${Date.now().toString(36)}-`, skillById) });
     } catch (error) { send('error', { message: explain(error) }); }
   });
 }
@@ -532,13 +630,16 @@ export async function assistantResponse(request: Request): Promise<Response> {
   return sse(async (send) => {
     try {
       send('status', { message: 'AI 正在看这个板块里的内容…' });
-      const [chat, tasks, pbs, stRes] = await Promise.all([
+      const [chat, tasks, pbs, stRes, skRes] = await Promise.all([
         db.from('workbench_chat_messages').select('id,surface,role,content').is('task_id', null).order('created_at', { ascending: false }).limit(80),
         db.from('workbench_tasks').select('id,title,project,priority,horizon,state,updated_at').order('updated_at', { ascending: false }).limit(200),
         db.from('workbench_playbooks').select('id,title,status,current_version,purpose').order('created_at', { ascending: false }).limit(50),
         db.from('workbench_settings').select('kb').maybeSingle(),
+        db.from('workbench_skills').select('id,name,description').order('created_at', { ascending: false }).limit(80),
       ]);
       if (chat.error || tasks.error || pbs.error) throw new Error('读取内容失败，请稍后再试');
+      const assistantSkills = skRes.data ?? [];
+      const assistantSkillById = new Map<string, SkillRef>(assistantSkills.map((s) => [s.id, { id: s.id, name: s.name }]));
       const kbData = kbShape.parse(stRes.data?.kb ?? {});
       const rawChat = chat.data ?? [];
       const sessionRec = body.data.sessionId ? kbData.chatSessions.find((s) => s.scope === surface && s.id === body.data.sessionId) : null;
@@ -621,7 +722,7 @@ export async function assistantResponse(request: Request): Promise<Response> {
         },
         onText: (full) => { const text = partialString(full, 'reply'); if (text.length - shown >= 16) { shown = text.length; send('delta', { text }); } },
         system: `你是一人公司老板的工作台业务助手。老板用大白话和你说话，你帮他调整当前板块里已有的东西。\n通用规则：\n0. 不在任务清单板块时，task_new、task_delete 一律填空数组。\n1. reply 用口语回答，三五句以内，先说结论；不使用 Markdown 符号，不使用 Agent、节点、Schema、Prompt 等技术词。\n2. 你只提方案，不替老板做决定：任何调整都要他在页面上点头才生效；对外发布、联系客户、花钱永远只能他本人确认。\n3. suggestions 给 2–4 条老板接下来最可能想说的话，每条 16 个字以内，写成他的口吻，可以直接点了发给你；要具体到当前内容，不要泛泛的“还有别的吗”。不要给“就这么定”“确认”“不采用”这类表态的话：确认方案只能点页面上的按钮。\n4. 只依据给你的内容回答，没有的不要猜。“之前的对话”是当前会话里的记录，可以用来理解上下文。\n5. 若上下文包含「当前板块整理参考 SOP」，提出分类、命名、拆分、SOP 调整或任务整理建议时，严格遵循该 SOP 当前生效版本的步骤与约定。\n6. ${SURFACE_RULES[surface]}\n7. ${GUARD}`,
-        user: { 老板这次说的: message, 之前的对话: [...history].reverse().map((m) => ({ 板块: SURFACE_LABEL[m.surface as (typeof SURFACES)[number]] ?? m.surface, 谁: m.role === 'user' ? '老板' : '你', 内容: m.content.slice(0, 600) })), ...context },
+        user: { 老板这次说的: message, 之前的对话: [...history].reverse().map((m) => ({ 板块: SURFACE_LABEL[m.surface as (typeof SURFACES)[number]] ?? m.surface, 谁: m.role === 'user' ? '老板' : '你', 内容: m.content.slice(0, 600) })), 已有的Skill: assistantSkills.map((s) => ({ id: s.id, 名称: s.name, 说明: s.description.slice(0, 140) })), ...context },
         ...(images.length ? { images } : {}),
       });
       const reply = out.reply.trim().slice(0, 4000) || '我看过了，暂时没有要调整的。';
@@ -660,7 +761,7 @@ export async function assistantResponse(request: Request): Promise<Response> {
             title: out.sop_title.trim().slice(0, 120),
             purpose: out.sop_purpose.trim().slice(0, 500),
             note: (out.sop_note.trim() || '按对话起草的新 SOP，待审定试跑').slice(0, 500),
-            steps: withIds(out.sop_steps.slice(0, 20), `c${Date.now().toString(36)}-`),
+            steps: withIds(out.sop_steps.slice(0, 20), `c${Date.now().toString(36)}-`, assistantSkillById),
           }
         : playbook && stepDiff && hasDiff(stepDiff)
           ? {
@@ -669,7 +770,7 @@ export async function assistantResponse(request: Request): Promise<Response> {
               title: playbook.title,
               purpose: out.sop_purpose.trim().slice(0, 500) || playbook.purpose,
               note: `${out.sop_note.trim() || '按对话调整了步骤'}（${describeDiff(stepDiff)}）`.slice(0, 500),
-              steps: withIds(restoreSteps(playbook.steps, out.sop_steps).slice(0, 20), `a${Date.now().toString(36)}-`),
+              steps: withIds(restoreSteps(playbook.steps, out.sop_steps).slice(0, 20), `a${Date.now().toString(36)}-`, assistantSkillById),
             }
           : null;
       const now = Date.now();

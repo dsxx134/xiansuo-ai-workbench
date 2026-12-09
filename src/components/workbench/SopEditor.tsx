@@ -1,13 +1,18 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, GitCompare, Hand, Lock, Play, Plus, RotateCcw, ShieldAlert } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
+import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, GitCompare, Hand, Lock, Play, Plus, RotateCcw, ShieldAlert, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { convertPlaybookToSkill } from "@/lib/workbench.functions";
+import { detectSpecificSopNameWarning, generalizeSopName } from "@/lib/sop-skill";
 import { stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
 import { useWorkbench } from "@/lib/workbench-store";
+import { useSavedSkills } from "./SkillsBoard";
 import type { PlaybookItem } from "./SopGallery";
 import { SopStepStage } from "./SopStepStage";
 
@@ -52,11 +57,19 @@ export function SopEditor({
   onTitle, onPurpose, onNote, onPatch, onMove, onRemove, onAdd, onSave, onFix, onRollback, onClose, systemInfo,
 }: Props) {
   const wb = useWorkbench();
+  const qc = useQueryClient();
+  const { data: savedSkills } = useSavedSkills();
+  const convertToSkill = useServerFn(convertPlaybookToSkill);
   const [selected, setSelected] = useState(0);
   const [editingStep, setEditingStep] = useState(false);
   const [purposeOpen, setPurposeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [noteDialogOpen, setNoteDialogOpen] = useState(false);
+  const [convertOpen, setConvertOpen] = useState(false);
+  const [convertName, setConvertName] = useState("");
+  const [convertRemoveSop, setConvertRemoveSop] = useState(false);
+  const [convertOverwrite, setConvertOverwrite] = useState(false);
+  const [converting, setConverting] = useState(false);
 
   const idx = Math.min(selected, Math.max(0, steps.length - 1));
   const step = steps[idx];
@@ -97,6 +110,43 @@ export function SopEditor({
     if (ok) setNoteDialogOpen(false);
   };
 
+  const openConvertDialog = () => {
+    if (!activePlaybook) return;
+    setConvertName(generalizeSopName(activePlaybook.title).suggested.replace(/\s*SOP$/i, "").trim() || activePlaybook.title);
+    setConvertRemoveSop(false);
+    setConvertOverwrite(false);
+    setConvertOpen(true);
+  };
+
+  const existingSameNameSkill = (savedSkills ?? []).find(
+    (s) => s.name.trim().toLowerCase() === convertName.trim().toLowerCase(),
+  );
+  const titleWarning = isNew ? detectSpecificSopNameWarning(title) : null;
+
+  const confirmConvertToSkill = async () => {
+    if (!activePlaybook || converting) return;
+    setConverting(true);
+    try {
+      const r = await convertToSkill({
+        data: {
+          playbookId: activePlaybook.id,
+          skillName: convertName.trim(),
+          removeSop: convertRemoveSop,
+          overwrite: convertOverwrite,
+        },
+      });
+      await wb.refresh();
+      void qc.invalidateQueries({ queryKey: ["saved-skills"] });
+      setConvertOpen(false);
+      toast.success(r.removedSop ? `已转为 Skill「${r.skillName}」并移除原 SOP` : `已保存为通用 Skill「${r.skillName}」（原 SOP 已保留）`);
+      if (r.removedSop) onClose();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "转为 Skill 失败");
+    } finally {
+      setConverting(false);
+    }
+  };
+
   return (
     <section className="flex flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xs" data-testid="sop-editor-panel">
       <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-border bg-card/95 px-3 py-2.5 backdrop-blur-xs md:px-4">
@@ -106,7 +156,14 @@ export function SopEditor({
           </Button>
           <span className="h-4 w-px shrink-0 bg-border" aria-hidden />
           {isNew ? (
-            <Input aria-label="SOP 名称" value={title} maxLength={120} onChange={(e) => onTitle(e.target.value)} placeholder="输入 SOP 名称，如：朋友圈日更" className="h-8 max-w-64 text-sm font-semibold" />
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <Input aria-label="SOP 名称" value={title} maxLength={120} onChange={(e) => onTitle(e.target.value)} placeholder="输入通用 SOP 名称（不带日期人名），如：朋友圈日更" className="h-8 max-w-64 text-sm font-semibold" />
+              {titleWarning && generalizeSopName(title).changed && (
+                <button type="button" onClick={() => onTitle(generalizeSopName(title).suggested)} className="shrink-0 text-[11px] font-medium text-attention-foreground hover:text-primary hover:underline">
+                  ⚠️ 含具体日期/场次，一键改为「{generalizeSopName(title).suggested}」
+                </button>
+              )}
+            </div>
           ) : (
             <h2 className="min-w-0 truncate text-base font-semibold text-foreground">{title}</h2>
           )}
@@ -129,6 +186,11 @@ export function SopEditor({
               <Button variant="outline" size="sm" className="h-8 px-2.5 text-xs" onClick={() => { wb.setComposer(`用「${activePlaybook.title}」这套 SOP：`); toast.info("回到首页，说一件具体的事来试跑"); }} asChild>
                 <Link to="/"><Play className="size-3.5" />{fixed ? "跑一件" : "去试跑"}</Link>
               </Button>
+              {!systemInfo && (
+                <Button type="button" variant="outline" size="sm" className="h-8 px-2.5 text-xs" data-testid="sop-convert-to-skill" onClick={openConvertDialog} title="单点任务规范建议沉淀为可跨流程复用的 Skill">
+                  <Sparkles className="size-3.5 text-primary" />转为 Skill
+                </Button>
+              )}
               {!fixed && (
                 <Button variant="outline" size="sm" className="h-8 px-2.5 text-xs" disabled={!activeRuns || saving} onClick={() => onFix(activePlaybook.id)} title={activeRuns ? "固化这一版" : "这一版先完整试跑 1 件事再固化"}>
                   <Lock className="size-3.5" />固化
@@ -270,6 +332,37 @@ export function SopEditor({
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => setNoteDialogOpen(false)}>取消</Button>
             <Button type="button" disabled={!canSave || saving} onClick={() => void confirmSaveVersion()}>{saving ? "正在保存…" : "确认存为新的一版"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={convertOpen} onOpenChange={setConvertOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>转为可复用的通用 Skill</DialogTitle>
+            <DialogDescription>单点任务规范更适合放进 Skill 库，方便被多个业务 SOP 或单点任务随时调用。</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <label className="block">
+              Skill 名称
+              <Input className="mt-1.5" aria-label="转换后的 Skill 名称" value={convertName} maxLength={120} onChange={(e) => { setConvertName(e.target.value); setConvertOverwrite(false); }} />
+            </label>
+            {existingSameNameSkill && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground">
+                <input type="checkbox" checked={convertOverwrite} onChange={(e) => setConvertOverwrite(e.target.checked)} className="mt-0.5 size-3.5 accent-primary" />
+                <span>已存在同名 Skill「{existingSameNameSkill.name}」，勾选后才会覆盖其内容（否则请修改上方名称）</span>
+              </label>
+            )}
+            <label className="flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+              <input type="checkbox" checked={convertRemoveSop} onChange={(e) => setConvertRemoveSop(e.target.checked)} className="mt-0.5 size-3.5 accent-primary" />
+              <span>保存为 Skill 后，同时移除这条原 SOP（不勾选则保留原 SOP 不动）</span>
+            </label>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setConvertOpen(false)}>取消</Button>
+            <Button type="button" disabled={!convertName.trim() || converting || (!!existingSameNameSkill && !convertOverwrite)} onClick={() => void confirmConvertToSkill()}>
+              {converting ? "转换中…" : "确认转为 Skill"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

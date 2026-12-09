@@ -579,7 +579,7 @@ export function groupTasks<T extends TreeTask>(tasks: T[], view: View, today = t
     }
     return keys.map((k) => ({ key: k, label: label(k), tasks: byKey.get(k) ?? [] })).filter((g) => g.tasks.length);
   };
-  if (view === 'status') return fixed(WORKFLOW_STATUSES, (k) => WORKFLOW_STATUS_LABEL[k as WorkflowStatus], (b) => resolveWorkflowStatus(b.task.workflowStatus, b.task.stage, b.task, today));
+  if (view === 'status') return fixed(WORKFLOW_STATUSES, (k) => WORKFLOW_STATUS_LABEL[k as WorkflowStatus], (b) => effectiveTaskWorkflowStatus(b.task, sorted, today));
   if (view === 'priority') return fixed(PRIORITIES, (k) => `优先级 ${PRIORITY_LABEL[k as Priority]}`, (b) => b.task.priority);
   if (view === 'horizon') return fixed(HORIZONS, (k) => HORIZON_LABEL[k as Horizon], (b) => b.task.horizon);
   if (view === 'date') return fixed(DATE_BUCKETS, (k) => DATE_BUCKET_LABEL[k as DateBucket], (b) => treeDateBucket(b, today, nowIso));
@@ -745,7 +745,7 @@ export function filterTasks<T extends TreeTask>(tasks: T[], filter: TaskFilter, 
   const idSet = new Set(tasks.map((t) => t.id));
   const byId = new Map(tasks.map((t) => [t.id, t]));
   return tasks.filter((t) => {
-    const ws = resolveWorkflowStatus(t.workflowStatus, t.stage, t, today);
+    const ws = effectiveTaskWorkflowStatus(t, tasks, today);
     if (filter.hideDone && (t.stage === 'done' || isTerminalWorkflowStatus(ws))) return false;
     if (filter.turn && filter.turn !== 'all' && turnOf(t.stage) !== filter.turn) return false;
     if (filter.workflowStatus && filter.workflowStatus !== 'all' && ws !== filter.workflowStatus) return false;
@@ -958,6 +958,155 @@ export function sopProgressSummary(input: {
   const cur = input.steps[idx]!;
   const stateLabel = input.stage === 'decide' ? '待确认' : input.stage === 'paused' ? '已暂停' : '进行中';
   return `${prefix}当前第 ${idx + 1}/${total} 步（${cur.title} · ${stateLabel}）`;
+}
+
+// 批次母任务（L1）根据名下子任务（L2）的只读进度联动：
+// 1. 绝不覆盖机主已手动设定的终态（已完成/已取消）；
+// 2. 任一子任务已启动推进或有子任务完成时，L1 自动呈现推进中；
+// 3. 全部子任务均到达终态（已完成/已取消）时，返回 ready_to_close 提示机主收口，绝不静默代完结。
+export interface ParentRollup {
+  childCount: number;
+  doneCount: number;
+  canceledCount: number;
+  terminalCount: number;
+  activeCount: number;
+  state: 'none' | 'unstarted' | 'active' | 'ready_to_close';
+  effectiveStatus?: WorkflowStatus;
+}
+
+export function parentRollupOf<T extends TreeTask>(
+  tasks: readonly T[],
+  parentId: string,
+  today = todayIso(),
+): ParentRollup {
+  const empty: ParentRollup = { childCount: 0, doneCount: 0, canceledCount: 0, terminalCount: 0, activeCount: 0, state: 'none' };
+  const parent = tasks.find((t) => t.id === parentId);
+  if (!parent) return empty;
+  const descIds = descendantIds(tasks, parentId);
+  if (!descIds.length) return empty;
+  const descSet = new Set(descIds);
+  const children = tasks.filter((t) => descSet.has(t.id));
+  let doneCount = 0;
+  let canceledCount = 0;
+  let activeCount = 0;
+  for (const c of children) {
+    const ws = resolveWorkflowStatus(c.workflowStatus, c.stage, c, today);
+    const isCanceled = ws === 'canceled';
+    const isDone = !isCanceled && (c.stage === 'done' || ws === 'done');
+    if (isDone) doneCount += 1;
+    else if (isCanceled) canceledCount += 1;
+    else {
+      const actuallyStarted =
+        c.stage === 'running' ||
+        c.stage === 'decide' ||
+        c.stage === 'paused' ||
+        c.workflowStatus === 'in_progress' ||
+        c.workflowStatus === 'testing' ||
+        c.workflowStatus === 'review';
+      if (actuallyStarted) activeCount += 1;
+    }
+  }
+  const terminalCount = doneCount + canceledCount;
+  // 尊重母任务已有的终态（包括机主手动设为已完成/已取消）
+  if (parent.stage === 'done' || parent.workflowStatus === 'done' || parent.workflowStatus === 'canceled') {
+    return { childCount: children.length, doneCount, canceledCount, terminalCount, activeCount, state: 'none' };
+  }
+  if (terminalCount === children.length) {
+    const keepActive = parent.workflowStatus === 'in_progress' || parent.workflowStatus === 'testing' || parent.workflowStatus === 'review';
+    return {
+      childCount: children.length,
+      doneCount,
+      canceledCount,
+      terminalCount,
+      activeCount,
+      state: 'ready_to_close',
+      effectiveStatus: keepActive ? parent.workflowStatus! : 'review',
+    };
+  }
+  if (activeCount > 0 || doneCount > 0) {
+    const keepExplicitActive = parent.workflowStatus === 'testing' || parent.workflowStatus === 'review';
+    return {
+      childCount: children.length,
+      doneCount,
+      canceledCount,
+      terminalCount,
+      activeCount,
+      state: 'active',
+      effectiveStatus: keepExplicitActive ? parent.workflowStatus! : 'in_progress',
+    };
+  }
+  return { childCount: children.length, doneCount, canceledCount, terminalCount, activeCount, state: 'unstarted' };
+}
+
+// 解析含母子联动在内的有效展示状态：L1 受 L2 活跃进度拉升为「进行中」，但始终尊重人工终态覆盖。
+export function effectiveTaskWorkflowStatus<T extends TreeTask>(
+  task: T,
+  allTasks: readonly T[],
+  today = todayIso(),
+): WorkflowStatus {
+  if (task.workflowStatus === 'done' || task.workflowStatus === 'canceled' || task.stage === 'done') {
+    return resolveWorkflowStatus(task.workflowStatus, task.stage, task, today);
+  }
+  const rollup = parentRollupOf(allTasks, task.id, today);
+  if (rollup.state === 'active' && rollup.effectiveStatus) return rollup.effectiveStatus;
+  if (rollup.state === 'ready_to_close' && rollup.effectiveStatus) return rollup.effectiveStatus;
+  return resolveWorkflowStatus(task.workflowStatus, task.stage, task, today);
+}
+
+// 今日待开工提醒：抓取排期落入「今天」或「已逾期」、且尚未真正进入执行的任务（含 L1 与 L2）。
+// 注意：即使任务到达开始日后工作流标签自动呈「进行中」，只要仍停在对齐理解（stage==='confirm'）且非已有活跃子任务的 L1，依然会浮出防漏看。
+export function todayDueTasks<T extends TreeTask>(
+  tasks: readonly T[],
+  today = todayIso(),
+  nowIso?: string,
+): T[] {
+  const hits = tasks.filter((t) => {
+    const ws = resolveWorkflowStatus(t.workflowStatus, t.stage, t, today);
+    if (t.stage === 'done' || isTerminalWorkflowStatus(ws)) return false;
+    const b = scheduleBucketOf(t, today, nowIso);
+    if (b !== 'overdue' && b !== 'today') return false;
+    const rollup = parentRollupOf(tasks, t.id, today);
+    if (rollup.state === 'active' || rollup.state === 'ready_to_close') return false;
+    const explicitlyUnstarted = t.workflowStatus === 'backlog' || t.workflowStatus === 'todo';
+    const awaitingStart = t.stage === 'confirm' || t.stage === 'paused';
+    return explicitlyUnstarted || awaitingStart;
+  });
+  return [...hits].sort((a, b) => {
+    const ba = scheduleBucketOf(a, today, nowIso);
+    const bb = scheduleBucketOf(b, today, nowIso);
+    if (ba !== bb) return ba === 'overdue' ? -1 : 1;
+    const pr = PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
+    if (pr) return pr;
+    return cmpDue(a, b, false) || b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
+// 一键顺延到明天：保留原有起止小时与跨度，把未开工任务平滑推后到明天开始。
+export function deferScheduleToTomorrow(
+  task: Pick<Layout, 'startAt' | 'dueDate'>,
+  today = todayIso(),
+): { startAt: string | null; dueDate: string | null } {
+  const tomorrow = addDaysIso(today, 1);
+  const sh = hourPartOf(task.startAt) || '09';
+  const dh = hourPartOf(task.dueDate) || '18';
+  const sd = datePartOf(task.startAt);
+  const dd = datePartOf(task.dueDate);
+  if (sd && dd) {
+    const spanDays = Math.max(
+      0,
+      Math.round(
+        (Date.UTC(Number(dd.slice(0, 4)), Number(dd.slice(5, 7)) - 1, Number(dd.slice(8, 10))) -
+          Date.UTC(Number(sd.slice(0, 4)), Number(sd.slice(5, 7)) - 1, Number(sd.slice(8, 10)))) /
+          86_400_000,
+      ),
+    );
+    const nextDueDay = addDaysIso(tomorrow, spanDays);
+    const safeDh = spanDays === 0 && Number(dh) < Number(sh) ? sh : dh;
+    return { startAt: `${tomorrow}T${sh}:00`, dueDate: `${nextDueDay}T${safeDh}:00` };
+  }
+  if (sd) return { startAt: `${tomorrow}T${sh}:00`, dueDate: null };
+  const safeDh = Number(dh) < Number(sh) ? sh : dh;
+  return { startAt: `${tomorrow}T${sh}:00`, dueDate: `${tomorrow}T${safeDh}:00` };
 }
 // 把一层套一层的分组摊平成“最里面一层”的小组，带上一路的组名，画册和表格按它一段一段排。
 export function flattenGroups<T>(groups: NestedGroup<T>[], path: string[] = []): { key: string; path: string[]; tasks: T[] }[] {

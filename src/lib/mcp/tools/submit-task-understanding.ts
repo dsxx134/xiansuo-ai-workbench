@@ -1,5 +1,6 @@
 import { defineTool } from '@lovable.dev/mcp-js';
 import { z } from 'zod';
+import { skillRefSchema } from '../../skills';
 import { withCaller } from '../run';
 
 const stepDraftSchema = z.object({
@@ -13,6 +14,9 @@ const stepDraftSchema = z.object({
   output: z.enum(['文档', '表格', '内容', '客户资料']).default('文档'),
   outputName: z.string().max(120).default(''),
   outputPath: z.string().max(130).default(''),
+  skill: skillRefSchema.nullable().optional(),
+  skills: z.array(skillRefSchema).max(6).optional(),
+  skill_ids: z.array(z.string().uuid()).max(6).optional(),
 });
 
 export default defineTool({
@@ -26,9 +30,24 @@ export default defineTool({
     goal: z.string().min(1).max(5000).describe('Clear goal summary in owner language.'),
     known: z.array(z.string().max(500)).max(30).describe('Facts already known from the request and materials.'),
     deliverables: z.array(z.string().max(500)).max(30).describe('Concrete deliverables to hand over.'),
-    playbook: z.string().nullable().default(null).describe('Matched SOP id from own_sops/reference_sops, or null for new steps.'),
+    playbook: z.string().nullable().default(null).describe('Matched SOP id from own_sops/reference_sops, or null for new steps or direct Skill run.'),
     adapt: z.boolean().default(false).describe('True only when adapting a reference SOP with modified steps.'),
-    sop_why: z.string().max(500).default('').describe('Reason for the SOP choice.'),
+    execution_mode: z.enum(['sop', 'skill']).default('sop').describe('Use "skill" for single-deliverable tasks without creating a fake SOP; "sop" for multi-step closed-loop workflows.'),
+    sop_title: z.string().max(120).default('').describe('Generalized reusable SOP title (NO dates, person names, or round numbers) when creating a new SOP.'),
+    sop_why: z.string().max(500).default('').describe('Reason for the SOP or Skill execution choice.'),
+    proposed_skills: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(120),
+          description: z.string().max(300).default(''),
+          content: z.string().max(12000).default(''),
+          step_titles: z.array(z.string().max(120)).max(20).default([]),
+          reason: z.string().max(400).default(''),
+        }),
+      )
+      .max(6)
+      .default([])
+      .describe('0, 1, or multiple generalized reusable Skills worth proposing for owner confirmation.'),
     steps: z.array(stepDraftSchema).max(20).default([]).describe('New or adapted steps (empty when keeping an existing SOP as-is).'),
     material_ids: z.array(z.string().uuid()).max(100).default([]).describe('Relevant material ids from claim_task_understanding.'),
     question: z.string().max(500).nullable().default(null).describe('Single most critical question for the owner, or null.'),
@@ -73,7 +92,10 @@ export default defineTool({
         deliverables: input.deliverables,
         playbook: input.playbook,
         adapt: input.adapt,
+        execution_mode: input.execution_mode,
+        sop_title: input.sop_title,
         sop_why: input.sop_why,
+        proposed_skills: input.proposed_skills,
         steps: input.steps,
         material_ids: input.material_ids,
         question: input.question,

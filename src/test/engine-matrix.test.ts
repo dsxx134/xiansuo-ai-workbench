@@ -17,6 +17,7 @@ const understanding = run(fresh, { type: 'claim', target: 'understand' });
 const ready = run(fresh, understood());
 const asked = run(fresh, understood({ question: '重点推哪一款？' }));
 const noSop = run(fresh, understood({ playbookId: null, playbookTitle: '', sopSource: 'new' }));
+const skillReady = run(noSop, { type: 'skillRun', steps: [step('sk1', { skill: { id: SOP, name: '自我介绍写作' }, skills: [{ id: SOP, name: '自我介绍写作' }] })] });
 const dirty = run(ready, { type: 'step', stepId: 'a', patch: { detail: '改过' } });
 const doingA = run(ready, { type: 'start' }, { type: 'tick' });
 const workingA = run(doingA, { type: 'claim', target: 'a' });
@@ -42,7 +43,7 @@ const sampleReady = run(sampleFresh, { type: 'sample' }, { type: 'answer', value
 const sampleRun = run(sampleReady, { type: 'start' }, { type: 'tick' });
 
 const PIC = { name: '配图.png', dataUrl: 'data:image/png;base64,AAAA' };
-const STATES: Record<string, TaskState> = { fresh, understanding, ready, asked, noSop, dirty, doingA, workingA, pausedA, failedA, waitA, askB, doingB, beforeP, riskP, afterP, done, heldH, waitK, wrapH, stopQ, sampleFresh, sampleReady, sampleRun };
+const STATES: Record<string, TaskState> = { fresh, understanding, ready, asked, noSop, skillReady, dirty, doingA, workingA, pausedA, failedA, waitA, askB, doingB, beforeP, riskP, afterP, done, heldH, waitK, wrapH, stopQ, sampleFresh, sampleReady, sampleRun };
 
 // 每种操作都对着“当前这一步”提交一份合法的内容。
 const current = (s: TaskState) => s.steps.find((x) => x.status !== 'done')?.id ?? s.steps[s.steps.length - 1]?.id ?? 'a';
@@ -71,8 +72,9 @@ const ACTIONS: Record<string, (s: TaskState) => TaskAction> = {
   output: (s) => output(current(s)),
   fail: () => ({ type: 'fail', message: '超时' }),
   sop: () => ({ type: 'sop', playbookId: SOP, version: 2, title: '我的 SOP' }),
+  skillRun: () => ({ type: 'skillRun', steps: [step('sk1')] }),
 };
-const SYSTEM = ['claim', 'understood', 'output', 'fail', 'sop'];
+const SYSTEM = ['claim', 'understood', 'output', 'fail', 'sop', 'skillRun'];
 
 type Cell = 'ok' | 'same' | 'no';
 function cell(s: TaskState, name: string): { kind: Cell; next: TaskState } {
@@ -88,10 +90,11 @@ function cell(s: TaskState, name: string): { kind: Cell; next: TaskState } {
 const ALLOWED: Record<string, string> = {
   fresh: 'answer materials reunderstand supplement tick= claim understood',
   understanding: 'answer materials reunderstand supplement tick= understood fail',
-  ready: 'answer understanding materials step stepMaterials askMode reunderstand supplement start tick= sop',
-  asked: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
-  noSop: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
-  dirty: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
+  ready: 'answer understanding materials step stepMaterials askMode reunderstand supplement start tick= sop skillRun',
+  asked: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop skillRun',
+  noSop: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop skillRun',
+  skillReady: 'answer understanding materials step stepMaterials reunderstand supplement start tick= sop skillRun',
+  dirty: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop skillRun',
   doingA: 'attach tick= pause resume claim',
   workingA: 'attach tick= pause resume output fail',
   pausedA: 'attach tick= pause resume',
@@ -171,10 +174,21 @@ describe('任务状态 × 操作 全量枚举', () => {
     for (const name of Object.keys(ACTIONS).filter((n) => !SYSTEM.includes(n))) expect(userActionSchema.safeParse(ACTIONS[name]!(waitA)).success, name).toBe(true);
   });
 
-  it('真实任务没有定成自己的 SOP、或步骤改了没存回去，都不能开始', () => {
+  it('真实任务没有定成自己的 SOP、或步骤改了没存回去，都不能开始；单点 Skill 直跑可直接开工且微调不强迫建 SOP', () => {
     expect(cell(noSop, 'start').kind).toBe('no');
     expect(cell(dirty, 'start').kind).toBe('no');
     expect(cell(run(dirty, { type: 'sop', playbookId: SOP, version: 2, title: '我的 SOP' }), 'start').kind).toBe('ok');
+    // 单点任务走 skillRun 后无需 playbookId 即可直接 start
+    expect(skillReady.sopSource).toBe('skill');
+    expect(skillReady.playbookId).toBeNull();
+    expect(cell(skillReady, 'start').kind).toBe('ok');
+    // Skill 直跑下微调步骤或多 Skill 绑定不会置 sopDirty，仍可直接 start
+    const sk2 = { id: M, name: '报价结构核对' };
+    const tweaked = run(skillReady, { type: 'step', stepId: 'sk1', patch: { detail: '按老板口径微调', skills: [{ id: SOP, name: '自我介绍写作' }, sk2] } });
+    expect(tweaked.sopDirty).toBe(false);
+    expect(tweaked.steps[0]?.skills).toHaveLength(2);
+    expect(tweaked.steps[0]?.skill).toEqual({ id: SOP, name: '自我介绍写作' });
+    expect(cell(tweaked, 'start').kind).toBe('ok');
   });
 
   it('黄色补充框支持只附知识库资料或图片就重做，且确认后清理旧图、输入步骤保留图片', () => {

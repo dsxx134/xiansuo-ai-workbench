@@ -3,6 +3,7 @@ import { INITIAL_STEPS, QUESTION, SAMPLE_STEP_OUTPUTS, SAMPLE_TITLE, UNDERSTANDI
 import type { Decision, TaskStatus } from './mock/types';
 import { callSchema, skillRefSchema, type ExternalCall } from './skills';
 import { stepExecutorSchema } from './device-bridge';
+import { stepSkillsOf } from './sop-skill';
 
 // 底座的纯流转规则：不认识任何一套具体做法，只认识“步骤、产出、待决事项”。
 export const RISKY_KINDS = ['publish', 'contact', 'spend'] as const;
@@ -20,6 +21,31 @@ export const stepToolBindingSchema = z.object({
 });
 export type StepToolBinding = z.infer<typeof stepToolBindingSchema>;
 
+// SOP 步骤级「子任务扇出」配置：确认本步产出卡片后，勾选派发为挂在 L1 名下的待确认 L2 子任务（零数据库改表）。
+export const stepFanOutSchema = z.object({
+  enabled: z.boolean().default(true),
+  targetMode: z.enum(['sop', 'skill']).default('sop'),
+  targetPlaybookId: z.string().uuid().nullable().optional(),
+  targetPlaybookTitle: z.string().max(120).default(''),
+  targetSkills: z.array(skillRefSchema).max(6).default([]),
+  inheritProject: z.boolean().default(true),
+  inheritPriority: z.boolean().default(true),
+  extractSchedule: z.boolean().default(true),
+});
+export type StepFanOut = z.infer<typeof stepFanOutSchema>;
+
+// AI 在理解阶段按需提议的通用可复用 Skill 草案（单任务可提 0 / 1 / 多个，经机主勾选才入库并回挂步骤）。
+export const skillProposalSchema = z.object({
+  id: z.string().min(1).max(60),
+  name: z.string().min(1).max(120),
+  description: z.string().max(300).default(''),
+  content: z.string().max(12000).default(''),
+  stepIds: z.array(z.string().max(80)).max(20).default([]),
+  reason: z.string().max(400).default(''),
+  savedSkillId: z.string().uuid().optional(),
+});
+export type SkillProposal = z.infer<typeof skillProposalSchema>;
+
 export const stepSchema = z.object({
   id: z.string().min(1).max(80),
   title: z.string().min(1).max(120),
@@ -36,12 +62,15 @@ export const stepSchema = z.object({
   // 这份产出物叫什么、存到知识库的哪个分类；旧版本里没有，按空读取。
   outputName: z.string().max(120).default(''),
   outputPath: z.string().max(130).default(''),
-  // 本机版：这一步引用的本地 Skill（只读其说明）；旧版本里没有，按不引用读取。
+  // 这一步引用的单个 Skill（兼容旧版本）与多个 Skill 组合（新版本支持单步叠加 1–6 个 Skill）。
   skill: skillRefSchema.nullable().optional(),
+  skills: z.array(skillRefSchema).max(6).optional(),
   // 跨设备执行器（指定哪台已接入设备的哪个 Agent 来做这一步）；危险步始终置空，旧版本按空读取。
   executor: stepExecutorSchema.nullable().optional(),
   // 步骤级外部只读工具/连接器绑定（仅声明与产前只读预采集，绝不静默触发写入/发布/花钱）。
   tools: z.array(stepToolBindingSchema).max(6).optional(),
+  // 步骤级 L1→L2 子任务扇出配置（危险步始终剥离）。
+  fanOut: stepFanOutSchema.nullable().optional(),
 });
 export type WorkflowStep = z.infer<typeof stepSchema>;
 type RunStep = WorkflowStep & { status: 'todo' | 'doing' | 'done' };
@@ -49,13 +78,22 @@ type RunStep = WorkflowStep & { status: 'todo' | 'doing' | 'done' };
 export function normalizeSteps(steps: WorkflowStep[]): WorkflowStep[] {
   if (!steps.length || steps.length > 20 || new Set(steps.map((s) => s.id)).size !== steps.length) throw new Error('SOP 需要 1–20 个不同的步骤');
   return steps.map((s) => {
+    const mergedSkills = stepSkillsOf(s).slice(0, 6);
     const clean: WorkflowStep = {
       ...s,
       requiresConfirmation: s.requiresConfirmation || isRisky(s.kind),
       pauseOnQuestion: !!s.pauseOnQuestion,
+      skill: mergedSkills[0] ?? null,
+      ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       ...(isRisky(s.kind) ? { executor: null } : {}),
     };
-    if (isRisky(s.kind)) delete clean.tools;
+    if (!mergedSkills.length) delete clean.skills;
+    if (isRisky(s.kind)) {
+      delete clean.tools;
+      delete clean.fanOut;
+    } else if (clean.fanOut && !clean.fanOut.enabled) {
+      delete clean.fanOut;
+    }
     return clean;
   });
 }
@@ -108,7 +146,7 @@ export interface TaskState {
   activity: { id: string; text: string }[]; seq: number;
   paused: boolean; working: string | null; error: string | null;
   playbookId: string | null; playbookVersion: number; playbookTitle: string; sample: boolean;
-  // 这件事的步骤从哪来：own=引用你自己的 SOP，reference=未审定的参考草稿，new=AI 新拟的。
+  // 这件事的步骤从哪来：own=引用你自己的 SOP，skill=单点任务按 Skill 直跑（不造假 SOP），reference=未审定的参考草稿，new=AI 新拟的。
   sopSource: SopSource; sopWhy: string;
   // 步骤在确认页被改过、还没存回 SOP；存好之前不能开始。
   sopDirty: boolean;
@@ -118,8 +156,10 @@ export interface TaskState {
   keptImages?: Record<string, ImageRef[][]>;
   // 开始前补充的智能去重结论：前面已给齐或只缺一小点时跳过或精简提问（人可随时切回）。
   satisfiedAsks?: Record<string, AskCheck>;
+  // 理解阶段按需提议的通用可复用 Skill 草案（0 / 1 / 多个，经机主勾选才入库）。
+  skillProposals?: SkillProposal[];
 }
-export type SopSource = 'own' | 'reference' | 'new';
+export type SopSource = 'own' | 'skill' | 'reference' | 'new';
 
 export const askCheckSchema = z.object({
   mode: z.enum(['skip', 'partial']),
@@ -150,6 +190,7 @@ export function upgradeState(raw: unknown): TaskState {
   const u = (r.understanding ?? {}) as Partial<Understanding>;
   const steps = z.array(stepSchema.extend({ status: z.enum(['todo', 'doing', 'done']).default('todo') })).safeParse(r.steps ?? []);
   const parsedAsks = z.record(z.string().max(80), askCheckSchema).safeParse(r.satisfiedAsks);
+  const parsedSkillProposals = z.array(skillProposalSchema).max(6).safeParse(r.skillProposals);
   const upgraded: TaskState = {
     ...base, ...r,
     understanding: { ...emptyUnderstanding, ...u, ready: legacy ? typeof u.goal === 'string' && u.goal !== '' : !!u.ready },
@@ -165,13 +206,15 @@ export function upgradeState(raw: unknown): TaskState {
     error: typeof r.error === 'string' ? r.error : null,
     sample: legacy ? true : !!r.sample,
     status: (r.status as TaskStatus) ?? 'confirming',
-    sopSource: r.sopSource === 'own' || r.sopSource === 'reference' || r.sopSource === 'new' ? r.sopSource : r.playbookId ? 'own' : r.playbookTitle ? 'reference' : 'new',
+    sopSource: r.sopSource === 'own' || r.sopSource === 'skill' || r.sopSource === 'reference' || r.sopSource === 'new' ? r.sopSource : r.playbookId ? 'own' : r.playbookTitle ? 'reference' : 'new',
     sopWhy: typeof r.sopWhy === 'string' ? r.sopWhy : '', sopDirty: !!r.sopDirty,
     stepMaterials: z.record(z.string(), z.array(z.string())).catch({}).parse(r.stepMaterials ?? {}),
     edited: Array.isArray(r.edited) ? r.edited.filter((x): x is string => typeof x === 'string') : [],
   };
   if (parsedAsks.success && Object.keys(parsedAsks.data).length) upgraded.satisfiedAsks = parsedAsks.data;
   else delete upgraded.satisfiedAsks;
+  if (parsedSkillProposals.success && parsedSkillProposals.data.length) upgraded.skillProposals = parsedSkillProposals.data;
+  else delete upgraded.skillProposals;
   return upgraded;
 }
 
@@ -184,8 +227,9 @@ const understoodSchema = z.object({
   more: z.array(z.string().max(500)).max(MAX_MORE_QUESTIONS).optional(),
   materialIds: z.array(z.string()).max(100),
   steps: z.array(stepSchema).max(20).optional(), playbookId: z.string().nullable().optional(), playbookVersion: z.number().int().optional(), playbookTitle: z.string().max(120).optional(),
-  sopSource: z.enum(['own', 'reference', 'new']).optional(), sopWhy: z.string().max(500).optional(), sopDirty: z.boolean().optional(),
+  sopSource: z.enum(['own', 'skill', 'reference', 'new']).optional(), sopWhy: z.string().max(500).optional(), sopDirty: z.boolean().optional(),
   satisfiedAsks: z.record(z.string().max(80), askCheckSchema).optional(),
+  skillProposals: z.array(skillProposalSchema).max(6).optional(),
 });
 export type UnderstoodPayload = z.infer<typeof understoodSchema>;
 // settled：提问关卡的结论——第几个问题资料里已有答案、或机主以前答过；只用来在卡片上预填回答，不替机主作数。
@@ -198,8 +242,8 @@ export const userActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('answer'), value: z.string().min(1).max(5000) }),
   z.object({ type: z.literal('understanding'), patch: z.object({ goal: z.string().max(5000).optional(), materials: z.array(z.string().max(500)).max(30).optional(), deliverables: z.array(z.string().max(500)).max(30).optional() }) }),
   z.object({ type: z.literal('materials'), ids: z.array(z.string().uuid()).max(100) }),
-  // 确认页里微调某一步；改过之后要先存回 SOP 才能开始。
-  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), executor: stepExecutorSchema.nullable().optional(), tools: z.array(stepToolBindingSchema).max(6).optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
+  // 确认页里微调某一步；若当前绑定了 SOP，改过之后要先存回 SOP 才能开始；单点 Skill 直跑可直接微调。
+  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), skills: z.array(skillRefSchema).max(6).optional(), executor: stepExecutorSchema.nullable().optional(), tools: z.array(stepToolBindingSchema).max(6).optional(), fanOut: stepFanOutSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
   // 给某一步专门选资料：只影响这件事，不改 SOP。
   z.object({ type: z.literal('stepMaterials'), stepId: z.string(), ids: z.array(z.string().uuid()).max(30) }),
   // 切换某一步开始前是否跳过补充提问（人可随时改回仍停下问）。
@@ -228,7 +272,9 @@ export const systemActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('output'), payload: outputSchema }),
   z.object({ type: z.literal('fail'), message: z.string().max(500) }),
   // 步骤已存成你自己的 SOP（新建、出新版或退回原版）。
-  z.object({ type: z.literal('sop'), playbookId: z.string().uuid(), version: z.number().int().positive(), title: z.string().min(1).max(120), steps: z.array(stepSchema).min(1).max(20).optional() }),
+  z.object({ type: z.literal('sop'), playbookId: z.string().uuid(), version: z.number().int().positive(), title: z.string().min(1).max(120), steps: z.array(stepSchema).min(1).max(20).optional(), skillProposals: z.array(skillProposalSchema).max(6).optional() }),
+  // 单点任务按 Skill 直接执行（不向 SOP 库造假 SOP）；可选同时回写已勾选保存的 Skill 提案。
+  z.object({ type: z.literal('skillRun'), steps: z.array(stepSchema).min(1).max(20), skillProposals: z.array(skillProposalSchema).max(6).optional() }),
 ]);
 export type UserAction = z.infer<typeof userActionSchema>;
 export type TaskAction = UserAction | z.infer<typeof systemActionSchema>;
@@ -304,6 +350,8 @@ function applyUnderstood(s: TaskState, p: UnderstoodPayload): TaskState {
   };
   if (Object.keys(nextAsks).length) nextState.satisfiedAsks = nextAsks;
   else delete nextState.satisfiedAsks;
+  if (p.skillProposals?.length) nextState.skillProposals = p.skillProposals.slice(0, 6);
+  else delete nextState.skillProposals;
   return record(nextState, 'AI 讲清了它的理解，等你确认');
 }
 
@@ -374,7 +422,16 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       const patch = Object.fromEntries(Object.entries(action.patch).filter(([, v]) => v !== undefined));
       if (!Object.keys(patch).length) return source;
       Object.assign(step, patch);
-      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; delete step.tools; }
+      if (action.patch.skills !== undefined || action.patch.skill !== undefined) {
+        const merged = stepSkillsOf({
+          skill: action.patch.skill !== undefined ? action.patch.skill : (action.patch.skills !== undefined ? null : step.skill),
+          skills: action.patch.skills !== undefined ? action.patch.skills : (action.patch.skill !== undefined ? undefined : step.skills),
+        }).slice(0, 6);
+        step.skill = merged[0] ?? null;
+        if (merged.length) step.skills = merged;
+        else delete step.skills;
+      }
+      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; delete step.tools; delete step.fanOut; }
       if (action.patch.ask !== undefined && s.satisfiedAsks?.[step.id]) {
         const nextAsks = { ...s.satisfiedAsks };
         delete nextAsks[step.id];
@@ -382,7 +439,8 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
         else delete s.satisfiedAsks;
       }
       s.understanding.plan = s.steps.map((x) => x.title);
-      s.sopDirty = true; s.edited = [...new Set([...s.edited, `step:${step.id}`])];
+      if (s.sopSource !== 'skill') s.sopDirty = true;
+      s.edited = [...new Set([...s.edited, `step:${step.id}`])];
       return record(s, `你调整了步骤「${step.title}」`);
     }
     case 'askMode': {
@@ -424,7 +482,40 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
         understanding: { ...s.understanding, plan: steps.map((x) => x.title) } };
       if (Object.keys(keptAsks).length) nextSopState.satisfiedAsks = keptAsks;
       else delete nextSopState.satisfiedAsks;
+      if (action.skillProposals) {
+        if (action.skillProposals.length) nextSopState.skillProposals = action.skillProposals;
+        else delete nextSopState.skillProposals;
+      }
       return record(nextSopState, `步骤已定为你的 SOP「${action.title}」第 ${action.version} 版`);
+    }
+    case 'skillRun': {
+      if (s.status !== 'confirming' || s.sample) throw new Error('开始之后不能切换执行方式');
+      if (!s.understanding.ready) throw new Error('AI 还没讲清理解，不能开始');
+      const steps = normalizeSteps(action.steps).map((x) => ({ ...x, status: 'todo' as const }));
+      if (!steps.length) throw new Error('至少需要一个执行步骤');
+      const keep = new Set(steps.map((x) => x.id));
+      const keptAsks = Object.fromEntries(Object.entries(s.satisfiedAsks ?? {}).filter(([k]) => {
+        const st = steps.find((x) => x.id === k);
+        return keep.has(k) && !!st && !isRisky(st.kind) && !!st.ask.trim();
+      }));
+      const nextSkillState: TaskState = {
+        ...s,
+        steps,
+        playbookId: null,
+        playbookVersion: 1,
+        playbookTitle: '',
+        sopSource: 'skill',
+        sopDirty: false,
+        stepMaterials: Object.fromEntries(Object.entries(s.stepMaterials).filter(([k]) => keep.has(k))),
+        understanding: { ...s.understanding, plan: steps.map((x) => x.title) },
+      };
+      if (Object.keys(keptAsks).length) nextSkillState.satisfiedAsks = keptAsks;
+      else delete nextSkillState.satisfiedAsks;
+      if (action.skillProposals) {
+        if (action.skillProposals.length) nextSkillState.skillProposals = action.skillProposals;
+        else delete nextSkillState.skillProposals;
+      }
+      return record(nextSkillState, '已确认按 Skill 直接执行（不新建业务 SOP）');
     }
     case 'attach': {
       if (s.status !== 'running' && s.status !== 'waiting') throw new Error('现在不能补充资料');
@@ -467,8 +558,10 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       return record({ ...s, working: null, error: action.message, paused: s.status === 'running' ? true : s.paused }, `没有完成：${action.message}`);
     case 'start': {
       if (s.status !== 'confirming' || !s.understanding.ready || !s.steps.length || (s.understanding.question && !s.answer)) throw new Error('请先回答问题并确认理解');
-      // 先定 SOP，再产出：真实的事必须引用一套你自己的 SOP，且步骤的改动已经存回去。
-      if (!s.sample && (!s.playbookId || s.sopDirty)) throw new Error('先把这几步定成你的 SOP，再开始做');
+      // 先定 SOP 或确认单点 Skill 直跑，再产出：多步业务必须引用自有 SOP 且无未存改动；单点活可走 Skill 直跑不造假 SOP。
+      const readyViaSop = !!s.playbookId && !s.sopDirty;
+      const readyViaSkill = s.sopSource === 'skill' && !s.sopDirty && s.steps.length > 0;
+      if (!s.sample && !readyViaSop && !readyViaSkill) throw new Error('先把这几步定成你的 SOP，或确认按 Skill 直接执行，再开始做');
       const note = action.note?.trim() ?? '';
       const added = (action.materialIds ?? []).filter((x) => !s.materialIds.includes(x));
       const imgs = (action.images ?? []).filter((im) => !s.images.some((x) => x.dataUrl === im.dataUrl));

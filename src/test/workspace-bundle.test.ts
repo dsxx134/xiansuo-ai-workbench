@@ -351,4 +351,140 @@ describe('全工作台快照包（.xiansuo.zip）编解码与幂等合并', () =
     });
     expect(await decodeSyncRequestJson(gzReq)).toEqual(payload);
   });
+
+  it('状态收敛同步完整保留并重映射 L1→L2 fanOutOrigin、多 Skill 与步骤扇出配置，二次同步不重复派发', async () => {
+    process.env['AUTH_MODE'] = 'wechat';
+    const { caller, tables } = createInMemoryCaller();
+    const skillRef1 = { id: '11111111-1111-4111-8111-111111111111', name: '朋友圈大白话写法' };
+    const skillRef2 = { id: '22222222-2222-4222-8222-222222222222', name: '报价结构核对' };
+    const l1SrcId = '33333333-3333-4333-8333-333333333333';
+    const l2SrcId = '44444444-4444-4444-8444-444444444444';
+    const fanOutBundle: WorkspaceBundle = workspaceBundleSchema.parse({
+      version: 1,
+      exportedAt: '2026-12-09T11:30:00Z',
+      sourceEdition: 'local',
+      folders: [],
+      materials: [],
+      skills: [
+        { id: skillRef1.id, name: '朋友圈大白话写法', description: '大白话', content: '# 朋友圈大白话写法', updated_at: '2026-12-09T11:00:00Z' },
+        { id: skillRef2.id, name: '报价结构核对', description: '报价核对', content: '# 报价结构核对', updated_at: '2026-12-09T11:00:00Z' },
+      ],
+      playbooks: [
+        {
+          id: 'pb-l1',
+          title: '周度内容母流程',
+          purpose: '母任务拆解后派发单件子任务',
+          status: 'trial',
+          current_version: 1,
+          versions: [
+            {
+              version: 1,
+              steps: [
+                {
+                  id: 's1',
+                  title: '拆解本周选题',
+                  detail: '按排期输出选题卡',
+                  kind: 'work',
+                  requiresConfirmation: true,
+                  pauseOnQuestion: false,
+                  needs: [],
+                  ask: '',
+                  output: '内容',
+                  outputName: '周度选题卡',
+                  outputPath: '',
+                  skill: skillRef1,
+                  skills: [skillRef1, skillRef2],
+                  fanOut: {
+                    enabled: true,
+                    targetMode: 'skill',
+                    targetPlaybookId: null,
+                    targetPlaybookTitle: '',
+                    targetSkills: [skillRef1],
+                    inheritProject: true,
+                    inheritPriority: true,
+                    extractSchedule: true,
+                  },
+                },
+              ],
+              change_note: '含多 Skill 与扇出配置',
+              created_at: '2026-12-09T11:00:00Z',
+            },
+          ],
+        },
+      ],
+      memories: [],
+      tasks: [
+        {
+          id: l1SrcId,
+          title: '本周公域内容母任务',
+          state: initialTask('本周公域内容母任务', {}),
+          project: '公域获客',
+          priority: 'high',
+          horizon: 'short',
+          playbook_title: '周度内容母流程',
+          created_at: '2026-12-09T11:00:00Z',
+          updated_at: '2026-12-09T11:10:00Z',
+        },
+        {
+          id: l2SrcId,
+          title: '12/10 单件短视频脚本',
+          state: initialTask('12/10 单件短视频脚本', {}),
+          project: '公域获客',
+          priority: 'high',
+          horizon: 'short',
+          playbook_title: '',
+          created_at: '2026-12-09T11:15:00Z',
+          updated_at: '2026-12-09T11:20:00Z',
+        },
+      ],
+      taskMeta: {
+        [l1SrcId]: { startAt: '2026-12-09', dueDate: '2026-12-13', updatedAt: '2026-12-09T11:10:00Z' },
+        [l2SrcId]: {
+          parentId: l1SrcId,
+          startAt: '2026-12-10',
+          fanOutOrigin: { sourceTaskId: l1SrcId, sourceStepId: 's1', sourceItemId: 's1-1' },
+          updatedAt: '2026-12-09T11:20:00Z',
+        },
+      },
+      results: [],
+      conflicts: [],
+    });
+
+    const first = await applyWorkspaceBundleImport(caller, fanOutBundle, { mode: 'converge' });
+    expect(first.applied.tasks.added).toBe(2);
+    const l1Row = tables['workbench_tasks']?.find((t) => t['title'] === '本周公域内容母任务');
+    const l2Row = tables['workbench_tasks']?.find((t) => t['title'] === '12/10 单件短视频脚本');
+    expect(l1Row?.['id']).toBeTruthy();
+    expect(l2Row?.['id']).toBeTruthy();
+
+    // 验证 SOP 步骤里的多 Skill 与 fanOut 配置完整落库
+    const verSteps = tables['workbench_versions']?.[0]?.['steps'] as { skills?: unknown[]; fanOut?: { enabled?: boolean; targetMode?: string } }[];
+    expect(verSteps?.[0]?.skills).toHaveLength(2);
+    expect(verSteps?.[0]?.fanOut?.enabled).toBe(true);
+    expect(verSteps?.[0]?.fanOut?.targetMode).toBe('skill');
+
+    // 验证 taskMeta 中的 parentId 与 fanOutOrigin 完整落库且指向目标端 L1 ID
+    const kb = tables['workbench_settings']?.[0]?.['kb'] as { taskMeta?: Record<string, { parentId?: string; fanOutOrigin?: { sourceTaskId: string; sourceStepId: string; sourceItemId: string } }> };
+    const l2Meta = kb?.taskMeta?.[String(l2Row?.['id'])];
+    expect(l2Meta?.parentId).toBe(l1Row?.['id']);
+    expect(l2Meta?.fanOutOrigin).toEqual({
+      sourceTaskId: String(l1Row?.['id']),
+      sourceStepId: 's1',
+      sourceItemId: 's1-1',
+    });
+
+    // 二次 converge 导入保持幂等，不重复建子任务
+    const second = await applyWorkspaceBundleImport(caller, fanOutBundle, { mode: 'converge' });
+    expect(second.applied.tasks.added).toBe(0);
+    expect(tables['workbench_tasks']).toHaveLength(2);
+
+    // 离线 .xiansuo.zip（append_only）同样完整保留 parentId、排期与 fanOutOrigin
+    const offline = createInMemoryCaller();
+    await applyWorkspaceBundleImport(offline.caller, fanOutBundle, { mode: 'append_only' });
+    const offL1 = offline.tables['workbench_tasks']?.find((t) => t['title'] === '本周公域内容母任务');
+    const offL2 = offline.tables['workbench_tasks']?.find((t) => t['title'] === '12/10 单件短视频脚本');
+    const offKb = offline.tables['workbench_settings']?.[0]?.['kb'] as { taskMeta?: Record<string, { parentId?: string; fanOutOrigin?: { sourceTaskId: string; sourceStepId: string; sourceItemId: string } }> };
+    expect(offKb?.taskMeta?.[String(offL2?.['id'])]?.parentId).toBe(offL1?.['id']);
+    expect(offKb?.taskMeta?.[String(offL2?.['id'])]?.fanOutOrigin?.sourceTaskId).toBe(offL1?.['id']);
+  });
 });

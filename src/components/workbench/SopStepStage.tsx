@@ -1,9 +1,9 @@
-import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, FileOutput, Hand, HelpCircle, Inbox, Pencil, ShieldAlert, Trash2, UserCheck, Wrench } from "lucide-react";
+import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, FileOutput, GitBranch, Hand, HelpCircle, Inbox, Pencil, ShieldAlert, Trash2, UserCheck, Wrench, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { OUTPUT_KINDS, stepSchema, type StepToolBinding, type WorkflowStep } from "@/lib/workbench-engine";
+import { OUTPUT_KINDS, stepSchema, type StepFanOut, type StepToolBinding, type WorkflowStep } from "@/lib/workbench-engine";
 import { STEP_TOOL_CATALOG } from "@/lib/connectors/connector";
 import { CategoryPicker } from "./CategoryPicker";
 import { useLocalSkills } from "./LocalSkillsCard";
@@ -11,6 +11,8 @@ import { useSavedSkills } from "./SkillsBoard";
 import { useBridgeState } from "./DeviceBridgeCard";
 import { BRIDGE_AGENT_PRESETS, BRIDGE_CWD_MODES, BRIDGE_CWD_MODE_LABEL, BRIDGE_ROLE_LABEL, BRIDGE_RUNTIME_STATUS_LABEL, executorLabel, isDeviceExecutor, runtimeStatusOf, type BridgeAgent, type BridgeCwdMode } from "@/lib/device-bridge";
 import { skillRefKey, type SkillRef } from "@/lib/skills";
+import { stepSkillsOf } from "@/lib/sop-skill";
+import { useWorkbench } from "@/lib/workbench-store";
 
 const RISKY = ["publish", "contact", "spend"];
 const KIND_TEXT: Record<WorkflowStep["kind"], string> = { work: "AI 来做", publish: "对外发布（只能你确认）", contact: "联系客户（只能你确认）", spend: "花钱（只能你确认）" };
@@ -30,6 +32,7 @@ interface Props {
 }
 
 export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch, onMove, onRemove, onSelect }: Props) {
+  const wb = useWorkbench();
   const [moreOpen, setMoreOpen] = useState(false);
   const [toolChoice, setToolChoice] = useState(`${STEP_TOOL_CATALOG[0]?.connectorId ?? "dedao"}:${STEP_TOOL_CATALOG[0]?.actionId ?? "sprout_archive"}`);
   const [toolTiming, setToolTiming] = useState<"before_step" | "on_demand">("before_step");
@@ -86,8 +89,32 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
     ...(savedSkills ?? []).map((k) => { const ref = { id: k.id, name: k.name }; return { key: skillRefKey(ref), ref, title: k.name }; }),
     ...(skillData?.dirs ?? []).flatMap((d) => d.skills.map((k) => { const ref = { dir: d.dir, name: k.name }; return { key: skillRefKey(ref), ref, title: `${k.title}（电脑文件夹）` }; })),
   ];
-  const skillKey = skillRefKey(step.skill);
-  const skillLabel = step.skill ? (skillOptions.find((o) => o.key === skillKey)?.title ?? step.skill.name) : "";
+  const boundSkills = stepSkillsOf(step);
+  const addStepSkill = (key: string) => {
+    const o = skillOptions.find((x) => x.key === key);
+    if (!o) return;
+    const next = stepSkillsOf({ skills: [...boundSkills, o.ref] }).slice(0, 6);
+    onPatch(step.id, { skill: next[0] ?? null, skills: next });
+  };
+  const removeStepSkill = (key: string) => {
+    const next = boundSkills.filter((r) => skillRefKey(r) !== key);
+    onPatch(step.id, { skill: next[0] ?? null, skills: next });
+  };
+  const fanOut: StepFanOut | null = step.fanOut?.enabled ? step.fanOut : null;
+  const patchFanOut = (patch: Partial<StepFanOut> | null) => {
+    if (!patch) { onPatch(step.id, { fanOut: null }); return; }
+    const base: StepFanOut = fanOut ?? {
+      enabled: true,
+      targetMode: "sop",
+      targetPlaybookId: wb.playbooks[0]?.id ?? null,
+      targetPlaybookTitle: wb.playbooks[0]?.title ?? "",
+      targetSkills: [],
+      inheritProject: true,
+      inheritPriority: true,
+      extractSchedule: true,
+    };
+    onPatch(step.id, { fanOut: { ...base, ...patch } });
+  };
 
   const toggleNeed = (key: (typeof NEEDS)[number][0]) => {
     const on = step.needs.includes(key);
@@ -141,14 +168,39 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                 <Textarea className="mt-1.5 min-h-28 text-sm leading-relaxed text-foreground" aria-label={`第 ${idx + 1} 步要求`} value={step.detail} maxLength={2000} onChange={(e) => onPatch(step.id, { detail: e.target.value })} placeholder="写得越具体，AI 每次做得越一致。" />
               </label>
               {!risky && (
-                <label className="block text-xs text-muted-foreground">引用 Skill（只读其说明）
-                  <select aria-label={`第 ${idx + 1} 步引用 Skill`} value={skillKey} onChange={(e) => { const o = skillOptions.find((x) => x.key === e.target.value); onPatch(step.id, { skill: o ? o.ref : null }); }} className="mt-1 block h-8 w-full max-w-sm rounded-md border border-input bg-card px-2 text-xs text-foreground">
-                    <option value="">不引用</option>
-                    {step.skill && !skillOptions.some((o) => o.key === skillKey) && <option value={skillKey}>{step.skill.name}（现在找不到）</option>}
-                    {skillOptions.map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
-                  </select>
-                  {!skillOptions.length && <span className="mt-1 block text-[11px]">还没有 Skill，先到左侧「Skill」板块添加。</span>}
-                </label>
+                <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="sop-step-skills-editor">
+                  <span className="block font-medium text-foreground">引用 Skill（可绑定多个，只读其说明）</span>
+                  {boundSkills.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {boundSkills.map((ref) => {
+                        const k = skillRefKey(ref);
+                        const missing = !skillOptions.some((o) => o.key === k);
+                        return (
+                          <span key={k} className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/5 px-2.5 py-0.5 text-xs text-foreground">
+                            <span>{ref.name}{missing ? "（现在找不到）" : ""}</span>
+                            <button type="button" onClick={() => removeStepSkill(k)} aria-label={`移除 Skill ${ref.name}`} className="text-muted-foreground hover:text-destructive">
+                              <X className="size-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {boundSkills.length < 6 && (
+                    <select
+                      aria-label={`第 ${idx + 1} 步引用 Skill`}
+                      value=""
+                      onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
+                      className="block h-8 w-full max-w-sm rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                    >
+                      <option value="">{boundSkills.length ? "+ 再添加一个 Skill" : "+ 选择要引用的 Skill（可多个）"}</option>
+                      {skillOptions.filter((o) => !boundSkills.some((b) => skillRefKey(b) === o.key)).map((o) => (
+                        <option key={o.key} value={o.key}>{o.title}</option>
+                      ))}
+                    </select>
+                  )}
+                  {!skillOptions.length && <span className="block text-[11px]">还没有 Skill，先到左侧「Skill」板块添加。</span>}
+                </div>
               )}
               {!risky && (bridgeDevices.length > 0 || execIsDevice) && (
                 <div className="space-y-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground">
@@ -300,6 +352,79 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                     </select>
                   </div>
                   <CategoryPicker value={step.outputPath} onPick={(path) => onPatch(step.id, { outputPath: path })} />
+                  <div className="border-t border-dashed border-border/80 pt-2.5 space-y-2" data-testid="sop-step-fanout-editor">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={!!fanOut}
+                        onChange={(e) => patchFanOut(e.target.checked ? { enabled: true } : null)}
+                        className="size-3.5 accent-primary"
+                      />
+                      <GitBranch className="size-3.5 text-primary" />本步确认后按产出卡片派发为子任务（L1 → L2）
+                    </label>
+                    {fanOut && (
+                      <div className="space-y-2 rounded-lg border border-primary/20 bg-card p-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-muted-foreground">下游执行方式</span>
+                          <select
+                            aria-label="扇出下游方式"
+                            value={fanOut.targetMode}
+                            onChange={(e) => patchFanOut({ targetMode: e.target.value === "skill" ? "skill" : "sop" })}
+                            className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                          >
+                            <option value="sop">走下游业务 SOP（多步闭环）</option>
+                            <option value="skill">直接按 Skill 执行（单点交付）</option>
+                          </select>
+                          {fanOut.targetMode === "sop" ? (
+                            <select
+                              aria-label="扇出下游业务 SOP"
+                              value={fanOut.targetPlaybookId ?? ""}
+                              onChange={(e) => {
+                                const hit = wb.playbooks.find((p) => p.id === e.target.value);
+                                patchFanOut({ targetPlaybookId: hit?.id ?? null, targetPlaybookTitle: hit?.title ?? "" });
+                              }}
+                              className="h-7 min-w-44 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                            >
+                              <option value="">不预指定（派发后由 AI 匹配）</option>
+                              {wb.playbooks.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                            </select>
+                          ) : (
+                            <select
+                              aria-label="添加扇出目标 Skill"
+                              value=""
+                              onChange={(e) => {
+                                const o = skillOptions.find((x) => x.key === e.target.value);
+                                if (!o) return;
+                                const next = stepSkillsOf({ skills: [...fanOut.targetSkills, o.ref] }).slice(0, 6);
+                                patchFanOut({ targetSkills: next });
+                              }}
+                              className="h-7 min-w-44 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                            >
+                              <option value="">+ 选择下游挂载 Skill…</option>
+                              {skillOptions.map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
+                            </select>
+                          )}
+                        </div>
+                        {fanOut.targetMode === "skill" && fanOut.targetSkills.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {fanOut.targetSkills.map((sk) => {
+                              const key = skillRefKey(sk);
+                              return (
+                                <span key={key} className="inline-flex items-center gap-1 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] text-primary">
+                                  {sk.name}
+                                  <button type="button" onClick={() => patchFanOut({ targetSkills: fanOut.targetSkills.filter((x) => skillRefKey(x) !== key) })} aria-label={`移除 ${sk.name}`}><X className="size-3" /></button>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground">
+                          <input type="checkbox" checked={fanOut.extractSchedule} onChange={(e) => patchFanOut({ extractSchedule: e.target.checked })} className="size-3 accent-primary" />
+                          自动从卡片标题或「建议发布日期」字段提取 L2 排期
+                        </label>
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -359,24 +484,35 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                   <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">
                     {risky ? "人工拍板门控" : execIsDevice ? `远程执行：${executorLabel(step.executor)}` : "工作台内置 AI"}
                   </span>
-                  {step.skill && <span className="rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">已绑 Skill：{skillLabel}</span>}
+                  {boundSkills.map((sk) => {
+                    const key = skillRefKey(sk);
+                    const label = skillOptions.find((o) => o.key === key)?.title ?? sk.name;
+                    return (
+                      <span key={key} className="inline-flex items-center gap-1 rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">
+                        Skill：{label}
+                        {!risky && (
+                          <button type="button" onClick={() => removeStepSkill(key)} aria-label={`移除 Skill ${label}`} className="hover:text-destructive">
+                            <X className="size-3" />
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })}
                   {!risky && (step.tools ?? []).length > 0 && (
                     <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">已绑工具 {(step.tools ?? []).length} 项</span>
                   )}
                 </div>
-                {!risky && (
+                {!risky && boundSkills.length < 6 && (
                   <select
-                    aria-label="当前步骤引用 Skill"
-                    value={skillKey}
-                    onChange={(e) => {
-                      const o = skillOptions.find((x) => x.key === e.target.value);
-                      onPatch(step.id, { skill: o ? o.ref : null });
-                    }}
+                    aria-label="当前步骤添加 Skill"
+                    value=""
+                    onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
                     className="h-7 max-w-64 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                   >
-                    <option value="">不引用 Skill（可点此直接选）</option>
-                    {step.skill && !skillOptions.some((o) => o.key === skillKey) && <option value={skillKey}>{step.skill.name}（现在找不到）</option>}
-                    {skillOptions.map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
+                    <option value="">{boundSkills.length ? "+ 再叠加一个 Skill" : "+ 挂载 Skill（可多选）"}</option>
+                    {skillOptions
+                      .filter((o) => !boundSkills.some((b) => skillRefKey(b) === o.key))
+                      .map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
                   </select>
                 )}
               </div>
@@ -399,6 +535,16 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                   </div>
                 )}
               </div>
+              {!risky && fanOut && (
+                <p className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2 text-xs text-primary">
+                  <GitBranch className="size-3.5 shrink-0" />
+                  <span>
+                    本步确认后可派发 L2 子任务 → {fanOut.targetMode === "skill"
+                      ? `直接按 Skill（${fanOut.targetSkills.map((s) => s.name).join(" + ") || "待选"}）`
+                      : `下游 SOP「${fanOut.targetPlaybookTitle || wb.playbooks.find((p) => p.id === fanOut.targetPlaybookId)?.title || "自动匹配"}」`}
+                  </span>
+                </p>
+              )}
             </div>
           </div>
         )}

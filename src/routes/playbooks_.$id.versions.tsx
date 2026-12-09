@@ -6,6 +6,7 @@ import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { diffSteps, type StepDiff } from "@/lib/sop-diff";
+import { stepSkillsOf } from "@/lib/sop-skill";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
 import { useWorkbench } from "@/lib/workbench-store";
@@ -169,7 +170,11 @@ function StepDiffCard({ step, fromNo, toNo }: { step: StepDiff; fromNo: number; 
         <span className="text-xs text-muted-foreground">
           {step.status === "added" ? `第 ${toNo} 版的第 ${step.afterNo} 步` : step.status === "removed" ? `原来是第 ${fromNo} 版的第 ${step.beforeNo} 步` : step.moved || step.beforeNo !== step.afterNo ? `第 ${step.beforeNo} 步 → 第 ${step.afterNo} 步` : `第 ${step.afterNo} 步`}
         </span>
-        {s.skill && step.status !== "changed" && <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">写法规范：{s.skill.name}</span>}
+        {stepSkillsOf(s).length > 0 && step.status !== "changed" && (
+          <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+            写法规范：{stepSkillsOf(s).map((k) => k.name).join(" + ")}
+          </span>
+        )}
       </div>
 
       {step.changes.length > 0 && (

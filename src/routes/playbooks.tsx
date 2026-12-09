@@ -200,10 +200,13 @@ function PlaybooksPage() {
     const skillKeys: string[] = [];
     const skillNames: string[] = [];
     for (const st of list) {
-      const ref = skillRefSchema.safeParse(st.skill);
-      if (!ref.success) continue;
-      skillKeys.push(skillRefKey(ref.data));
-      if (ref.data.name) skillNames.push(ref.data.name);
+      const rawRefs = [...(st.skills ?? []), ...(st.skill ? [st.skill] : [])];
+      for (const raw of rawRefs) {
+        const ref = skillRefSchema.safeParse(raw);
+        if (!ref.success) continue;
+        skillKeys.push(skillRefKey(ref.data));
+        if (ref.data.name) skillNames.push(ref.data.name);
+      }
     }
     return {
       id: p.id,

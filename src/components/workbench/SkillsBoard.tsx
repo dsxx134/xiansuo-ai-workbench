@@ -14,7 +14,7 @@ import {
   countSkillFilters, filterSkills, flattenBoardGroups, getSkillViewRule, groupSkillsNested, setSkillViewRule, sortSkills,
   type BoardMode, type SingleSkillViewRule, type SkillFilter, type SkillGroupDim, type SkillRowMeta, type SkillSizeFilter, type SkillSortKey,
 } from "@/lib/board-filters";
-import { SKILL_MAX_CHARS, skillRefKey, skillRefSchema } from "@/lib/skills";
+import { SKILL_MAX_CHARS, skillRefKey, skillRefSchema, type SkillRef } from "@/lib/skills";
 import { deleteSkillFn, getSavedSkillFn, getSavedSkillsFn, saveSkillFn, type SavedSkill } from "@/lib/skills.functions";
 import { useWorkbench } from "@/lib/workbench-store";
 import { ConfirmDelete } from "./ConfirmDelete";
@@ -35,12 +35,26 @@ export function useSkillUsage(): { byStep: Map<string, string[]>; bySop: Map<str
     const v = wb.versions.find((x) => x.playbook_id === p.id && x.version === p.current_version);
     const steps: unknown[] = Array.isArray(v?.steps) ? v.steps : [];
     steps.forEach((raw, i) => {
-      const ref = skillRefSchema.safeParse(typeof raw === "object" && raw !== null && "skill" in raw ? raw.skill : null);
-      if (!ref.success) return;
-      const key = skillRefKey(ref.data);
-      byStep.set(key, [...(byStep.get(key) ?? []), `${p.title} · 第 ${i + 1} 步`]);
-      const prevSops = bySop.get(key) ?? [];
-      if (!prevSops.includes(p.title)) bySop.set(key, [...prevSops, p.title]);
+      if (typeof raw !== "object" || raw === null) return;
+      const obj = raw as { skill?: unknown; skills?: unknown };
+      const refs: SkillRef[] = [];
+      if (Array.isArray(obj.skills)) {
+        for (const item of obj.skills) {
+          const parsed = skillRefSchema.safeParse(item);
+          if (parsed.success) refs.push(parsed.data);
+        }
+      }
+      const single = skillRefSchema.safeParse(obj.skill ?? null);
+      if (single.success) refs.push(single.data);
+      const seen = new Set<string>();
+      for (const r of refs) {
+        const key = skillRefKey(r);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        byStep.set(key, [...(byStep.get(key) ?? []), `${p.title} · 第 ${i + 1} 步`]);
+        const prevSops = bySop.get(key) ?? [];
+        if (!prevSops.includes(p.title)) bySop.set(key, [...prevSops, p.title]);
+      }
     });
   }
   return { byStep, bySop };

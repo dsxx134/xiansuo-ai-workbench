@@ -1,16 +1,18 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ArrowRight, ArrowUp, Bot, CheckCircle2, FileSpreadsheet, FolderCheck, Hand, KeyRound, MessageSquareText } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
+import { TodayDueBanner, type TodayDueNode } from "@/components/workbench/TodayDueBanner";
 import type { ImageRef } from "@/lib/workbench-engine";
 import { DEMO_INPUT, EXAMPLES } from "@/lib/mock/demo";
 import { HomeTools } from "@/components/workbench/PageTools";
 import { ImportButton } from "@/components/workbench/ImportButton";
 import { useLocalModelStatus } from "@/components/workbench/LocalModelCard";
 import { useAuth } from "@/lib/auth-context";
-import { useWorkbench } from "@/lib/workbench-store";
+import { nowHourIso, stageOf, todayDueTasks, todayIso } from "@/lib/task-tree";
+import { layoutOf, stateOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -37,6 +39,21 @@ function Index() {
 
   const [materialIds, setMaterialIds] = useState<string[]>([]);
   const [images, setImages] = useState<ImageRef[]>([]);
+  const [clockTick, setClockTick] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setClockTick(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+  const nowDate = new Date(clockTick);
+  const today = todayIso(nowDate);
+  const nowIso = nowHourIso(nowDate);
+  const homeNodes: TodayDueNode[] = wb.tasks.map((t) => {
+    const st = stateOf(t);
+    const l = layoutOf(t, wb.kb.taskMeta);
+    return { ...l, title: t.title, sop: st.sample ? "" : st.playbookTitle, stage: stageOf(st), updatedAt: t.updated_at };
+  });
+  const homeById = new Map(homeNodes.map((n) => [n.id, n]));
+  const dueToday = todayDueTasks(homeNodes, today, nowIso);
   // attach：只有从输入框“交给 AI”时，才带上输入框里附的文件和图片。
   const create = async (input: string, playbookId: string | null, sample = false, attach = false) => {
     if (!sample && modelMissing) {
@@ -89,8 +106,19 @@ function Index() {
         <button disabled={wb.busy} onClick={() => void create(DEMO_INPUT, null, true)} className="rounded-full border border-dashed border-border px-3.5 py-1.5 text-sm text-muted-foreground hover:border-primary hover:text-primary">看一遍示例演示（不调用 AI）</button>
       </div>
 
-      {/* 首页只回答“我要交代什么新事”；进展都在任务清单，这里只留一句话。 */}
-      {wb.tasks.length > 0 && (
+      {/* 首页保持清爽：有今日待开工时显示默认折叠的单行胶囊，否则只留一句话。 */}
+      {wb.tasks.length > 0 && dueToday.length > 0 ? (
+        <TodayDueBanner
+          items={dueToday}
+          allById={homeById}
+          today={today}
+          nowIso={nowIso}
+          variant="home-capsule"
+          pendingCount={wb.pendingCount}
+          locked={wb.busy}
+          onDefer={(change) => wb.changeLayout([change])}
+        />
+      ) : wb.tasks.length > 0 && (
         <Link to="/tasks" data-testid="home-waiting" className={`mx-auto mt-10 flex w-fit items-center gap-2 rounded-full border px-4 py-2 text-sm transition-colors ${wb.pendingCount ? "border-attention/40 bg-attention-soft text-attention-foreground hover:border-attention" : "border-border bg-card text-muted-foreground hover:border-primary hover:text-primary"}`}>
           {wb.pendingCount ? <><Hand className="size-4" />有 {wb.pendingCount} 件事等你处理</> : <><CheckCircle2 className="size-4 text-success" />没有等你的事，去任务清单看进展</>}<ArrowRight className="size-4" />
         </Link>

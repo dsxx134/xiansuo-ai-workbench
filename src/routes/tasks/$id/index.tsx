@@ -16,6 +16,7 @@ import { ItemImages } from "@/components/workbench/ItemImages";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { HUMAN_TEXT, deliverableOf, isHumanKind } from "@/lib/human-step";
 import { TaskConfirm } from "@/components/workbench/TaskConfirm";
+import { FanOutDispatchCard, ParentChildrenStrip } from "@/components/workbench/FanOutPanel";
 import { ReviewPanel } from "@/components/workbench/ReviewPanel";
 import { SupplementComposer } from "@/components/workbench/SupplementComposer";
 import { AiProgressCard, ScrollToBottomButton, TaskChatPanel } from "@/components/workbench/TaskChatPanel";
@@ -32,8 +33,9 @@ import { changePlaybook } from "@/lib/workbench.functions";
 import { aiStream } from "@/lib/ai-stream";
 import { placeholders, type ImageRef, type OutputItem, type StepOutput } from "@/lib/workbench-engine";
 import { WorkflowStatusPicker } from "@/components/workbench/bits";
-import { stageOf } from "@/lib/task-tree";
-import { layoutOf, useWorkbench } from "@/lib/workbench-store";
+import { parentRollupOf, stageOf, todayIso } from "@/lib/task-tree";
+import { stepSkillsOf } from "@/lib/sop-skill";
+import { layoutOf, stateOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/tasks/$id/")({
   head: () => ({
@@ -210,7 +212,17 @@ function TaskPage() {
         {!t.sample && (
           <p className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" data-testid="task-sop">
             <BookOpen className="size-3.5 text-primary" />
-            <span>按「{t.playbookTitle || "还没有定成 SOP"}」在做{t.playbookId ? ` · 第 ${t.playbookVersion} 版 · ${!sopLive ? "这套 SOP 已删除" : wb.playbooks.find((p) => p.id === t.playbookId)?.status === "fixed" ? "已固化" : "试跑中"}` : ""}</span>
+            {t.sopSource === "skill" && !t.playbookId ? (
+              <span>
+                按 Skill 直接执行（不新建 SOP）
+                {(() => {
+                  const names = [...new Set(t.steps.flatMap((s) => stepSkillsOf(s).map((k) => k.name)))];
+                  return names.length ? ` · ${names.join(" + ")}` : "";
+                })()}
+              </span>
+            ) : (
+              <span>按「{t.playbookTitle || "还没有定成 SOP"}」在做{t.playbookId ? ` · 第 ${t.playbookVersion} 版 · ${!sopLive ? "这套 SOP 已删除" : wb.playbooks.find((p) => p.id === t.playbookId)?.status === "fixed" ? "已固化" : "试跑中"}` : ""}</span>
+            )}
             {sopLive && <Link to="/playbooks" onClick={() => wb.setReturnTo({ taskId: id, label: title || "这件事", confirm: false })} className="inline-flex items-center gap-1 font-medium text-primary"><Pencil className="size-3" />调整这套 SOP</Link>}
           </p>
         )}
@@ -283,12 +295,18 @@ function TaskPage() {
           {(() => {
             const row = wb.tasks.find((x) => x.id === id);
             const curLayout = row ? layoutOf(row, wb.kb.taskMeta) : null;
+            const today = todayIso();
+            const treeNodes = wb.tasks.map((r) => ({ ...layoutOf(r, wb.kb.taskMeta), stage: stageOf(stateOf(r)), updatedAt: r.updated_at }));
+            const rollup = parentRollupOf(treeNodes, id, today);
             return (
               <WorkflowStatusPicker
                 compact
                 status={curLayout?.workflowStatus}
                 stage={stageOf(t)}
                 schedule={curLayout ? { startAt: curLayout.startAt, dueDate: curLayout.dueDate } : null}
+                today={today}
+                derivedOverride={rollup.effectiveStatus}
+                derivedHint={rollup.state === "active" ? "由子任务进度自动联动" : rollup.state === "ready_to_close" ? "全部子任务已完结，待确认收口" : undefined}
                 disabled={wb.busy || !row}
                 onChange={(ws) => { void wb.changeLayout([{ id, workflowStatus: ws }]); }}
               />
@@ -306,6 +324,12 @@ function TaskPage() {
         </div>
         <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
         {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
+        {!t.sample && <ParentChildrenStrip taskId={id} />}
+        {!t.sample && t.steps.flatMap((s) => {
+          if (!s.fanOut?.enabled || s.status !== "done" || s.kind !== "work") return [];
+          const out = t.outputs.find((o) => o.stepId === s.id);
+          return out && !out.held && out.items.length > 0 ? [<FanOutDispatchCard key={`fanout-${id}-${s.id}`} taskId={id} step={s} output={out} />] : [];
+        })}
 
         {/* 换步骤像切卡片：往前从右边滑进来，回到上一步从左边滑进来。 */}
         <div key={doing?.id ?? t.status} className={`animate-in fade-in duration-300 ${slide}`}>
@@ -378,7 +402,7 @@ function TaskPage() {
           />
         )}
         {t.status === "done" && !t.sample && wb.userId && <ReviewPanel taskId={id} />}
-        {t.status === "done" && !t.sample && !t.playbookId && wb.userId && (
+        {t.status === "done" && !t.sample && !t.playbookId && t.sopSource !== "skill" && wb.userId && (
           <div className="mt-4 rounded-xl border border-border bg-card p-4 text-sm">
             <p>这件事用的步骤还没有经你审定。如果以后还会做类似的事，可以把它存成一套“试跑中”的业务 SOP：到“业务 SOP”里逐步审定，再跑顺一次后固化。</p>
             <Button className="mt-3" size="sm" variant="outline" disabled={saved} onClick={() => void keepAsPlaybook()}>{saved ? "已存为试跑版 SOP" : "存为试跑版 SOP"}</Button>

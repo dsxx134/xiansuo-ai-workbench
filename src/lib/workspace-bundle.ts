@@ -25,7 +25,9 @@ import {
   type SyncTombstone,
 } from './sync-tombstones';
 import { WORKFLOW_STATUSES } from './task-tree';
-import { stepSchema, upgradeState } from './workbench-engine';
+import { stepSchema, upgradeState, type WorkflowStep } from './workbench-engine';
+import { stepSkillsOf } from './sop-skill';
+import { skillRefKey } from './skills';
 
 export const WORKSPACE_BUNDLE_JSON_PATH = '.xiansuo/workspace-bundle.json';
 export const WORKSPACE_BUNDLE_MAX_BYTES = Math.max(BACKUP_MAX_ZIP_BYTES, 150 * 1024 * 1024);
@@ -154,6 +156,11 @@ export const bundleTaskMetaEntrySchema = z.object({
   startAt: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).nullable().optional(),
   workflowStatus: z.enum(WORKFLOW_STATUSES).nullable().optional(),
+  fanOutOrigin: z.object({
+    sourceTaskId: z.string().uuid(),
+    sourceStepId: z.string().min(1).max(80),
+    sourceItemId: z.string().min(1).max(80),
+  }).nullable().optional(),
   updatedAt: z.string().max(40).nullable().optional(),
 });
 
@@ -385,8 +392,16 @@ function isTrueConcurrentEdit(existingAt?: string | null, incomingAt?: string | 
   return parseMs(existingAt) > since && parseMs(incomingAt) > since;
 }
 
-export function playbookStepsFingerprint(steps: { title: string; detail?: string }[]): string {
-  return contentFingerprint(steps.map((s) => `${s.title.trim()}|${(s.detail ?? '').trim()}`).join('\n'));
+export function playbookStepsFingerprint(steps: (Pick<WorkflowStep, 'title'> & Partial<Pick<WorkflowStep, 'detail' | 'skill' | 'skills' | 'fanOut'>>)[]): string {
+  return contentFingerprint(
+    steps
+      .map((s) => {
+        const sk = stepSkillsOf(s).map(skillRefKey).join(',');
+        const fo = s.fanOut?.enabled ? `${s.fanOut.targetMode}:${s.fanOut.targetPlaybookTitle}:${s.fanOut.targetSkills.map(skillRefKey).join(',')}:${s.fanOut.extractSchedule ? 1 : 0}` : '';
+        return `${s.title.trim()}|${(s.detail ?? '').trim()}|${sk}|${fo}`;
+      })
+      .join('\n'),
+  );
 }
 
 export function taskIdentityFingerprint(title: string, state: unknown): string {
@@ -469,6 +484,9 @@ function taskMetaEqual(a?: BundleTaskMetaEntry, b?: BundleTaskMetaEntry): boolea
     && (a.startAt ?? null) === (b.startAt ?? null)
     && (a.dueDate ?? null) === (b.dueDate ?? null)
     && (a.workflowStatus ?? null) === (b.workflowStatus ?? null)
+    && (a.fanOutOrigin?.sourceTaskId ?? null) === (b.fanOutOrigin?.sourceTaskId ?? null)
+    && (a.fanOutOrigin?.sourceStepId ?? null) === (b.fanOutOrigin?.sourceStepId ?? null)
+    && (a.fanOutOrigin?.sourceItemId ?? null) === (b.fanOutOrigin?.sourceItemId ?? null)
   );
 }
 
@@ -1236,16 +1254,30 @@ export function planWorkspaceBundleImport(
 
   const existingTaskMeta = existing.taskMeta ?? {};
   const taskMetaToMerge: Record<string, BundleTaskMetaEntry> = {};
-  if (isConverge && incoming.taskMeta) {
+  if (incoming.taskMeta) {
     const updatedTaskSet = new Set(tasksToUpdate.map((t) => t.id));
     for (const [rawTid, rawEntry] of Object.entries(incoming.taskMeta)) {
       const tid = taskIdRemap[rawTid] ?? rawTid;
       const mappedParent = rawEntry.parentId ? (taskIdRemap[rawEntry.parentId] ?? rawEntry.parentId) : rawEntry.parentId;
-      const entry: BundleTaskMetaEntry = { ...rawEntry, ...(mappedParent !== undefined ? { parentId: mappedParent } : {}) };
+      const mappedOrigin = rawEntry.fanOutOrigin
+        ? {
+            ...rawEntry.fanOutOrigin,
+            sourceTaskId: taskIdRemap[rawEntry.fanOutOrigin.sourceTaskId] ?? rawEntry.fanOutOrigin.sourceTaskId,
+          }
+        : rawEntry.fanOutOrigin;
+      const entry: BundleTaskMetaEntry = {
+        ...rawEntry,
+        ...(mappedParent !== undefined ? { parentId: mappedParent } : {}),
+        ...(mappedOrigin !== undefined ? { fanOutOrigin: mappedOrigin } : {}),
+      };
       const cur = existingTaskMeta[tid];
-      const entryNewer = parseMs(entry.updatedAt) > parseMs(cur?.updatedAt);
-      if (!cur || ((updatedTaskSet.has(tid) || entryNewer) && !taskMetaEqual(cur, entry))) {
+      if (!cur) {
         taskMetaToMerge[tid] = entry;
+      } else if (isConverge) {
+        const entryNewer = parseMs(entry.updatedAt) > parseMs(cur.updatedAt);
+        if ((updatedTaskSet.has(tid) || entryNewer) && !taskMetaEqual(cur, entry)) {
+          taskMetaToMerge[tid] = entry;
+        }
       }
     }
   }

@@ -15,7 +15,7 @@ function gen(schema, hint = '', i = 0) {
     default: return hint === 'outputPath' ? '' : `模拟${hint}${i ? i : ''}`;
   }
 }
-const STEP = (title, o = {}) => ({ title, detail: `${title}的具体做法`, kind: 'work', requiresConfirmation: false, pauseOnQuestion: false, needs: [], ask: '', output: '内容', outputName: title, outputPath: '', ...o });
+const STEP = (title, o = {}) => ({ title, detail: `${title}的具体做法`, kind: 'work', requiresConfirmation: false, pauseOnQuestion: false, needs: [], ask: '', output: '内容', outputName: title, outputPath: '', skill_ids: [], ...o });
 function answer(system, user) {
   const at = system.lastIndexOf('JSON Schema：');
   const schema = JSON.parse(system.slice(at + 'JSON Schema：'.length).trim());
@@ -23,6 +23,7 @@ function answer(system, user) {
   const props = schema.properties ?? {};
   if ('sop_why' in props) Object.assign(out, {
     title: '回归：三条朋友圈', goal: '写三条朋友圈文案', known: [], deliverables: ['三条朋友圈文案'], playbook: null, adapt: false, sop_why: '还没有合适的 SOP，先拟一套',
+    execution_mode: 'sop', sop_title: '', proposed_skills: [],
     steps: [STEP('定切入角度', { requiresConfirmation: true, output: '文档' }), STEP('写三条朋友圈', { ask: '补充今天的真实素材', requiresConfirmation: true, outputPath: '内容素材/朋友圈' })],
     material_ids: [], question: null, question_why: '', options: [], project: '回归测试', priority: 'medium', horizon: 'short',
   });
