@@ -553,9 +553,10 @@ export async function agentReadKnowledge({ db }: Caller, id: string) {
 export async function agentTrashKnowledge({ db, userId }: Caller, ids: string[]) {
   const clean = [...new Set(ids.map(validUuid))];
   if (!clean.length) agentFail('请提供要移入回收站的资料编号');
+  const now = new Date().toISOString();
   const r = await db
     .from('workbench_materials')
-    .update({ deleted_at: new Date().toISOString() } as never)
+    .update({ deleted_at: now, updated_at: now } as never)
     .in('id', clean)
     .is('deleted_at' as never, null)
     .select('id,title');
@@ -620,8 +621,9 @@ export async function agentRestoreKnowledge({ db, userId }: Caller, ids: string[
   if (active.error) agentFail('检查已有文件失败');
   const taken = new Set(((active.data ?? []) as unknown as { path: string }[]).map((m) => m.path));
   const restored: { id: string; title: string }[] = [];
+  const now = new Date().toISOString();
   for (const m of trashedRows) {
-    const patch: Record<string, unknown> = { deleted_at: null };
+    const patch: Record<string, unknown> = { deleted_at: null, updated_at: now };
     if (m.path) {
       let target = m.path;
       if (taken.has(target)) {
@@ -656,7 +658,7 @@ export async function agentProposeKnowledgeCategory(
   for (const [category, ids] of byCategory) {
     const r = await db
       .from('workbench_materials')
-      .update({ proposed_category: category })
+      .update({ proposed_category: category, updated_at: new Date().toISOString() })
       .in('id', ids)
       .eq('kind', 'knowledge')
       .is('deleted_at' as never, null)

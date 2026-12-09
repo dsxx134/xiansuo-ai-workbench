@@ -146,6 +146,37 @@ export const runCloudSyncPullFn = createServerFn({ method: 'POST' })
     return runCloudSyncPull({ db: context.supabase, userId: context.userId });
   });
 
+export const setCloudAutoSyncFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) => z.object({ enabled: z.boolean() }).parse(d))
+  .handler(async ({ data }) => {
+    await assertLocalLoopback();
+    const { setLocalAutoSyncEnabled } = await import('./local-cloud-sync.server');
+    return setLocalAutoSyncEnabled(data.enabled);
+  });
+
+export const previewBidirectionalSyncFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .handler(async ({ context }) => {
+    await assertLocalLoopback();
+    const { previewBidirectionalSync } = await import('./local-cloud-sync.server');
+    return previewBidirectionalSync({ db: context.supabase, userId: context.userId });
+  });
+
+export const runBidirectionalSyncFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z.object({ force: z.boolean().default(false), respectAutoFlag: z.boolean().default(false) }).parse(d ?? {}),
+  )
+  .handler(async ({ data, context }) => {
+    await assertLocalLoopback();
+    const { runBidirectionalSync } = await import('./local-cloud-sync.server');
+    return runBidirectionalSync(
+      { db: context.supabase, userId: context.userId },
+      { force: data.force, respectAutoFlag: data.respectAutoFlag },
+    );
+  });
+
 export const getTelemetryStatusFn = createServerFn({ method: 'GET' })
   .middleware([requireUser])
   .handler(async () => {

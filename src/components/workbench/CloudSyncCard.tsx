@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import type { WorkspaceImportPreview } from "@/lib/workspace-bundle";
+import { countPreviewChanges, type WorkspaceImportPreview } from "@/lib/workspace-bundle";
 import {
   completeCloudSyncOAuthFn,
   disconnectCloudSyncFn,
@@ -14,12 +14,15 @@ import {
   getCloudSyncStatusFn,
   getTelemetryStatusFn,
   importWorkspaceBundleZipFn,
+  previewBidirectionalSyncFn,
   previewCloudSyncPullFn,
   previewCloudSyncPushFn,
   previewWorkspaceBundleZipFn,
   recordTelemetryEventFn,
+  runBidirectionalSyncFn,
   runCloudSyncPullFn,
   runCloudSyncPushFn,
+  setCloudAutoSyncFn,
   setCloudSyncUrlFn,
   setTelemetryEnabledFn,
   startCloudSyncOAuthFn,
@@ -29,33 +32,33 @@ import { useWorkbench } from "@/lib/workbench-store";
 type PendingConfirm =
   | { kind: "zip"; preview: WorkspaceImportPreview; zipBase64: string; filename: string }
   | { kind: "push"; preview: WorkspaceImportPreview }
-  | { kind: "pull"; preview: WorkspaceImportPreview };
+  | { kind: "pull"; preview: WorkspaceImportPreview }
+  | { kind: "bidirectional"; pull: WorkspaceImportPreview; push: WorkspaceImportPreview };
+
+function formatCategoryStat(label: string, s: WorkspaceImportPreview["materials"]): string | null {
+  const parts: string[] = [];
+  if (s.added) parts.push(`新增 ${s.added}${s.renamed ? `（含冲突副本 ${s.renamed}）` : ""}`);
+  if (s.updated) parts.push(`状态/版本更新 ${s.updated}`);
+  if (s.deleted) parts.push(`清理 ${s.deleted}`);
+  if (!parts.length) return null;
+  return `${label}：${parts.join("、")}${s.skipped ? `（已一致 ${s.skipped}）` : ""}`;
+}
 
 function formatPreviewLines(p: WorkspaceImportPreview): string[] {
   const rows: string[] = [];
-  if (p.materials.added || p.materials.skipped) {
-    rows.push(`知识库/业务/客户资料：新增 ${p.materials.added}（含重名副本 ${p.materials.renamed}）、跳过 ${p.materials.skipped}`);
-  }
-  if (p.playbooks.added || p.playbooks.skipped) {
-    rows.push(`业务 SOP：新增 ${p.playbooks.added}（含重名副本 ${p.playbooks.renamed}）、跳过 ${p.playbooks.skipped}`);
-  }
-  if (p.skills.added || p.skills.skipped) {
-    rows.push(`Skill：新增 ${p.skills.added}（含重名副本 ${p.skills.renamed}）、跳过 ${p.skills.skipped}`);
-  }
-  if (p.memories.added || p.memories.skipped) {
-    rows.push(`写作偏好与调优：新增 ${p.memories.added}、跳过 ${p.memories.skipped}`);
-  }
-  if (p.tasks.added || p.tasks.skipped) {
-    rows.push(`任务清单：新增 ${p.tasks.added}、跳过 ${p.tasks.skipped}`);
-  }
-  if (p.results.added || p.results.skipped) {
-    rows.push(`历史成果：新增 ${p.results.added}、跳过 ${p.results.skipped}`);
-  }
-  if (p.conflicts.added || p.conflicts.skipped) {
-    rows.push(`知识冲突裁决：新增 ${p.conflicts.added}、跳过 ${p.conflicts.skipped}`);
+  for (const line of [
+    formatCategoryStat("知识库与业务资料", p.materials),
+    formatCategoryStat("业务 SOP", p.playbooks),
+    formatCategoryStat("Skill", p.skills),
+    formatCategoryStat("记忆与偏好", p.memories),
+    formatCategoryStat("任务清单", p.tasks),
+    formatCategoryStat("历史成果", p.results),
+    formatCategoryStat("知识冲突裁决", p.conflicts),
+  ]) {
+    if (line) rows.push(line);
   }
   if (p.foldersAdded) rows.push(`新增知识库目录：${p.foldersAdded} 个`);
-  return rows.length ? rows : ["两边内容已完全一致，没有新增项需要合并。"];
+  return rows.length ? rows : ["两边状态已完全一致，无需变更。"];
 }
 
 function formatTime(iso: string | null): string {
@@ -90,6 +93,9 @@ export function CloudSyncCard() {
   const runPush = useServerFn(runCloudSyncPushFn);
   const previewPull = useServerFn(previewCloudSyncPullFn);
   const runPull = useServerFn(runCloudSyncPullFn);
+  const setAutoSync = useServerFn(setCloudAutoSyncFn);
+  const previewBi = useServerFn(previewBidirectionalSyncFn);
+  const runBi = useServerFn(runBidirectionalSyncFn);
   const exportZip = useServerFn(exportWorkspaceBundleZipFn);
   const previewZip = useServerFn(previewWorkspaceBundleZipFn);
   const importZip = useServerFn(importWorkspaceBundleZipFn);
@@ -236,6 +242,18 @@ export function CloudSyncCard() {
     }
   };
 
+  const handlePreviewBidirectional = async () => {
+    setBusy("preview-bi");
+    try {
+      const preview = await previewBi();
+      setPending({ kind: "bidirectional", pull: preview.pull, push: preview.push });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "双向预检失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
   const handleConfirmPending = async () => {
     if (!pending) return;
     setBusy("apply");
@@ -245,16 +263,40 @@ export function CloudSyncCard() {
         toast.success(`整库包导入完成：新增 ${applied.totalAdded} 项，跳过重复 ${applied.totalSkipped} 项`);
         void recordEv({ data: { event: "bundle.import_ok", ok: true, meta: { count: applied.totalAdded } } }).catch(() => undefined);
         await wb.refresh();
+      } else if (pending.kind === "bidirectional") {
+        const res = await runBi({ data: { force: true, respectAutoFlag: false } });
+        if (!res.ok) throw new Error(res.error ?? "双向同步失败");
+        const pullN = res.pulled ? countPreviewChanges(res.pulled) : 0;
+        const pushN = res.pushed ? countPreviewChanges(res.pushed) : 0;
+        toast.success(
+          pullN || pushN
+            ? `双向对齐完成：本机更新 ${pullN} 项，云端更新 ${pushN} 项`
+            : "本机与云端状态已完全一致",
+        );
+        void recordEv({ data: { event: "sync.bidirectional_ok", ok: true, meta: { pullN, pushN } } }).catch(() => undefined);
+        await Promise.all([
+          wb.refresh(),
+          qc.invalidateQueries({ queryKey: ["saved-skills"] }),
+          qc.invalidateQueries({ queryKey: ["cloud-sync-status"] }),
+        ]);
       } else if (pending.kind === "push") {
         const applied = await runPush();
-        toast.success(`已推送到云端：新增 ${applied.totalAdded} 项，跳过重复 ${applied.totalSkipped} 项`);
-        void recordEv({ data: { event: "sync.push_ok", ok: true, meta: { count: applied.totalAdded } } }).catch(() => undefined);
+        toast.success(
+          `已同步到云端：新增 ${applied.totalAdded}、更新 ${applied.totalUpdated}、清理 ${applied.totalDeleted}`,
+        );
+        void recordEv({ data: { event: "sync.push_ok", ok: true, meta: { count: countPreviewChanges(applied) } } }).catch(() => undefined);
         await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
       } else {
         const applied = await runPull();
-        toast.success(`已从云端拉取到本机：新增 ${applied.totalAdded} 项，跳过重复 ${applied.totalSkipped} 项`);
-        void recordEv({ data: { event: "sync.pull_ok", ok: true, meta: { count: applied.totalAdded } } }).catch(() => undefined);
-        await Promise.all([wb.refresh(), qc.invalidateQueries({ queryKey: ["cloud-sync-status"] })]);
+        toast.success(
+          `已从云端拉取到本机：新增 ${applied.totalAdded}、更新 ${applied.totalUpdated}、清理 ${applied.totalDeleted}`,
+        );
+        void recordEv({ data: { event: "sync.pull_ok", ok: true, meta: { count: countPreviewChanges(applied) } } }).catch(() => undefined);
+        await Promise.all([
+          wb.refresh(),
+          qc.invalidateQueries({ queryKey: ["saved-skills"] }),
+          qc.invalidateQueries({ queryKey: ["cloud-sync-status"] }),
+        ]);
       }
       setPending(null);
     } catch (e) {
@@ -276,7 +318,7 @@ export function CloudSyncCard() {
         <div className="min-w-0 flex-1">
           <h2 className="font-semibold">多设备同步与整库迁移</h2>
           <p className="text-sm text-muted-foreground">
-            支持 6 类核心业务资产（知识库、SOP 与版本、Skill、写作偏好、任务与成果、冲突裁决）幂等搬家与云端 OAuth 同步；绝不含 API Key、登录会话或设备密钥。
+            6 类核心业务资产（知识库、SOP 与版本、Skill、记忆偏好、任务与成果、冲突裁决）跨端状态自动收敛对齐；绝不含 API Key、登录会话或设备密钥。
           </p>
         </div>
       </div>
@@ -362,20 +404,45 @@ export function CloudSyncCard() {
               )}
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-background/70 px-3 py-2.5">
+                <label htmlFor="cloud-auto-sync" className="min-w-0">
+                  <span className="block text-sm font-medium">自动双向状态同步</span>
+                  <span className="block text-xs text-muted-foreground">
+                    改动后 5 秒内自动先拉后推，每 60 秒后台核对更新；已确认的记忆、分类、SOP 版本与删除状态全端一致，绝不替人自动放行 AI 提议。
+                  </span>
+                </label>
+                <Switch
+                  id="cloud-auto-sync"
+                  checked={st.autoSyncEnabled}
+                  disabled={!!busy}
+                  onCheckedChange={async (on) => {
+                    await setAutoSync({ data: { enabled: on } });
+                    await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+                    toast.success(on ? "已开启自动双向同步" : "已暂停自动双向同步（仍可手动点击对齐）");
+                  }}
+                />
+              </div>
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" disabled={!!busy} onClick={() => void handlePreviewPush()}>
+                <Button size="sm" disabled={!!busy} onClick={() => void handlePreviewBidirectional()}>
+                  <RefreshCw className="size-4" />
+                  {busy === "preview-bi" ? "对比双端状态中…" : "一键双向对齐"}
+                </Button>
+                <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void handlePreviewPush()}>
                   <ArrowUpFromLine className="size-4" />
-                  {busy === "preview-push" ? "预检中…" : "推送本机到云端"}
+                  {busy === "preview-push" ? "预检中…" : "仅推送到云端"}
                 </Button>
                 <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void handlePreviewPull()}>
                   <ArrowDownToLine className="size-4" />
-                  {busy === "preview-pull" ? "预检中…" : "从云端拉取到本机"}
+                  {busy === "preview-pull" ? "预检中…" : "仅从云端拉取"}
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                上次推送：{formatTime(st.lastPushAt)} · 上次拉取：{formatTime(st.lastPullAt)}
+                上次对齐：{formatTime(st.lastSyncAt)} · 推送：{formatTime(st.lastPushAt)} · 拉取：{formatTime(st.lastPullAt)}
               </p>
+              {st.lastError && (
+                <p className="text-xs text-amber-700 dark:text-amber-300">最近同步提示：{st.lastError}</p>
+              )}
             </div>
           )}
         </div>
@@ -403,32 +470,61 @@ export function CloudSyncCard() {
         </Button>
       </div>
 
-      {/* 变更预览确认框（只增不删） */}
-      {pending && (
-        <div className="space-y-3 rounded-xl border border-primary/40 bg-primary-soft/25 p-4 text-sm">
-          <div className="font-medium">
-            {pending.kind === "push"
-              ? "确认推送到云端？（只增不删，绝不覆盖云端已有内容）"
-              : pending.kind === "pull"
-                ? "确认从云端拉取到本机？（只增不删，绝不覆盖本机已有内容）"
-                : `确认导入「${pending.filename}」？（只增不删）`}
+      {/* 变更预览确认框 */}
+      {pending && (() => {
+        const totalChanges =
+          pending.kind === "bidirectional"
+            ? countPreviewChanges(pending.pull) + countPreviewChanges(pending.push)
+            : countPreviewChanges(pending.preview);
+        return (
+          <div className="space-y-3 rounded-xl border border-primary/40 bg-primary-soft/25 p-4 text-sm">
+            <div className="font-medium">
+              {pending.kind === "bidirectional"
+                ? "确认双向状态对齐？（已确认状态单向推进不回退，并发改正文保留对比副本）"
+                : pending.kind === "push"
+                  ? "确认将本机状态同步到云端？（状态单向收敛，绝不把已确认退回待审）"
+                  : pending.kind === "pull"
+                    ? "确认从云端收敛状态到本机？（状态单向收敛，绝不把已确认退回待审）"
+                    : `确认导入「${pending.filename}」？（离线整库包保守只增不删）`}
+            </div>
+            {pending.kind === "bidirectional" ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1 rounded-lg border border-border/60 bg-background/70 p-2.5">
+                  <div className="text-xs font-medium">云端 → 本机</div>
+                  <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                    {formatPreviewLines(pending.pull).map((line) => (
+                      <li key={`pull-${line}`}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="space-y-1 rounded-lg border border-border/60 bg-background/70 p-2.5">
+                  <div className="text-xs font-medium">本机 → 云端</div>
+                  <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                    {formatPreviewLines(pending.push).map((line) => (
+                      <li key={`push-${line}`}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+                {formatPreviewLines(pending.preview).map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={!!busy || totalChanges === 0} onClick={() => void handleConfirmPending()}>
+                <RefreshCw className="size-3.5" />
+                {busy === "apply" ? "同步中…" : totalChanges === 0 ? "无需变更（已完全一致）" : `确认同步（共 ${totalChanges} 项变更）`}
+              </Button>
+              <Button size="sm" variant="outline" disabled={!!busy} onClick={() => setPending(null)}>
+                取消
+              </Button>
+            </div>
           </div>
-          <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
-            {formatPreviewLines(pending.preview).map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={!!busy || pending.preview.totalAdded === 0} onClick={() => void handleConfirmPending()}>
-              <RefreshCw className="size-3.5" />
-              {busy === "apply" ? "同步中…" : pending.preview.totalAdded === 0 ? "无需合并（已完全一致）" : `确认合并（共新增 ${pending.preview.totalAdded} 项）`}
-            </Button>
-            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => setPending(null)}>
-              取消
-            </Button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 本机版专属：自动体验心跳透明开关 */}
       {tel?.supported && (

@@ -12,8 +12,10 @@ import {
   getLocalCloudSyncStatus,
   previewCloudSyncPull,
   previewCloudSyncPush,
+  runBidirectionalSync,
   runCloudSyncPull,
   runCloudSyncPush,
+  setLocalAutoSyncEnabled,
   startLocalCloudSyncOAuth,
 } from '@/lib/local-cloud-sync.server';
 
@@ -339,5 +341,125 @@ describe('本地版 <-> 云端 OAuth 同步权限隔离与 Push/Pull 闭环', ()
     const applied = await runCloudSyncPush(caller, { filePath, chunkBytes: 8000, retryDelaysMs: [10, 10] });
     expect(applied.materials.added).toBe(3);
     expect(receivedMaterials).toEqual(['大资料一', '大资料二', '大资料三']);
+  });
+
+  it('runBidirectionalSync：首轮拉推收敛 + 水位未变零传输跳过 + 自动同步开关生效', async () => {
+    process.env['AUTH_MODE'] = 'local';
+    let origin = '';
+    let remoteWatermark = 'wm-v1';
+    let getBundleCount = 0;
+    let postBundleCount = 0;
+
+    const srv = createServer(async (req, res) => {
+      const u = new URL(req.url || '/', origin);
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      if (u.pathname === '/api/sync/watermark' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ watermark: remoteWatermark, serverTime: new Date().toISOString() }));
+        return;
+      }
+      if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
+        getBundleCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            bundle: workspaceBundleSchema.parse({
+              version: 1,
+              exportedAt: '2026-12-09T10:00:00Z',
+              sourceEdition: 'wechat',
+              materials: [
+                {
+                  id: '99999999-9999-4999-8999-999999999999',
+                  kind: 'knowledge',
+                  title: '云端新增文档',
+                  category: '业务',
+                  content: '云端内容',
+                  updated_at: '2026-12-09T10:00:00Z',
+                },
+              ],
+            }),
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/api/sync/bundle' && req.method === 'POST') {
+        postBundleCount += 1;
+        const zero = { added: 0, updated: 0, deleted: 0, skipped: 1, renamed: 0 };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            applied: {
+              materials: zero,
+              foldersAdded: 0,
+              playbooks: zero,
+              skills: zero,
+              memories: zero,
+              tasks: zero,
+              results: zero,
+              conflicts: zero,
+              totalAdded: 0,
+              totalUpdated: 0,
+              totalDeleted: 0,
+              totalSkipped: 1,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    servers.push(srv);
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('bad addr');
+    origin = `http://127.0.0.1:${addr.port}`;
+
+    const dir = makeTempDir('xiansuo-bi-');
+    const filePath = join(dir, 'cloud-sync.json');
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        cloudUrl: origin,
+        accessToken: 'sync-tok',
+        refreshToken: 'sync-rt',
+        expiresAt: Date.now() + 3600_000,
+      }),
+    );
+
+    const { caller, materials } = createMinimalCaller();
+
+    // 1. 首次双向同步 -> Pull 拉入云端文档 + Push 推本机状态
+    const r1 = await runBidirectionalSync(caller, { filePath });
+    expect(r1.ok).toBe(true);
+    expect(r1.reason).toBe('synced');
+    expect(r1.changedLocal).toBe(true);
+    expect(materials).toHaveLength(1);
+    expect(getBundleCount).toBe(1);
+    expect(postBundleCount).toBe(1);
+
+    // 2. 紧接着再跑一次（双端水位均未变） -> 零 bundle 传输直接跳过
+    const r2 = await runBidirectionalSync(caller, { filePath });
+    expect(r2.ok).toBe(true);
+    expect(r2.skipped).toBe(true);
+    expect(r2.reason).toBe('up_to_date');
+    expect(getBundleCount).toBe(1);
+    expect(postBundleCount).toBe(1);
+
+    // 3. 仅云端水位变化 -> 只拉不推
+    remoteWatermark = 'wm-v2';
+    const r3 = await runBidirectionalSync(caller, { filePath });
+    expect(r3.ok).toBe(true);
+    expect(getBundleCount).toBe(2);
+    expect(postBundleCount).toBe(1);
+
+    // 4. 关闭自动同步开关 -> respectAutoFlag 时自动跳过，手动强制仍可执行
+    const stOff = await setLocalAutoSyncEnabled(false, filePath);
+    expect(stOff.autoSyncEnabled).toBe(false);
+    const r4 = await runBidirectionalSync(caller, { filePath, respectAutoFlag: true });
+    expect(r4.skipped).toBe(true);
+    expect(r4.reason).toBe('auto_disabled');
   });
 });

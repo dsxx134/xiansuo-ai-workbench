@@ -11,13 +11,16 @@ import { localConfigDir } from './local-model-config.server';
 import { DEFAULT_CLOUD_SYNC_URL, normalizeCloudSyncUrl } from './telemetry';
 import {
   applyWorkspaceBundleImport,
+  computeWorkspaceWatermark,
   exportWorkspaceBundle,
   previewWorkspaceBundleImport,
 } from './workspace-bundle.server';
 import {
   DEFAULT_SYNC_CHUNK_BYTES,
+  countPreviewChanges,
   mergeWorkspaceImportPreviews,
   splitWorkspaceBundleIntoChunks,
+  type SyncMode,
   type WorkspaceBundle,
   type WorkspaceImportPreview,
 } from './workspace-bundle';
@@ -47,8 +50,13 @@ export interface LocalCloudSyncRecord {
   refreshToken?: string | undefined;
   expiresAt?: number | undefined;
   tokenEndpoint?: string | undefined;
+  autoSyncEnabled?: boolean | undefined;
   lastPushAt?: string | undefined;
   lastPullAt?: string | undefined;
+  lastSyncAt?: string | undefined;
+  lastLocalWatermark?: string | undefined;
+  lastRemoteWatermark?: string | undefined;
+  lastError?: string | undefined;
   pending?: PendingOAuth | undefined;
 }
 
@@ -57,9 +65,32 @@ export interface LocalCloudSyncStatus {
   cloudUrl: string;
   defaultCloudUrl: string;
   connected: boolean;
+  autoSyncEnabled: boolean;
   lastPushAt: string | null;
   lastPullAt: string | null;
+  lastSyncAt: string | null;
+  lastError: string | null;
 }
+
+export interface BidirectionalSyncPreview {
+  pull: WorkspaceImportPreview;
+  push: WorkspaceImportPreview;
+}
+
+export interface BidirectionalSyncResult {
+  ok: boolean;
+  skipped: boolean;
+  offline: boolean;
+  reason: 'up_to_date' | 'synced' | 'not_connected' | 'auto_disabled' | 'error';
+  pulled: WorkspaceImportPreview | null;
+  pushed: WorkspaceImportPreview | null;
+  changedLocal: boolean;
+  changedRemote: boolean;
+  lastSyncAt: string | null;
+  error?: string;
+}
+
+const inFlightBidirectional = new Map<string, Promise<BidirectionalSyncResult>>();
 
 function syncConfigPath(): string {
   return join(localConfigDir(), SYNC_CONFIG_FILE);
@@ -81,8 +112,13 @@ async function readSyncRecord(filePath = syncConfigPath()): Promise<LocalCloudSy
       ...(parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
       ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
       ...(parsed.tokenEndpoint ? { tokenEndpoint: parsed.tokenEndpoint } : {}),
+      ...(typeof parsed.autoSyncEnabled === 'boolean' ? { autoSyncEnabled: parsed.autoSyncEnabled } : {}),
       ...(parsed.lastPushAt ? { lastPushAt: parsed.lastPushAt } : {}),
       ...(parsed.lastPullAt ? { lastPullAt: parsed.lastPullAt } : {}),
+      ...(parsed.lastSyncAt ? { lastSyncAt: parsed.lastSyncAt } : {}),
+      ...(parsed.lastLocalWatermark ? { lastLocalWatermark: parsed.lastLocalWatermark } : {}),
+      ...(parsed.lastRemoteWatermark ? { lastRemoteWatermark: parsed.lastRemoteWatermark } : {}),
+      ...(parsed.lastError ? { lastError: parsed.lastError } : {}),
       ...(parsed.pending ? { pending: parsed.pending } : {}),
     };
   } catch {
@@ -108,17 +144,38 @@ export async function getLocalCloudSyncStatus(filePath?: string): Promise<LocalC
   const supported = serverAuthMode() === 'local';
   const def = defaultConfiguredCloudUrl();
   if (!supported) {
-    return { supported: false, cloudUrl: def, defaultCloudUrl: def, connected: false, lastPushAt: null, lastPullAt: null };
+    return {
+      supported: false,
+      cloudUrl: def,
+      defaultCloudUrl: def,
+      connected: false,
+      autoSyncEnabled: false,
+      lastPushAt: null,
+      lastPullAt: null,
+      lastSyncAt: null,
+      lastError: null,
+    };
   }
   const rec = await readSyncRecord(filePath);
+  const connected = Boolean(rec.accessToken && rec.refreshToken);
   return {
     supported: true,
     cloudUrl: rec.cloudUrl,
     defaultCloudUrl: def,
-    connected: Boolean(rec.accessToken && rec.refreshToken),
+    connected,
+    autoSyncEnabled: rec.autoSyncEnabled !== false,
     lastPushAt: rec.lastPushAt ?? null,
     lastPullAt: rec.lastPullAt ?? null,
+    lastSyncAt: rec.lastSyncAt ?? rec.lastPushAt ?? rec.lastPullAt ?? null,
+    lastError: rec.lastError ?? null,
   };
+}
+
+export async function setLocalAutoSyncEnabled(enabled: boolean, filePath?: string): Promise<LocalCloudSyncStatus> {
+  assertLocalMode();
+  const rec = await readSyncRecord(filePath);
+  await writeSyncRecord({ ...rec, autoSyncEnabled: enabled }, filePath);
+  return getLocalCloudSyncStatus(filePath);
 }
 
 export async function setLocalCloudSyncUrl(rawUrl: string, filePath?: string): Promise<LocalCloudSyncStatus> {
@@ -362,9 +419,15 @@ async function fetchCloudSyncApi(
 async function postSyncBundleChunk(
   chunk: WorkspaceBundle,
   dryRun: boolean,
-  opts: SyncRequestOpts,
+  opts: SyncRequestOpts & { mode?: SyncMode; syncSince?: string | null },
 ): Promise<{ res: Response; rec: LocalCloudSyncRecord }> {
-  const jsonStr = JSON.stringify({ bundle: chunk, dryRun });
+  const payload = {
+    bundle: chunk,
+    dryRun,
+    mode: opts.mode ?? 'converge',
+    syncSince: opts.syncSince ?? null,
+  };
+  const jsonStr = JSON.stringify(payload);
   const rawBuf = Buffer.from(jsonStr, 'utf8');
   if (rawBuf.byteLength >= GZIP_THRESHOLD_BYTES) {
     const gz = gzipSync(rawBuf);
@@ -392,15 +455,28 @@ async function postSyncBundleChunk(
   );
 }
 
+async function fetchRemoteWatermarkSafe(opts: SyncRequestOpts): Promise<string | null> {
+  try {
+    const { res } = await fetchCloudSyncApi('/api/sync/watermark', { method: 'GET' }, opts);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { watermark?: unknown };
+    return typeof data.watermark === 'string' && data.watermark ? data.watermark : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function previewCloudSyncPush(
   caller: Caller,
   opts: SyncRequestOpts = {},
 ): Promise<WorkspaceImportPreview> {
+  const rec = await readSyncRecord(opts.filePath);
+  const syncSince = rec.lastSyncAt ?? null;
   const bundle = await exportWorkspaceBundle(caller);
   const chunks = splitWorkspaceBundleIntoChunks(bundle, opts.chunkBytes ?? DEFAULT_SYNC_CHUNK_BYTES);
   const previews: WorkspaceImportPreview[] = [];
   for (let i = 0; i < chunks.length; i += 1) {
-    const { res } = await postSyncBundleChunk(chunks[i]!, true, opts);
+    const { res } = await postSyncBundleChunk(chunks[i]!, true, { ...opts, mode: 'converge', syncSince });
     if (!res.ok) {
       const part = chunks.length > 1 ? `第 ${i + 1}/${chunks.length} 批，` : '';
       throw new Error(`云端预检失败（${part}HTTP ${res.status}）`);
@@ -415,12 +491,14 @@ export async function runCloudSyncPush(
   caller: Caller,
   opts: SyncRequestOpts = {},
 ): Promise<WorkspaceImportPreview> {
+  const prevRec = await readSyncRecord(opts.filePath);
+  const syncSince = prevRec.lastSyncAt ?? null;
   const bundle = await exportWorkspaceBundle(caller);
   const chunks = splitWorkspaceBundleIntoChunks(bundle, opts.chunkBytes ?? DEFAULT_SYNC_CHUNK_BYTES);
   const appliedList: WorkspaceImportPreview[] = [];
   let lastRec: LocalCloudSyncRecord | null = null;
   for (let i = 0; i < chunks.length; i += 1) {
-    const { res, rec } = await postSyncBundleChunk(chunks[i]!, false, opts);
+    const { res, rec } = await postSyncBundleChunk(chunks[i]!, false, { ...opts, mode: 'converge', syncSince });
     if (!res.ok) {
       const part = chunks.length > 1 ? `第 ${i + 1}/${chunks.length} 批，` : '';
       throw new Error(`推送到云端失败（${part}HTTP ${res.status}）`);
@@ -430,7 +508,19 @@ export async function runCloudSyncPush(
     lastRec = rec;
   }
   if (lastRec) {
-    await writeSyncRecord({ ...lastRec, lastPushAt: new Date().toISOString() }, opts.filePath);
+    const now = new Date().toISOString();
+    const localWm = await computeWorkspaceWatermark(caller).catch(() => undefined);
+    // 单向推送只刷新本机水位，绝不覆盖 lastRemoteWatermark（避免掩盖云端尚未拉取的远端改动）
+    await writeSyncRecord(
+      {
+        ...lastRec,
+        lastPushAt: now,
+        lastSyncAt: lastRec.lastSyncAt ?? now,
+        ...(localWm ? { lastLocalWatermark: localWm } : {}),
+        lastError: undefined,
+      },
+      opts.filePath,
+    );
   }
   return mergeWorkspaceImportPreviews(appliedList);
 }
@@ -439,20 +529,215 @@ export async function previewCloudSyncPull(
   caller: Caller,
   opts: { fetchImpl?: typeof fetch; filePath?: string } = {},
 ): Promise<WorkspaceImportPreview> {
+  const prevRec = await readSyncRecord(opts.filePath);
   const { res } = await fetchCloudSyncApi('/api/sync/bundle', { method: 'GET' }, opts);
   if (!res.ok) throw new Error(`读取云端数据失败（HTTP ${res.status}）`);
   const data = (await res.json()) as { bundle: unknown };
-  return previewWorkspaceBundleImport(caller, data.bundle);
+  return previewWorkspaceBundleImport(caller, data.bundle, {
+    mode: 'converge',
+    syncSince: prevRec.lastSyncAt ?? null,
+  });
 }
 
 export async function runCloudSyncPull(
   caller: Caller,
   opts: { fetchImpl?: typeof fetch; filePath?: string } = {},
 ): Promise<WorkspaceImportPreview> {
+  const prevRec = await readSyncRecord(opts.filePath);
   const { res, rec } = await fetchCloudSyncApi('/api/sync/bundle', { method: 'GET' }, opts);
   if (!res.ok) throw new Error(`读取云端数据失败（HTTP ${res.status}）`);
   const data = (await res.json()) as { bundle: unknown };
-  const applied = await applyWorkspaceBundleImport(caller, data.bundle);
-  await writeSyncRecord({ ...rec, lastPullAt: new Date().toISOString() }, opts.filePath);
+  const applied = await applyWorkspaceBundleImport(caller, data.bundle, {
+    mode: 'converge',
+    syncSince: prevRec.lastSyncAt ?? null,
+  });
+  const now = new Date().toISOString();
+  const remoteWm = await fetchRemoteWatermarkSafe(opts);
+  // 单向拉取只刷新远端水位，绝不覆盖 lastLocalWatermark（避免掩盖本机尚未推送的改动）
+  await writeSyncRecord(
+    {
+      ...rec,
+      lastPullAt: now,
+      lastSyncAt: rec.lastSyncAt ?? now,
+      ...(remoteWm ? { lastRemoteWatermark: remoteWm } : {}),
+      lastError: undefined,
+    },
+    opts.filePath,
+  );
   return applied.applied;
+}
+
+export async function previewBidirectionalSync(
+  caller: Caller,
+  opts: SyncRequestOpts = {},
+): Promise<BidirectionalSyncPreview> {
+  const [pull, push] = await Promise.all([
+    previewCloudSyncPull(caller, opts),
+    previewCloudSyncPush(caller, opts),
+  ]);
+  return { pull, push };
+}
+
+function previewHasChanges(p: WorkspaceImportPreview | null): boolean {
+  return countPreviewChanges(p) > 0;
+}
+
+export async function runBidirectionalSync(
+  caller: Caller,
+  opts: SyncRequestOpts & { force?: boolean; respectAutoFlag?: boolean } = {},
+): Promise<BidirectionalSyncResult> {
+  const lockKey = opts.filePath ?? syncConfigPath();
+  const existing = inFlightBidirectional.get(lockKey);
+  if (existing) return existing;
+
+  const job = (async (): Promise<BidirectionalSyncResult> => {
+    assertLocalMode();
+    const rec = await readSyncRecord(opts.filePath);
+    if (!rec.accessToken || !rec.refreshToken) {
+      return {
+        ok: false,
+        skipped: true,
+        offline: false,
+        reason: 'not_connected',
+        pulled: null,
+        pushed: null,
+        changedLocal: false,
+        changedRemote: false,
+        lastSyncAt: rec.lastSyncAt ?? null,
+      };
+    }
+    if (opts.respectAutoFlag && rec.autoSyncEnabled === false) {
+      return {
+        ok: true,
+        skipped: true,
+        offline: false,
+        reason: 'auto_disabled',
+        pulled: null,
+        pushed: null,
+        changedLocal: false,
+        changedRemote: false,
+        lastSyncAt: rec.lastSyncAt ?? null,
+      };
+    }
+
+    try {
+      const [localWm, remoteWm] = await Promise.all([
+        computeWorkspaceWatermark(caller).catch(() => null),
+        fetchRemoteWatermarkSafe(opts),
+      ]);
+
+      const hasPrevSync = Boolean(rec.lastSyncAt);
+      const localChanged = !hasPrevSync || !localWm || localWm !== rec.lastLocalWatermark;
+      const remoteChanged = !hasPrevSync || !remoteWm || remoteWm !== rec.lastRemoteWatermark;
+
+      if (!opts.force && !localChanged && !remoteChanged) {
+        if (rec.lastError) {
+          await writeSyncRecord({ ...rec, lastError: undefined }, opts.filePath).catch(() => undefined);
+        }
+        return {
+          ok: true,
+          skipped: true,
+          offline: false,
+          reason: 'up_to_date',
+          pulled: null,
+          pushed: null,
+          changedLocal: false,
+          changedRemote: false,
+          lastSyncAt: rec.lastSyncAt ?? null,
+        };
+      }
+
+      const syncSince = rec.lastSyncAt ?? null;
+      let pulled: WorkspaceImportPreview | null = null;
+      let pushed: WorkspaceImportPreview | null = null;
+      let latestRec = rec;
+      const now = new Date().toISOString();
+      let didPull = false;
+
+      if (opts.force || remoteChanged) {
+        const pullRes = await fetchCloudSyncApi('/api/sync/bundle', { method: 'GET' }, opts);
+        if (!pullRes.res.ok) throw new Error(`读取云端数据失败（HTTP ${pullRes.res.status}）`);
+        const data = (await pullRes.res.json()) as { bundle: unknown };
+        const applied = await applyWorkspaceBundleImport(caller, data.bundle, {
+          mode: 'converge',
+          syncSince,
+        });
+        pulled = applied.applied;
+        didPull = true;
+        latestRec = { ...pullRes.rec, lastPullAt: now };
+      }
+
+      if (opts.force || localChanged || !hasPrevSync) {
+        const bundle = await exportWorkspaceBundle(caller);
+        const chunks = splitWorkspaceBundleIntoChunks(bundle, opts.chunkBytes ?? DEFAULT_SYNC_CHUNK_BYTES);
+        const appliedList: WorkspaceImportPreview[] = [];
+        // 若刚执行完 Pull，本机已按 syncSince 完成并发判定并生成唯一冲突副本；紧接着 Push 时传 syncSince=null 防止云端重复再裂一份副本
+        const pushSyncSince = didPull ? null : syncSince;
+        for (let i = 0; i < chunks.length; i += 1) {
+          const pushRes = await postSyncBundleChunk(chunks[i]!, false, { ...opts, mode: 'converge', syncSince: pushSyncSince });
+          if (!pushRes.res.ok) {
+            const part = chunks.length > 1 ? `第 ${i + 1}/${chunks.length} 批，` : '';
+            throw new Error(`推送到云端失败（${part}HTTP ${pushRes.res.status}）`);
+          }
+          const data = (await pushRes.res.json()) as { applied: WorkspaceImportPreview };
+          appliedList.push(data.applied);
+          latestRec = { ...pushRes.rec, lastPushAt: now, lastPullAt: latestRec.lastPullAt ?? pushRes.rec.lastPullAt };
+        }
+        pushed = mergeWorkspaceImportPreviews(appliedList);
+      }
+
+      const [nextLocalWm, nextRemoteWm] = await Promise.all([
+        computeWorkspaceWatermark(caller).catch(() => localWm ?? undefined),
+        pushed ? fetchRemoteWatermarkSafe(opts) : Promise.resolve(remoteWm),
+      ]);
+
+      const finalTime = new Date().toISOString();
+      await writeSyncRecord(
+        {
+          ...latestRec,
+          lastSyncAt: finalTime,
+          ...(nextLocalWm ? { lastLocalWatermark: nextLocalWm } : {}),
+          ...(nextRemoteWm ? { lastRemoteWatermark: nextRemoteWm } : {}),
+          lastError: undefined,
+        },
+        opts.filePath,
+      );
+
+      return {
+        ok: true,
+        skipped: false,
+        offline: false,
+        reason: 'synced',
+        pulled,
+        pushed,
+        changedLocal: previewHasChanges(pulled),
+        changedRemote: previewHasChanges(pushed),
+        lastSyncAt: finalTime,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '云端同步失败';
+      const offline = /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network|502|503|504/i.test(msg);
+      const fresh = await readSyncRecord(opts.filePath);
+      if (fresh.accessToken && fresh.refreshToken) {
+        await writeSyncRecord({ ...fresh, lastError: msg.slice(0, 200) }, opts.filePath).catch(() => undefined);
+      }
+      return {
+        ok: false,
+        skipped: false,
+        offline,
+        reason: 'error',
+        pulled: null,
+        pushed: null,
+        changedLocal: false,
+        changedRemote: false,
+        lastSyncAt: fresh.lastSyncAt ?? null,
+        error: msg,
+      };
+    }
+  })().finally(() => {
+    inFlightBidirectional.delete(lockKey);
+  });
+
+  inFlightBidirectional.set(lockKey, job);
+  return job;
 }

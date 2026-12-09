@@ -1,7 +1,8 @@
+import { useCloudAutoSync } from "@/hooks/use-cloud-auto-sync";
 import { useConflictWatch } from "@/hooks/use-conflict-watch";
 import { useTelemetryHeartbeat } from "@/hooks/use-telemetry-heartbeat";
 import { Link, useLocation, useParams } from "@tanstack/react-router";
-import { BookOpen, CornerUpLeft, Home, Library, ListTree, Menu, PanelLeftClose, PanelLeftOpen, ScrollText, Settings, X } from "lucide-react";
+import { BookOpen, Cloud, CloudOff, CornerUpLeft, Home, Library, ListTree, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, ScrollText, Settings, X } from "lucide-react";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth-context";
@@ -33,6 +34,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   useConflictWatch();
   useTelemetryHeartbeat(Boolean(userId));
   const { user, ready, mode, askLogin } = useAuth();
+  const cloudSync = useCloudAutoSync(Boolean(userId && mode === "local"));
   const location = useLocation();
   const params = useParams({ strict: false });
   const taskId = location.pathname.startsWith("/tasks/") && "id" in params && typeof params.id === "string" ? params.id : null;
@@ -181,6 +183,55 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span role="status" className="truncate">{ready ? saveStatus : "正在检查登录…"}{demoMode && <span className="ml-2 rounded-full bg-attention-soft px-2 py-0.5 text-attention-foreground">演示模式 · 已隐藏真实姓名</span>}</span>
           </span>
           <span className="flex shrink-0 items-center gap-3">
+            {cloudSync.phase !== "hidden" && (
+              cloudSync.phase === "paused" ? (
+                <Link
+                  to="/settings"
+                  data-testid="cloud-sync-pill"
+                  title="自动双向同步已暂停，点击前往设置开启"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <Cloud className="size-3" />
+                  <span>自动同步已暂停</span>
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="cloud-sync-pill"
+                  disabled={cloudSync.phase === "syncing"}
+                  onClick={() => void cloudSync.syncNow()}
+                  title={
+                    cloudSync.lastError
+                      ? `${cloudSync.lastError}（点击重试）`
+                      : cloudSync.status?.lastSyncAt
+                        ? `上次对齐：${new Date(cloudSync.status.lastSyncAt).toLocaleString("zh-CN", { hour12: false })}（点击立即双向对齐）`
+                        : "点击立即与云端双向对齐"
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
+                    cloudSync.phase === "offline" || cloudSync.phase === "error"
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                  }`}
+                >
+                  {cloudSync.phase === "syncing" ? (
+                    <RefreshCw className="size-3 animate-spin" />
+                  ) : cloudSync.phase === "offline" || cloudSync.phase === "error" ? (
+                    <CloudOff className="size-3" />
+                  ) : (
+                    <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                  )}
+                  <span>
+                    {cloudSync.phase === "syncing"
+                      ? "同步中…"
+                      : cloudSync.phase === "offline"
+                        ? "离线待同步"
+                        : cloudSync.phase === "error"
+                          ? "同步待重试"
+                          : "云端已对齐"}
+                  </span>
+                </button>
+              )
+            )}
             {!userId && (mode === "wechat"
               ? <button type="button" onClick={() => askLogin("登录后保存你的任务、SOP 和成果")} className="font-medium text-primary hover:underline">登录并保存</button>
               : <Link to="/auth" className="font-medium text-primary">登录并保存</Link>)}
