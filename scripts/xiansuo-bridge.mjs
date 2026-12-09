@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { constants as fsConst } from 'node:fs';
 import { access, copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -925,11 +926,22 @@ async function runSetupSidecar({ sidecarId, projectId, enable, homeDir }) {
   await mkdir(sidecarDir, { recursive: true });
   const sidecarJsonPath = path.join(sidecarDir, 'sidecar.json');
   const sidecarSpec = {
-    display_name: '线索 AI 跨设备桥接',
-    description: '经工作台出站长轮询唤醒本机 Agent 与 Antigravity 可见会话（官方 Sidecar）',
+    display_name: '线索 AI 工作台',
+    description: '在 Antigravity 右侧辅助栏直嵌完整工作台，同时负责本机 Agent 与 Antigravity 可见会话调度（官方 Sidecar）',
     command: process.execPath,
     args: [scriptPath, 'start', '--home', homeDir],
-    restart_policy: 'on-failure',
+    restart_policy: 'always',
+    has_web_ui: true,
+    ui_config: {
+      display_name: '线索 AI 工作台',
+      views: [
+        {
+          path: '/',
+          entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+          title: '线索 AI 工作台',
+        },
+      ],
+    },
   };
   await writeFile(sidecarJsonPath, `${JSON.stringify(sidecarSpec, null, 2)}\n`, 'utf8');
   console.log(`[bridge] 已写入官方 Sidecar 描述：${sidecarJsonPath}`);
@@ -940,9 +952,11 @@ async function runSetupSidecar({ sidecarId, projectId, enable, homeDir }) {
     if (Object.keys(existing).length) {
       await copyFile(mainCfgPath, `${mainCfgPath}.bak-xiansuo`).catch(() => undefined);
     }
-    const resolvedProject = projectId || process.env['ANTIGRAVITY_PROJECT_ID'] || '';
     const sidecars = existing.sidecars && typeof existing.sidecars === 'object' ? { ...existing.sidecars } : {};
+    const prevEntry = sidecars[sidecarId] && typeof sidecars[sidecarId] === 'object' ? sidecars[sidecarId] : {};
+    const resolvedProject = projectId || process.env['ANTIGRAVITY_PROJECT_ID'] || prevEntry.projectId || '';
     sidecars[sidecarId] = {
+      ...prevEntry,
       enabled: true,
       ...(resolvedProject ? { projectId: resolvedProject } : {}),
     };
@@ -983,7 +997,239 @@ async function loadConnections({ baseUrl, token, homeDir }) {
   return list;
 }
 
+async function readSidecarPreloadJs() {
+  const candidates = [
+    path.join(os.homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'preload.js'),
+    path.join(os.homedir(), '.gemini', 'config', 'node_modules', 'sidecar_sdk', 'preload.js'),
+  ];
+  for (const p of candidates) {
+    try {
+      return await readFile(p, 'utf8');
+    } catch {
+      // 继续尝试下一个候选路径
+    }
+  }
+  return '/* sidecar preload unavailable */\n';
+}
+
+async function probeUrlOnline(baseUrl) {
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/public/health`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveWorkbenchTargets({ baseUrl, token, homeDir }) {
+  const conns = await loadConnections({ baseUrl, token, homeDir });
+  const map = new Map();
+  for (const c of conns) {
+    const u = c.baseUrl.replace(/\/+$/, '');
+    const isLocal = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(u);
+    const id = isLocal ? 'local' : 'cloud';
+    if (!map.has(id)) {
+      map.set(id, { id, label: isLocal ? '本机工作台' : '云端工作台', url: u, isLocal });
+    }
+  }
+  if (!map.has('local')) {
+    map.set('local', { id: 'local', label: '本机工作台', url: 'http://localhost:3300', isLocal: true });
+  }
+  if (!map.has('cloud')) {
+    map.set('cloud', { id: 'cloud', label: '云端工作台', url: 'https://work.xiansuoai.com', isLocal: false });
+  }
+  const ordered = [map.get('local'), map.get('cloud')].filter(Boolean);
+  const localOnline = await probeUrlOnline(ordered[0].url);
+  return ordered.map((t) => ({
+    ...t,
+    online: t.isLocal ? localOnline : true,
+  }));
+}
+
+function renderSidecarWorkbenchHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>线索 AI 工作台</title>
+<script src="/preload.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif); background: var(--color-background-primary, #f8fafc); color: var(--color-text-primary, #0f172a); }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .bar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; height: 40px; border-bottom: 1px solid var(--color-border-primary, #e2e8f0); background: var(--color-background-secondary, #ffffff); flex-shrink: 0; overflow-x: auto; }
+  .seg { display: inline-flex; background: var(--color-background-tertiary, #f1f5f9); border-radius: 8px; padding: 2px; gap: 2px; flex-shrink: 0; }
+  .btn { border: 0; background: transparent; color: var(--color-text-secondary, #475569); font-size: 12px; padding: 4px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .btn:hover { background: var(--color-background-tertiary, #e2e8f0); color: var(--color-text-primary, #0f172a); }
+  .btn.active { background: var(--color-background-primary, #ffffff); color: var(--color-text-primary, #0f172a); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+  .dot { width: 7px; height: 7px; border-radius: 999px; background: #94a3b8; display: inline-block; }
+  .dot.on { background: #10b981; }
+  .nav { display: inline-flex; gap: 2px; margin-left: 2px; }
+  .spacer { flex: 1; }
+  .frame-wrap { position: relative; flex: 1; width: 100%; min-height: 0; }
+  iframe { width: 100%; height: 100%; border: 0; display: block; background: #ffffff; }
+  .banner { display: none; position: absolute; inset: 12px; margin: auto; max-width: 360px; height: fit-content; padding: 16px; border-radius: 12px; border: 1px solid var(--color-border-primary, #e2e8f0); background: var(--color-background-secondary, #ffffff); text-align: center; box-shadow: 0 8px 24px rgba(15,23,42,0.12); }
+  .banner h3 { margin: 0 0 6px; font-size: 14px; }
+  .banner p { margin: 0 0 12px; font-size: 12px; color: var(--color-text-secondary, #64748b); line-height: 1.5; }
+  .banner .primary { background: #2563eb; color: #fff; padding: 6px 12px; border-radius: 8px; border: 0; font-size: 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="bar">
+    <div class="seg" id="targets"></div>
+    <div class="nav" id="nav"></div>
+    <span class="spacer"></span>
+    <button class="btn" id="btn-reload" title="刷新当前页面">刷新</button>
+    <a class="btn" id="btn-ext" target="_blank" rel="noopener" style="text-decoration:none" title="在外部浏览器打开">↗</a>
+  </div>
+  <div class="frame-wrap">
+    <iframe id="wb-frame" allow="clipboard-read; clipboard-write"></iframe>
+    <div class="banner" id="offline-banner">
+      <h3>本机工作台未启动</h3>
+      <p>当前检测不到 http://localhost:3300，可以先切到云端工作台直接使用，或启动本机服务后点刷新。</p>
+      <button class="primary" id="btn-switch-cloud">切换到云端工作台</button>
+    </div>
+  </div>
+</div>
+<script>
+(async function() {
+  const ROUTES = [
+    { path: '/', label: '首页' },
+    { path: '/tasks', label: '任务' },
+    { path: '/playbooks', label: 'SOP' },
+    { path: '/materials', label: '知识库' },
+    { path: '/skills', label: 'Skill' },
+    { path: '/settings', label: '设置' },
+  ];
+  const f = (window.sidecar && typeof window.sidecar.fetch === 'function')
+    ? window.sidecar.fetch.bind(window.sidecar)
+    : window.fetch.bind(window);
+  let targets = [
+    { id: 'local', label: '本机', url: 'http://localhost:3300', isLocal: true, online: true },
+    { id: 'cloud', label: '云端', url: 'https://work.xiansuoai.com', isLocal: false, online: true },
+  ];
+  try {
+    const res = await f('/__sidecar_api/targets');
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.targets) && data.targets.length) targets = data.targets;
+    }
+  } catch {}
+  let activeId = (targets.find((t) => t.id === 'local' && t.online) || targets.find((t) => t.id === 'cloud') || targets[0]).id;
+  let activePath = '/tasks';
+  const frame = document.getElementById('wb-frame');
+  const banner = document.getElementById('offline-banner');
+  const extLink = document.getElementById('btn-ext');
+
+  function currentTarget() {
+    return targets.find((t) => t.id === activeId) || targets[0];
+  }
+  function render() {
+    const tBox = document.getElementById('targets');
+    tBox.innerHTML = '';
+    for (const t of targets) {
+      const b = document.createElement('button');
+      b.className = 'btn' + (t.id === activeId ? ' active' : '');
+      b.innerHTML = '<span class="dot ' + (t.online ? 'on' : '') + '"></span>' + (t.isLocal ? '本机' : '云端');
+      b.onclick = () => { activeId = t.id; loadFrame(); };
+      tBox.appendChild(b);
+    }
+    const nBox = document.getElementById('nav');
+    nBox.innerHTML = '';
+    for (const r of ROUTES) {
+      const b = document.createElement('button');
+      b.className = 'btn' + (r.path === activePath ? ' active' : '');
+      b.textContent = r.label;
+      b.onclick = () => { activePath = r.path; loadFrame(); };
+      nBox.appendChild(b);
+    }
+  }
+  function loadFrame() {
+    render();
+    const t = currentTarget();
+    const full = t.url + activePath;
+    extLink.href = full;
+    if (t.isLocal && !t.online) {
+      banner.style.display = 'block';
+      frame.src = 'about:blank';
+    } else {
+      banner.style.display = 'none';
+      frame.src = full;
+    }
+  }
+  document.getElementById('btn-reload').onclick = async () => {
+    try {
+      const res = await f('/__sidecar_api/targets');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.targets) && data.targets.length) targets = data.targets;
+      }
+    } catch {}
+    loadFrame();
+  };
+  document.getElementById('btn-switch-cloud').onclick = () => {
+    activeId = 'cloud';
+    loadFrame();
+  };
+  loadFrame();
+})();
+</script>
+</body>
+</html>`;
+}
+
+async function startSidecarWebUi({ baseUrl, token, homeDir }) {
+  const webPort = Number(process.env['ANTIGRAVITY_SIDECAR_WEB_PORT'] || 0);
+  if (!Number.isInteger(webPort) || webPort <= 0 || webPort > 65535) return null;
+  const preloadJs = await readSidecarPreloadJs();
+  const shellHtml = renderSidecarWorkbenchHtml();
+
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url || '/', `http://127.0.0.1:${webPort}`);
+    if (req.method === 'GET' && u.pathname === '/preload.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(preloadJs);
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/__sidecar_api/targets') {
+      void resolveWorkbenchTargets({ baseUrl, token, homeDir })
+        .then((targets) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ targets }));
+        })
+        .catch(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ targets: [] }));
+        });
+      return;
+    }
+    if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/index.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(shellHtml);
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  });
+
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(webPort, '127.0.0.1', () => {
+      console.log(`[sidecar] listening on 127.0.0.1:${webPort}`);
+      resolve();
+    });
+  }).catch((err) => {
+    console.error('[sidecar] Web UI 启动失败：', err instanceof Error ? err.message : String(err));
+  });
+  return srv;
+}
+
 async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
+  await startSidecarWebUi({ baseUrl, token, homeDir });
   const initialConns = await loadConnections({ baseUrl, token, homeDir });
   if (!initialConns.length) {
     console.error('缺少连接凭据。请先运行 register --url <地址> --install-token <xbi_...>，或传 --url 与 --token。');
