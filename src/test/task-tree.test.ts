@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, isTerminalWorkflowStatus, parseCol, parseMode, resolveWorkflowStatus, setTaskViewRule, settleTaskProposal, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
+import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, groupResultsByStep, isTerminalWorkflowStatus, parseCol, parseMode, partitionTreesByDone, resolveWorkflowStatus, scheduleBucketOf, setTaskViewRule, settleTaskProposal, sopProgressSummary, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
 import { PRESET_CATEGORIES, buildTree, relateFolder, withPresets } from '@/lib/knowledge';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -378,5 +378,92 @@ describe('任务清单：HiFox 风格工作流状态与视图偏好保存', () =
       dayColWidth: GANTT_WIDTH_BOUNDS.dayMax,
       hourColWidth: GANTT_WIDTH_BOUNDS.hourDefault,
     });
+  });
+
+  it('跨多天任务按开始日期自动排桶与切换工作流状态，不把今天要开始的任务漏进本周内', () => {
+    const shortVideo = task(10, 'confirm', '2026-12-08', {
+      startAt: '2026-12-09T09:00',
+      dueDate: '2026-12-13T22:00',
+    });
+    // 12/08 看来：明天开始，状态为待开始
+    expect(scheduleBucketOf(shortVideo, '2026-12-08', '2026-12-08T18:00')).toBe('tomorrow');
+    expect(resolveWorkflowStatus(shortVideo.workflowStatus, shortVideo.stage, shortVideo, '2026-12-08')).toBe('todo');
+    // 12/09 到了开始日：自动归入「今天」，状态自动变为「进行中」
+    expect(scheduleBucketOf(shortVideo, '2026-12-09', '2026-12-09T18:56')).toBe('today');
+    expect(resolveWorkflowStatus(shortVideo.workflowStatus, shortVideo.stage, shortVideo, '2026-12-09')).toBe('in_progress');
+    // 12/11 仍在区间内：持续在「今天」和「进行中」
+    expect(scheduleBucketOf(shortVideo, '2026-12-11', '2026-12-11T10:00')).toBe('today');
+    expect(resolveWorkflowStatus(shortVideo.workflowStatus, shortVideo.stage, shortVideo, '2026-12-11')).toBe('in_progress');
+    // 12/14 过截止日未完成：自动变「已逾期」
+    expect(scheduleBucketOf(shortVideo, '2026-12-14', '2026-12-14T09:00')).toBe('overdue');
+
+    // 仅设今天开始时间、无截止日：全天都在「今天」，不会在下午被误判逾期
+    const startOnly = task(11, 'confirm', '2026-12-09', { startAt: '2026-12-09T09:00' });
+    expect(scheduleBucketOf(startOnly, '2026-12-09', '2026-12-09T18:56')).toBe('today');
+    expect(formatScheduleLabel(startOnly.startAt, null, '2026-12-09', '2026-12-09T18:56', 'confirm')).toBe('今天 09:00 开始');
+
+    // 显式手动设定的状态不被自动日期状态覆盖
+    expect(resolveWorkflowStatus('backlog', 'confirm', shortVideo, '2026-12-09')).toBe('backlog');
+  });
+
+  it('全视图统一母子挂载：按日期分组、按轮次分段与已完成切分均不拆散母子树；甘特支持按母节点折叠子树', () => {
+    const today = '2026-12-09';
+    const parent = task(1, 'confirm', '2026-12-09', { project: '发售', startAt: '2026-12-11T09:00', dueDate: '2026-12-11T22:00' });
+    const childWeek = task(2, 'confirm', '2026-12-09', { project: '发售', parentId: id(1), dueDate: '2026-12-11' });
+    const childUnscheduled = task(3, 'done', '2026-12-09', { project: '发售', parentId: id(1) });
+    // 母任务在 12/11（本周内），子任务含未排期与已完成：整棵树完整留在「本周内」，不拆散、不丢不重
+    const byDate1 = groupTasks([parent, childWeek, childUnscheduled], 'date', today);
+    expect(byDate1.map((g) => g.key)).toEqual(['week']);
+    expect(byDate1[0]?.tasks.map((t) => t.id).sort()).toEqual([id(1), id(2), id(3)]);
+
+    // 一旦名下有今天要开始的子任务，整棵树自动浮到「今天」，同时保持母子完整挂靠
+    const childToday = task(4, 'confirm', '2026-12-09', { project: '发售', parentId: id(1), startAt: '2026-12-09T14:00', dueDate: '2026-12-10T18:00' });
+    const byDate2 = groupTasks([parent, childWeek, childUnscheduled, childToday], 'date', today);
+    expect(byDate2.map((g) => g.key)).toEqual(['today']);
+    expect(byDate2[0]?.tasks).toHaveLength(4);
+
+    // 清单（groupByTurn）与任务树（partitionTreesByDone）都保留已完成子任务在活跃母任务名下
+    const byTurn = groupByTurn([parent, childWeek, childUnscheduled], 'updated', false, today);
+    expect(byTurn.mine.map((t) => t.id).sort()).toEqual([id(1), id(2), id(3)]);
+    expect(byTurn.done).toEqual([]);
+    const split = partitionTreesByDone([parent, childWeek, childUnscheduled]);
+    expect(split.active).toHaveLength(3);
+    expect(split.done).toHaveLength(0);
+
+    // 甘特折叠：折叠母任务后隐藏所有子行，但保留 hasChildren 与完整 subtreeIds 供汇总条使用
+    const forest = buildTaskForest([parent, childWeek, childUnscheduled, childToday]);
+    const collapsed = flattenForest(forest, new Set([id(1)]));
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]?.hasChildren).toBe(true);
+    expect(collapsed[0]?.subtreeIds.sort()).toEqual([id(2), id(3), id(4)]);
+  });
+
+  it('产出物按 stepId 严格挂在对应 SOP 步骤下并恢复原有序号正序，历史空 stepId 按标题兜底归属', () => {
+    const steps = [
+      { id: 's1', title: '定选题方向', status: 'done' },
+      { id: 's2', title: '写成稿', status: 'doing' },
+      { id: 's3', title: '手机发布', status: 'todo' },
+    ];
+    const order = {
+      s1: ['方向 1（11:00 用户圈）', '方向 2（14:00 干货圈）', '方向 3（17:00 认知圈）'],
+      s2: ['建议 11:00 发｜用户圈', '建议 14:00 发｜干货圈'],
+    };
+    const results = [
+      { id: 'r3', stepId: 's1', title: '方向 3（17:00 认知圈）', createdAt: '2026-12-09' },
+      { id: 'r1', stepId: '', title: '方向 1（11:00 用户圈）', createdAt: '2026-12-09' }, // 历史空 stepId
+      { id: 'r2', stepId: 's1', title: '方向 2（14:00 干货圈）', createdAt: '2026-12-09' },
+      { id: 'r5', stepId: 's2', title: '建议 14:00 发｜干货圈', createdAt: '2026-12-09' },
+      { id: 'r4', stepId: 's2', title: '建议 11:00 发｜用户圈', createdAt: '2026-12-09' },
+      { id: 'rx', stepId: '', title: '无法归属的旧文档', createdAt: '2026-12-09' },
+    ];
+    const grouped = groupResultsByStep(steps, results, order);
+    expect(grouped.byStep['s1']?.map((r) => r.id)).toEqual(['r1', 'r2', 'r3']);
+    expect(grouped.byStep['s2']?.map((r) => r.id)).toEqual(['r4', 'r5']);
+    expect(grouped.byStep['s3']).toEqual([]);
+    expect(grouped.unmapped.map((r) => r.id)).toEqual(['rx']);
+
+    expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'decide' })).toBe('SOP：不销而销朋友圈日更 · 当前第 2/3 步（写成稿 · 待确认）');
+    expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'confirm' })).toBe('SOP：不销而销朋友圈日更 · 尚未确认开始（共 3 步）');
+    expect(sopProgressSummary({ sop: '不销而销朋友圈日更', steps, stage: 'done' })).toBe('SOP：不销而销朋友圈日更 · 全部 3 步已完成');
   });
 });

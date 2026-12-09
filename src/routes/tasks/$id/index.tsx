@@ -288,6 +288,7 @@ function TaskPage() {
                 compact
                 status={curLayout?.workflowStatus}
                 stage={stageOf(t)}
+                schedule={curLayout ? { startAt: curLayout.startAt, dueDate: curLayout.dueDate } : null}
                 disabled={wb.busy || !row}
                 onChange={(ws) => { void wb.changeLayout([{ id, workflowStatus: ws }]); }}
               />

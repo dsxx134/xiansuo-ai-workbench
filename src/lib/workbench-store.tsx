@@ -381,7 +381,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   };
 
   const results: ResultItem[] = [
-    ...workspace.results.map((r) => ({ id: r.id, taskId: r.task_id ?? '', title: r.title, business: r.business, kind: r.kind as ResultItem['kind'], summary: r.summary, content: r.content, sample: r.sample, materialId: r.material_id, createdAt: r.created_at.slice(0, 10) })),
+    ...workspace.results.map((r) => ({ id: r.id, taskId: r.task_id ?? '', stepId: r.step_id ?? '', title: r.title, business: r.business, kind: r.kind as ResultItem['kind'], summary: r.summary, content: r.content, sample: r.sample, materialId: r.material_id, createdAt: r.created_at.slice(0, 10), createdAtFull: r.created_at })),
     ...(userId ? [] : PAST_RESULTS),
   ];
   const value: Ctx = {

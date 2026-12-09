@@ -26,6 +26,7 @@ export interface TaskCardNode extends TreeTask {
   total: number;
   sample: boolean;
   steps: { id: string; title: string; status: string }[];
+  stepItemOrder?: Record<string, string[]>;
   workflowStatus?: WorkflowStatus | null | undefined;
 }
 
@@ -67,7 +68,7 @@ export function TaskTitleHover<T extends TaskCardNode>({
           {task.sample && <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">示例</span>}
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <WorkflowStatusBadge status={task.workflowStatus} stage={task.stage} />
+          <WorkflowStatusBadge status={task.workflowStatus} stage={task.stage} schedule={{ startAt: task.startAt, dueDate: task.dueDate }} today={today} />
           <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${PRIORITY_TONE[task.priority]}`}>
             <Flag className="size-3" />
             优先级 {PRIORITY_LABEL[task.priority]}
@@ -286,6 +287,8 @@ export function TaskCardSheet<T extends TaskCardNode>({
                 <WorkflowStatusPicker
                   status={task.workflowStatus}
                   stage={task.stage}
+                  schedule={{ startAt: task.startAt, dueDate: task.dueDate }}
+                  today={today}
                   disabled={locked}
                   onChange={(ws) => onMove({ id: task.id, workflowStatus: ws })}
                 />
@@ -436,7 +439,7 @@ export function TaskCardSheet<T extends TaskCardNode>({
                 <ul className="space-y-1">
                   {children.map((ch) => (
                     <li key={ch.id} className="flex items-center gap-2 rounded-xl border border-border/70 bg-muted/25 px-2.5 py-1.5">
-                      <WorkflowStatusBadge status={ch.workflowStatus} stage={ch.stage} />
+                      <WorkflowStatusBadge status={ch.workflowStatus} stage={ch.stage} schedule={{ startAt: ch.startAt, dueDate: ch.dueDate }} today={today} />
                       <button
                         type="button"
                         onClick={() => onSelectTask(ch.id)}
