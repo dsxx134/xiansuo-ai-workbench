@@ -61,6 +61,11 @@ export function extractWriteToolFromCall(toolCall) {
 
   const normalized = rawName.includes('__') ? rawName.split('__').pop() ?? rawName : rawName;
   if (WORKBENCH_WRITE_TOOLS.has(normalized)) return normalized;
+  if (/^mcp_.*xiansuo/i.test(rawName)) {
+    for (const tool of WORKBENCH_WRITE_TOOLS) {
+      if (rawName.endsWith(`_${tool}`)) return tool;
+    }
+  }
   return null;
 }
 
