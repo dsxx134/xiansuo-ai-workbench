@@ -1,0 +1,37 @@
+{
+  "xiansuo-workbench-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node hooks/workbench-hook.mjs SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/workbench-hook.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/workbench-hook.mjs PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node hooks/workbench-hook.mjs Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
