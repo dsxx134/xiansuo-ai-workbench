@@ -914,6 +914,27 @@ export async function dispatchTaskReviseToDevice(
   });
 
   storePendingJobImages(jobId, input.images);
+  // 顺手把单卡改写诉求留痕到任务右侧聊天记录里，避免改稿指令像黑盒一样消失
+  try {
+    const chatText = [
+      `【改写第 ${input.itemIndex + 1} 张卡 · ${targetItem.title.slice(0, 60)}】${instruction || '按所附资料/图片完善内容'}`,
+      input.materialIds?.length ? `（引用了 ${input.materialIds.length} 份资料）` : '',
+      input.images?.length ? `（附了 ${input.images.length} 张图）` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    await caller.db.from('workbench_chat_messages').insert({
+      owner_id: caller.userId,
+      surface: 'tasks',
+      role: 'user',
+      content: chatText.slice(0, 4000),
+      suggestions: asJson([]),
+      task_id: taskId,
+      created_at: createdJob.createdAt,
+    });
+  } catch {
+    // 聊天留痕失败不阻断派发
+  }
   wakeDevice(caller.userId, targetDeviceId);
   log('info', 'bridge.job_dispatched', { kind: 'task_revise', agentId: createdJob.agentId });
   return { job: createdJob };
@@ -1181,13 +1202,37 @@ export async function syncBridgeJobOnReviseSettled(
   caller: Caller,
   input: { taskId: string; stepId: string; outcome: 'done' | 'failed'; summary: string },
 ): Promise<void> {
-  return syncTaskBridgeJob(
+  await syncTaskBridgeJob(
     caller,
     (j) => j.kind === 'task_revise' && j.taskId === input.taskId && j.stepId === input.stepId,
     input.outcome,
     input.summary,
     '已由外部会话经 MCP 修改卡片',
   );
+  // 把改卡结果与所属 Antigravity 会话号回写到任务聊天记录，方便溯源
+  try {
+    const kb = await loadKb(caller.db);
+    const settled = kb.bridge.jobs.find(
+      (j) => j.kind === 'task_revise' && j.taskId === input.taskId && j.stepId === input.stepId,
+    );
+    const cid = settled?.conversationId?.trim();
+    const convHint = cid && cid !== input.taskId && cid !== settled?.id ? `（Antigravity 会话 ${cid.slice(0, 8)}）` : '';
+    const msg =
+      input.outcome === 'done'
+        ? `已更新第 ${(settled?.itemIndex ?? 0) + 1} 张卡片${convHint}，直接在左侧卡片查看并确认即可。`
+        : `卡片改写未完成${convHint}：${input.summary.slice(0, 200)}`;
+    await caller.db.from('workbench_chat_messages').insert({
+      owner_id: caller.userId,
+      surface: 'tasks',
+      role: 'ai',
+      content: msg,
+      suggestions: asJson([]),
+      task_id: input.taskId,
+      created_at: new Date().toISOString(),
+    });
+  } catch {
+    // 聊天留痕失败不阻断主流程
+  }
 }
 
 const sopProposalStepInputSchema = z.object({
@@ -1794,10 +1839,16 @@ export async function reportBridgeProgress(
       const logs = input.logLine?.trim()
         ? [...j.logs, `${now.slice(11, 19)} ${input.logLine.trim().slice(0, 360)}`].slice(-BRIDGE_LOG_LIMIT)
         : j.logs;
+      const safeConvId =
+        input.conversationId?.trim() &&
+        input.conversationId.trim() !== j.taskId &&
+        input.conversationId.trim() !== j.id
+          ? input.conversationId.trim().slice(0, 120)
+          : '';
       return {
         ...j,
         ...(input.progress?.trim() ? { progress: input.progress.trim().slice(0, 300) } : {}),
-        ...(input.conversationId?.trim() ? { conversationId: input.conversationId.trim().slice(0, 120) } : {}),
+        ...(safeConvId ? { conversationId: safeConvId } : {}),
         ...(input.deliveryMode ? { deliveryMode: input.deliveryMode } : {}),
         logs,
       };
@@ -1871,7 +1922,11 @@ export async function completeBridgeJob(
             progress: '已完成',
             resultSummary: summary.slice(0, 2000),
             artifacts: input.artifacts,
-            ...(input.conversationId?.trim() ? { conversationId: input.conversationId.trim().slice(0, 120) } : {}),
+            ...(input.conversationId?.trim() &&
+            input.conversationId.trim() !== j.taskId &&
+            input.conversationId.trim() !== j.id
+              ? { conversationId: input.conversationId.trim().slice(0, 120) }
+              : {}),
             logs: [...j.logs, `${now.slice(11, 19)} 执行完成并已回传`].slice(-BRIDGE_LOG_LIMIT),
           }
         : j,

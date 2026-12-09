@@ -388,14 +388,38 @@ export function latestJobForStep(jobs: readonly BridgeJob[], taskId: string, ste
   return jobs.find((j) => j.kind === 'task_step' && j.taskId === taskId && j.stepId === stepId) ?? null;
 }
 
+export function latestJobForRevise(jobs: readonly BridgeJob[], taskId: string, stepId: string, itemIndex: number): BridgeJob | null {
+  return (
+    jobs.find(
+      (j) =>
+        j.kind === 'task_revise' &&
+        j.taskId === taskId &&
+        j.stepId === stepId &&
+        j.itemIndex === itemIndex,
+    ) ?? null
+  );
+}
+
 export function latestConversationForTask(jobs: readonly BridgeJob[], taskId: string, deviceId?: string): BridgeJob | null {
+  const validConv = (j: BridgeJob) => {
+    const cid = j.conversationId.trim();
+    return Boolean(cid && cid !== j.taskId && cid !== j.id);
+  };
   return (
     jobs.find(
       (j) =>
         j.taskId === taskId &&
-        !!j.conversationId.trim() &&
+        j.status !== 'failed' &&
+        validConv(j) &&
         (!deviceId || j.deviceId === deviceId),
-    ) ?? null
+    ) ??
+    jobs.find(
+      (j) =>
+        j.taskId === taskId &&
+        validConv(j) &&
+        (!deviceId || j.deviceId === deviceId),
+    ) ??
+    null
   );
 }
 

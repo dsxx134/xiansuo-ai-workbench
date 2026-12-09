@@ -9,6 +9,7 @@ import {
   activeJobForRevise,
   activeJobForStep,
   activeJobForUnderstand,
+  bridgeJobSchema,
   computeJobQueueReason,
   deviceConnectionStatus,
   executorKey,
@@ -20,6 +21,7 @@ import {
   isDeviceOnline,
   latestConversationForScope,
   latestConversationForTask,
+  latestJobForRevise,
   parseBridgeToken,
   parseInstallToken,
   runtimeStatusOf,
@@ -735,5 +737,66 @@ describe('bridge.server lifecycle', () => {
       if (prevAuth === undefined) delete process.env['AUTH_MODE'];
       else process.env['AUTH_MODE'] = prevAuth;
     }
+  });
+
+  it('Antigravity Sidecar 续发绝不传 --title，准确提取会话 ID 排除 taskId，且忽略历史被污染的 taskId 会话号', async () => {
+    const mod = (await import('../../scripts/xiansuo-bridge.mjs')) as {
+      buildAgyAppArgs: (p: { resumeConversationId: string; model: string; title: string; prompt: string }) => string[];
+      extractAgyConversationId: (stdout: string, excludeIds?: string[]) => string;
+    };
+
+    const newArgs = mod.buildAgyAppArgs({
+      resumeConversationId: '',
+      model: 'gemini-4-neon-xhigh',
+      title: '[线索AI] 改卡',
+      prompt: '重写第 3 张卡片',
+    });
+    expect(newArgs[0]).toBe('new-conversation');
+    expect(newArgs).toContain('--title=[线索AI] 改卡');
+
+    const resumeArgs = mod.buildAgyAppArgs({
+      resumeConversationId: 'c1260f75-cf52-4b65-940c-f7855a309b7d',
+      model: 'gemini-4-neon-xhigh',
+      title: '[线索AI] 改卡',
+      prompt: '继续改写',
+    });
+    expect(resumeArgs[0]).toBe('send-message');
+    expect(resumeArgs).toContain('--as-user');
+    expect(resumeArgs.some((a) => a.startsWith('--title='))).toBe(false);
+
+    const taskId = 'bffa1a4d-d27f-4409-888d-9a6d76ca9beb';
+    const realConvId = 'c1260f75-cf52-4b65-940c-f7855a309b7d';
+    const noisyStdout = `echo task_id=${taskId}\n${JSON.stringify({ response: { conversationId: realConvId } })}`;
+    expect(mod.extractAgyConversationId(noisyStdout, [taskId])).toBe(realConvId);
+    expect(mod.extractAgyConversationId(`task_id: ${taskId}`, [taskId])).toBe('');
+
+    const devId = '11111111-1111-4111-8111-111111111111';
+    const poisonedJob = bridgeJobSchema.parse({
+      id: '22222222-2222-4222-8222-222222222222',
+      kind: 'task_revise',
+      deviceId: devId,
+      deviceName: 'Mac',
+      agentId: 'agy-app',
+      taskId,
+      stepId: 'final',
+      itemIndex: 2,
+      conversationId: taskId,
+      status: 'done',
+    });
+    const goodJob = bridgeJobSchema.parse({
+      id: '33333333-3333-4333-8333-333333333333',
+      kind: 'task_revise',
+      deviceId: devId,
+      deviceName: 'Mac',
+      agentId: 'agy-app',
+      taskId,
+      stepId: 'final',
+      itemIndex: 2,
+      conversationId: realConvId,
+      status: 'done',
+    });
+    expect(latestConversationForTask([poisonedJob], taskId, devId)).toBeNull();
+    expect(latestConversationForTask([poisonedJob, goodJob], taskId, devId)?.conversationId).toBe(realConvId);
+    expect(latestJobForRevise([poisonedJob, goodJob], taskId, 'final', 2)?.id).toBe(poisonedJob.id);
   });
 });

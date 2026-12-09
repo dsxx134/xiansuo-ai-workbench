@@ -9,6 +9,7 @@ import { access, copyFile, mkdir, readdir, readFile, stat, writeFile } from 'nod
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_HOME = path.join(os.homedir(), '.xiansuo-bridge');
@@ -674,28 +675,117 @@ async function runScreenRecorder({ ffmpegExe, job, homeDir, signal, onLog }) {
   };
 }
 
+const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function buildAgyAppArgs({ resumeConversationId, model, title, prompt }) {
+  const cleanModel = String(model || '').trim();
+  const modelArgs = cleanModel ? [`--model=${cleanModel}`] : [];
+  const cleanResume = String(resumeConversationId || '').trim();
+  if (cleanResume) {
+    // agentapi send-message --as-user 不允许同时传 --title
+    return ['send-message', '--as-user', ...modelArgs, cleanResume, prompt];
+  }
+  return ['new-conversation', ...modelArgs, `--title=${title}`, prompt];
+}
+
+export function extractAgyConversationId(stdout, excludeIds = []) {
+  const text = String(stdout || '').trim();
+  if (!text) return '';
+  const excluded = new Set(
+    excludeIds
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const accept = (v) => {
+    const s = String(v || '').trim();
+    return UUID_EXACT_RE.test(s) && !excluded.has(s.toLowerCase()) ? s : '';
+  };
+
+  // 1. 优先解析 agentapi JSON 响应里的明确会话字段
+  const jsonCandidates = [text];
+  const braceStart = text.indexOf('{');
+  const braceEnd = text.lastIndexOf('}');
+  if (braceStart >= 0 && braceEnd > braceStart) {
+    jsonCandidates.push(text.slice(braceStart, braceEnd + 1));
+  }
+  for (const raw of jsonCandidates) {
+    try {
+      const obj = JSON.parse(raw);
+      const picks = [
+        obj?.response?.conversationId,
+        obj?.response?.conversation_id,
+        obj?.response?.cascadeId,
+        obj?.response?.cascade_id,
+        obj?.response?.id,
+        obj?.conversationId,
+        obj?.conversation_id,
+        obj?.cascadeId,
+        obj?.cascade_id,
+        obj?.id,
+      ];
+      for (const p of picks) {
+        const ok = accept(p);
+        if (ok) return ok;
+      }
+    } catch {
+      // not JSON
+    }
+  }
+
+  // 2. 次优匹配带 conversation / cascade 标签的 UUID
+  const labeled = text.match(/(?:conversation|cascade)[_\s-]*id["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+  if (labeled?.[1]) {
+    const ok = accept(labeled[1]);
+    if (ok) return ok;
+  }
+
+  // 3. 兜底取最后一个未被排除的 UUID（跳过 prompt 回显里夹带的 task_id / job_id）
+  const all = text.match(UUID_GLOBAL_RE) || [];
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    const ok = accept(all[i]);
+    if (ok) return ok;
+  }
+  return '';
+}
+
 async function runAgyAppSidecar({ exe, job, prompt, signal, onLog }) {
-  const isResume = !!job.resumeConversationId;
+  const rawResume = String(job.resumeConversationId || '').trim();
+  // 防御历史脏数据把 taskId 误写为 conversationId
+  let resumeId = rawResume && rawResume !== job.taskId && rawResume !== job.id ? rawResume : '';
+  let isResume = Boolean(resumeId);
   const model = String(job.model || '').trim();
   const title = `[线索AI] ${(job.stepTitle || job.taskTitle || '跨设备执行').slice(0, 60)}`;
-  const modelArgs = model ? [`--model=${model}`] : [];
-  const args = isResume
-    ? ['send-message', '--as-user', ...modelArgs, `--title=${title}`, job.resumeConversationId, prompt]
-    : ['new-conversation', ...modelArgs, `--title=${title}`, prompt];
 
-  onLog(isResume ? `正在向原 Antigravity 会话 ${job.resumeConversationId.slice(0, 8)} 续发指令…` : '正在 Antigravity App 拉起新可见会话…');
-  const res = await runSubprocess({
+  onLog(isResume ? `正在向原 Antigravity 会话 ${resumeId.slice(0, 8)} 续发指令…` : '正在 Antigravity App 拉起新可见会话…');
+  let res = await runSubprocess({
     exe,
-    args,
+    args: buildAgyAppArgs({ resumeConversationId: resumeId, model, title, prompt }),
     cwd: os.homedir(),
     timeoutMs: 30_000,
     signal,
   });
+
+  // 若续发旧会话失败（会话已删除/失效/不兼容），自动降级拉起一条新可见会话，不让改卡或对话任务直接死掉
+  if (res.code !== 0 && isResume) {
+    const errText = `${res.stderr || ''}\n${res.stdout || ''}`;
+    onLog(`原会话 ${resumeId.slice(0, 8)} 无法续发（${errText.trim().slice(0, 120)}），改为拉起新可见会话…`);
+    resumeId = '';
+    isResume = false;
+    res = await runSubprocess({
+      exe,
+      args: buildAgyAppArgs({ resumeConversationId: '', model, title, prompt }),
+      cwd: os.homedir(),
+      timeoutMs: 30_000,
+      signal,
+    });
+  }
+
   if (res.code !== 0) {
     throw new Error(`agentapi 退出码 ${res.code}：${(res.stderr || res.stdout).slice(-400)}`);
   }
-  const idMatch = res.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  const conversationId = job.resumeConversationId || idMatch?.[0] || '';
+  const parsedId = extractAgyConversationId(res.stdout, [job.taskId, job.id, job.deviceId]);
+  const conversationId = resumeId || parsedId || '';
 
   const isTakeoverMcp =
     job.kind === 'task_understand' ||
@@ -1422,32 +1512,36 @@ async function runDaemon({ baseUrl, token, defaultCwd, homeDir, configPath }) {
   await new Promise(() => {});
 }
 
-const { cmd, flags } = parseCliArgs(process.argv.slice(2));
-const homeDir = flags['home'] || process.env['XIANSUO_BRIDGE_HOME'] || DEFAULT_HOME;
-const configPath = flags['config'] || path.join(homeDir, 'config.json');
+const isDirectEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
-if (cmd === 'doctor') {
-  await runDoctor(configPath);
-} else if (cmd === 'register') {
-  await runRegister({
-    baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
-    installToken: flags['install-token'] || process.env['XIANSUO_INSTALL_TOKEN'] || '',
-    homeDir,
-    peer: flags['peer'] || '',
-  });
-} else if (cmd === 'setup-sidecar') {
-  await runSetupSidecar({
-    sidecarId: flags['name'] || 'xiansuo-bridge',
-    projectId: flags['project-id'] || '',
-    enable: flags['enable'] === 'true',
-    homeDir,
-  });
-} else {
-  await runDaemon({
-    baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
-    token: flags['token'] || process.env['XIANSUO_BRIDGE_TOKEN'] || '',
-    defaultCwd: flags['cwd'] || process.cwd(),
-    homeDir,
-    configPath,
-  });
+if (isDirectEntry) {
+  const { cmd, flags } = parseCliArgs(process.argv.slice(2));
+  const homeDir = flags['home'] || process.env['XIANSUO_BRIDGE_HOME'] || DEFAULT_HOME;
+  const configPath = flags['config'] || path.join(homeDir, 'config.json');
+
+  if (cmd === 'doctor') {
+    await runDoctor(configPath);
+  } else if (cmd === 'register') {
+    await runRegister({
+      baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
+      installToken: flags['install-token'] || process.env['XIANSUO_INSTALL_TOKEN'] || '',
+      homeDir,
+      peer: flags['peer'] || '',
+    });
+  } else if (cmd === 'setup-sidecar') {
+    await runSetupSidecar({
+      sidecarId: flags['name'] || 'xiansuo-bridge',
+      projectId: flags['project-id'] || '',
+      enable: flags['enable'] === 'true',
+      homeDir,
+    });
+  } else {
+    await runDaemon({
+      baseUrl: flags['url'] || process.env['XIANSUO_BRIDGE_URL'] || '',
+      token: flags['token'] || process.env['XIANSUO_BRIDGE_TOKEN'] || '',
+      defaultCwd: flags['cwd'] || process.cwd(),
+      homeDir,
+      configPath,
+    });
+  }
 }
