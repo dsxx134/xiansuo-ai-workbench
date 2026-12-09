@@ -229,6 +229,14 @@ describe('MCP OAuth 自动跳转登录代理', () => {
     const r4 = await client.sendJsonRpc({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
     expect(openedUrls).toHaveLength(2);
     expect((r4[0] as { id?: number })?.id).toBe(4);
+
+    // 5. 若旧进程被强杀留下死 PID 锁文件 -> 毫秒级自动接管并重弹登录，不死等 4 分钟
+    const lockPath = join(dir, 'mcp-oauth-login.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999, startedAt: Date.now() }));
+    srv.revokeAll();
+    const r5 = await client.sendJsonRpc({ jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} });
+    expect(openedUrls).toHaveLength(3);
+    expect((r5[0] as { id?: number })?.id).toBe(5);
   });
 
   it('install-agy-plugin.mjs --mcp-url 自动写入代理与 sync_workbench_delta eager 配置，且不破坏其他 MCP 项', () => {
