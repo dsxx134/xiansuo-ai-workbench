@@ -29,7 +29,8 @@ export const Route = createFileRoute('/api/sync/bundle')({
       POST: async ({ request }) => {
         const caller = await resolveSyncCaller(request);
         if (!caller) return Response.json({ error: 'unauthorized' }, { status: 401, headers: { 'Cache-Control': 'no-store' } });
-        const raw: unknown = await request.json().catch(() => null);
+        const { decodeSyncRequestJson } = await import('@/lib/workspace-bundle.server');
+        const raw: unknown = await decodeSyncRequestJson(request).catch(() => null);
         const parsed = postBodySchema.safeParse(raw);
         if (!parsed.success) {
           return Response.json({ error: '请求格式不正确' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });

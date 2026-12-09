@@ -1,5 +1,6 @@
 // 全工作台快照包服务端导出、预览与幂等非破坏导入引擎：
 // 严格沿用 caller.db（由数据库 RLS / owner_id 隔离），只增不删、绝不覆盖已有数据，且绝不导出密钥/会话。
+import { gunzipSync } from 'node:zlib';
 import { z } from 'zod';
 import type { Json } from '@/integrations/supabase/types';
 import type { Caller } from './caller.server';
@@ -422,4 +423,20 @@ export async function applyWorkspaceBundleImport(
   }
 
   return { preview: plan.preview, applied: plan.preview };
+}
+
+const MAX_SYNC_COMPRESSED_BYTES = 15 * 1024 * 1024;
+const MAX_SYNC_DECOMPRESSED_BYTES = 30 * 1024 * 1024;
+
+// 解析同步接口请求体：兼容普通 JSON 与 Content-Encoding: gzip 压缩体（防御压缩炸弹）。
+export async function decodeSyncRequestJson(request: Request): Promise<unknown> {
+  const enc = (request.headers.get('content-encoding') ?? '').toLowerCase();
+  const isGzip = enc.split(',').some((part) => part.trim() === 'gzip');
+  if (!isGzip) return request.json();
+  const buf = Buffer.from(await request.arrayBuffer());
+  if (!buf.byteLength || buf.byteLength > MAX_SYNC_COMPRESSED_BYTES) {
+    throw new Error('同步压缩请求体为空或超过大小限制');
+  }
+  const text = gunzipSync(buf, { maxOutputLength: MAX_SYNC_DECOMPRESSED_BYTES }).toString('utf8');
+  return JSON.parse(text) as unknown;
 }

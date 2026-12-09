@@ -4,6 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import type { Caller } from './caller.server';
 import { serverAuthMode } from './hosting';
 import { localConfigDir } from './local-model-config.server';
@@ -13,9 +14,20 @@ import {
   exportWorkspaceBundle,
   previewWorkspaceBundleImport,
 } from './workspace-bundle.server';
-import type { WorkspaceImportPreview } from './workspace-bundle';
+import {
+  DEFAULT_SYNC_CHUNK_BYTES,
+  mergeWorkspaceImportPreviews,
+  splitWorkspaceBundleIntoChunks,
+  type WorkspaceBundle,
+  type WorkspaceImportPreview,
+} from './workspace-bundle';
 
 const SYNC_CONFIG_FILE = 'cloud-sync.json';
+const TRANSIENT_SYNC_STATUSES = new Set([502, 503, 504, 520, 522, 524, 530]);
+const DEFAULT_RETRY_DELAYS_MS = [800, 1600];
+const GZIP_THRESHOLD_BYTES = 2048;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 interface PendingOAuth {
   state: string;
@@ -292,17 +304,25 @@ async function refreshSyncRecordIfNeeded(
   return next;
 }
 
+interface SyncRequestOpts {
+  fetchImpl?: typeof fetch;
+  filePath?: string;
+  retryDelaysMs?: number[];
+  chunkBytes?: number;
+}
+
 async function fetchCloudSyncApi(
   path: string,
   init: RequestInit,
-  opts: { fetchImpl?: typeof fetch; filePath?: string } = {},
+  opts: SyncRequestOpts = {},
 ): Promise<{ res: Response; rec: LocalCloudSyncRecord }> {
   assertLocalMode();
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   let rec = await readSyncRecord(opts.filePath);
   rec = await refreshSyncRecordIfNeeded(rec, false, fetchImpl, opts.filePath);
 
-  const send = (token: string) =>
+  const sendOnce = (token: string) =>
     fetchImpl(`${rec.cloudUrl}${path}`, {
       ...init,
       headers: {
@@ -312,10 +332,25 @@ async function fetchCloudSyncApi(
       },
     });
 
-  let res = await send(rec.accessToken!);
+  const sendWithRetry = async (token: string): Promise<Response> => {
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        const res = await sendOnce(token);
+        if (!TRANSIENT_SYNC_STATUSES.has(res.status) || attempt === retryDelays.length) {
+          return res;
+        }
+      } catch (err) {
+        if (attempt === retryDelays.length) throw err;
+      }
+      await sleep(retryDelays[attempt]!);
+    }
+    return sendOnce(token);
+  };
+
+  let res = await sendWithRetry(rec.accessToken!);
   if (res.status === 401) {
     rec = await refreshSyncRecordIfNeeded(rec, true, fetchImpl, opts.filePath);
-    res = await send(rec.accessToken!);
+    res = await sendWithRetry(rec.accessToken!);
   }
   if (res.status === 401) {
     await writeSyncRecord({ cloudUrl: rec.cloudUrl }, opts.filePath);
@@ -324,43 +359,80 @@ async function fetchCloudSyncApi(
   return { res, rec };
 }
 
-export async function previewCloudSyncPush(
-  caller: Caller,
-  opts: { fetchImpl?: typeof fetch; filePath?: string } = {},
-): Promise<WorkspaceImportPreview> {
-  const bundle = await exportWorkspaceBundle(caller);
-  const { res } = await fetchCloudSyncApi(
+async function postSyncBundleChunk(
+  chunk: WorkspaceBundle,
+  dryRun: boolean,
+  opts: SyncRequestOpts,
+): Promise<{ res: Response; rec: LocalCloudSyncRecord }> {
+  const jsonStr = JSON.stringify({ bundle: chunk, dryRun });
+  const rawBuf = Buffer.from(jsonStr, 'utf8');
+  if (rawBuf.byteLength >= GZIP_THRESHOLD_BYTES) {
+    const gz = gzipSync(rawBuf);
+    const body = new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength);
+    const out = await fetchCloudSyncApi(
+      '/api/sync/bundle',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+        body,
+      },
+      opts,
+    );
+    // 兼容尚未支持 gzip 请求体的旧版自托管服务端：400 时降级明文 JSON 重试一次。
+    if (out.res.status !== 400) return out;
+  }
+  return fetchCloudSyncApi(
     '/api/sync/bundle',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bundle, dryRun: true }),
+      body: jsonStr,
     },
     opts,
   );
-  if (!res.ok) throw new Error(`云端预检失败（HTTP ${res.status}）`);
-  const data = (await res.json()) as { preview: WorkspaceImportPreview };
-  return data.preview;
+}
+
+export async function previewCloudSyncPush(
+  caller: Caller,
+  opts: SyncRequestOpts = {},
+): Promise<WorkspaceImportPreview> {
+  const bundle = await exportWorkspaceBundle(caller);
+  const chunks = splitWorkspaceBundleIntoChunks(bundle, opts.chunkBytes ?? DEFAULT_SYNC_CHUNK_BYTES);
+  const previews: WorkspaceImportPreview[] = [];
+  for (let i = 0; i < chunks.length; i += 1) {
+    const { res } = await postSyncBundleChunk(chunks[i]!, true, opts);
+    if (!res.ok) {
+      const part = chunks.length > 1 ? `第 ${i + 1}/${chunks.length} 批，` : '';
+      throw new Error(`云端预检失败（${part}HTTP ${res.status}）`);
+    }
+    const data = (await res.json()) as { preview: WorkspaceImportPreview };
+    previews.push(data.preview);
+  }
+  return mergeWorkspaceImportPreviews(previews);
 }
 
 export async function runCloudSyncPush(
   caller: Caller,
-  opts: { fetchImpl?: typeof fetch; filePath?: string } = {},
+  opts: SyncRequestOpts = {},
 ): Promise<WorkspaceImportPreview> {
   const bundle = await exportWorkspaceBundle(caller);
-  const { res, rec } = await fetchCloudSyncApi(
-    '/api/sync/bundle',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bundle, dryRun: false }),
-    },
-    opts,
-  );
-  if (!res.ok) throw new Error(`推送到云端失败（HTTP ${res.status}）`);
-  const data = (await res.json()) as { applied: WorkspaceImportPreview };
-  await writeSyncRecord({ ...rec, lastPushAt: new Date().toISOString() }, opts.filePath);
-  return data.applied;
+  const chunks = splitWorkspaceBundleIntoChunks(bundle, opts.chunkBytes ?? DEFAULT_SYNC_CHUNK_BYTES);
+  const appliedList: WorkspaceImportPreview[] = [];
+  let lastRec: LocalCloudSyncRecord | null = null;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const { res, rec } = await postSyncBundleChunk(chunks[i]!, false, opts);
+    if (!res.ok) {
+      const part = chunks.length > 1 ? `第 ${i + 1}/${chunks.length} 批，` : '';
+      throw new Error(`推送到云端失败（${part}HTTP ${res.status}）`);
+    }
+    const data = (await res.json()) as { applied: WorkspaceImportPreview };
+    appliedList.push(data.applied);
+    lastRec = rec;
+  }
+  if (lastRec) {
+    await writeSyncRecord({ ...lastRec, lastPushAt: new Date().toISOString() }, opts.filePath);
+  }
+  return mergeWorkspaceImportPreviews(appliedList);
 }
 
 export async function previewCloudSyncPull(

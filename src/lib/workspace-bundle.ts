@@ -18,6 +18,8 @@ import { stepSchema, upgradeState } from './workbench-engine';
 
 export const WORKSPACE_BUNDLE_JSON_PATH = '.xiansuo/workspace-bundle.json';
 export const WORKSPACE_BUNDLE_MAX_BYTES = Math.max(BACKUP_MAX_ZIP_BYTES, 150 * 1024 * 1024);
+// 单批云同步未压缩 JSON 上限（140 KB 中文文本 gzip 后约 40–50 KB，既不触发隧道 HTTP/2 流控中断，也保证小工作台 1 批直达）。
+export const DEFAULT_SYNC_CHUNK_BYTES = 140_000;
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 export function isSyncRedirectUri(uri: string): boolean {
@@ -396,4 +398,99 @@ export function parseWorkspaceBundleZip(zipBytes: Uint8Array): WorkspaceBundle {
     throw new Error('整库包索引 JSON 损坏，无法导入');
   }
   return workspaceBundleSchema.parse(parsed);
+}
+
+function emptyBundleChunk(base: WorkspaceBundle): WorkspaceBundle {
+  return {
+    version: base.version,
+    exportedAt: base.exportedAt,
+    sourceEdition: base.sourceEdition,
+    folders: [],
+    materials: [],
+    playbooks: [],
+    skills: [],
+    memories: [],
+    tasks: [],
+    results: [],
+    conflicts: [],
+  };
+}
+
+// 按依赖顺序（目录/冲突 -> SOP -> Skill -> 资料 -> 偏好 -> 任务 -> 成果）将整库切分为多个安全小批次，
+// 避免单次 HTTP 请求过大在 Cloudflare Tunnel 等中转链路上被中断；小工作台保持 1 批直达。
+export function splitWorkspaceBundleIntoChunks(
+  bundle: WorkspaceBundle,
+  maxChunkBytes = DEFAULT_SYNC_CHUNK_BYTES,
+): WorkspaceBundle[] {
+  const budget = Math.max(4096, Math.floor(maxChunkBytes));
+  if (strToU8(JSON.stringify(bundle)).byteLength <= budget) return [bundle];
+
+  const baseBytes = strToU8(JSON.stringify(emptyBundleChunk(bundle))).byteLength;
+  const chunks: WorkspaceBundle[] = [];
+  let current = emptyBundleChunk(bundle);
+  let currentBytes = baseBytes;
+  let currentCount = 0;
+
+  const flush = () => {
+    if (currentCount > 0) {
+      chunks.push(current);
+      current = emptyBundleChunk(bundle);
+      currentBytes = baseBytes;
+      currentCount = 0;
+    }
+  };
+
+  const appendItems = <K extends 'folders' | 'conflicts' | 'playbooks' | 'skills' | 'materials' | 'memories' | 'tasks' | 'results'>(
+    key: K,
+    items: WorkspaceBundle[K],
+  ) => {
+    for (const item of items) {
+      const itemBytes = strToU8(JSON.stringify(item)).byteLength + 1;
+      if (currentCount > 0 && currentBytes + itemBytes > budget) {
+        flush();
+      }
+      (current[key] as unknown[]).push(item);
+      currentBytes += itemBytes;
+      currentCount += 1;
+    }
+  };
+
+  appendItems('folders', bundle.folders);
+  appendItems('conflicts', bundle.conflicts);
+  appendItems('playbooks', bundle.playbooks);
+  appendItems('skills', bundle.skills);
+  appendItems('materials', bundle.materials);
+  appendItems('memories', bundle.memories);
+  appendItems('tasks', bundle.tasks);
+  appendItems('results', bundle.results);
+  flush();
+
+  return chunks.length ? chunks : [emptyBundleChunk(bundle)];
+}
+
+export function mergeWorkspaceImportPreviews(list: WorkspaceImportPreview[]): WorkspaceImportPreview {
+  const zero = (): CategoryMergeStats => ({ added: 0, skipped: 0, renamed: 0 });
+  const out: WorkspaceImportPreview = {
+    materials: zero(),
+    foldersAdded: 0,
+    playbooks: zero(),
+    skills: zero(),
+    memories: zero(),
+    tasks: zero(),
+    results: zero(),
+    conflicts: zero(),
+    totalAdded: 0,
+    totalSkipped: 0,
+  };
+  for (const p of list) {
+    for (const k of ['materials', 'playbooks', 'skills', 'memories', 'tasks', 'results', 'conflicts'] as const) {
+      out[k].added += p[k].added;
+      out[k].skipped += p[k].skipped;
+      out[k].renamed += p[k].renamed;
+    }
+    out.foldersAdded += p.foldersAdded;
+    out.totalAdded += p.totalAdded;
+    out.totalSkipped += p.totalSkipped;
+  }
+  return out;
 }

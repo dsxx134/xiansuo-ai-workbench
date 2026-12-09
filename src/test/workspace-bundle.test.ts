@@ -1,14 +1,18 @@
+import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   buildWorkspaceBundleZip,
+  mergeWorkspaceImportPreviews,
   parseWorkspaceBundleZip,
   planWorkspaceBundleImport,
   playbookStepsFingerprint,
+  splitWorkspaceBundleIntoChunks,
   workspaceBundleSchema,
   type WorkspaceBundle,
 } from '@/lib/workspace-bundle';
 import {
   applyWorkspaceBundleImport,
+  decodeSyncRequestJson,
   exportWorkspaceBundle,
   previewWorkspaceBundleImport,
 } from '@/lib/workspace-bundle.server';
@@ -292,5 +296,59 @@ describe('全工作台快照包（.xiansuo.zip）编解码与幂等合并', () =
     expect(exported.tasks).toHaveLength(1);
     expect(exported.results).toHaveLength(1);
     expect(exported.conflicts).toHaveLength(1);
+  });
+
+  it('分批切分保持依赖顺序（SOP -> 偏好/任务 -> 成果），且单条超预算项不死循环，逐批导入结果等价', async () => {
+    process.env['AUTH_MODE'] = 'wechat';
+    const bigBundle: WorkspaceBundle = workspaceBundleSchema.parse({
+      ...SAMPLE_BUNDLE,
+      materials: [
+        ...SAMPLE_BUNDLE.materials,
+        { id: 'm2', kind: 'knowledge', title: '长文档A', category: '我的业务/产品', content: '甲'.repeat(3000) },
+        { id: 'm3', kind: 'knowledge', title: '长文档B', category: '我的业务/产品', content: '乙'.repeat(3000) },
+      ],
+    });
+
+    // 小预算强制多批切分
+    const chunks = splitWorkspaceBundleIntoChunks(bigBundle, 4096);
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+
+    const pbChunkIdx = chunks.findIndex((c) => c.playbooks.length > 0);
+    const taskChunkIdx = chunks.findIndex((c) => c.tasks.length > 0);
+    const resultChunkIdx = chunks.findIndex((c) => c.results.length > 0);
+    expect(pbChunkIdx).toBeGreaterThanOrEqual(0);
+    expect(taskChunkIdx).toBeGreaterThanOrEqual(pbChunkIdx);
+    expect(resultChunkIdx).toBeGreaterThanOrEqual(taskChunkIdx);
+
+    const { caller, tables } = createInMemoryCaller();
+    const previews = [];
+    for (const chunk of chunks) {
+      const applied = await applyWorkspaceBundleImport(caller, chunk);
+      previews.push(applied.applied);
+    }
+    const merged = mergeWorkspaceImportPreviews(previews);
+    expect(merged.materials.added).toBe(3);
+    expect(merged.playbooks.added).toBe(1);
+    expect(merged.tasks.added).toBe(1);
+    expect(merged.results.added).toBe(1);
+    expect(tables['workbench_results']?.[0]?.['task_id']).toBe(tables['workbench_tasks']?.[0]?.['id']);
+  });
+
+  it('decodeSyncRequestJson 同时兼容普通 JSON 与 gzip 压缩请求体', async () => {
+    const payload = { dryRun: true, bundle: { version: 1 } };
+    const plainReq = new Request('http://localhost/api/sync/bundle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(await decodeSyncRequestJson(plainReq)).toEqual(payload);
+
+    const gz = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+    const gzReq = new Request('http://localhost/api/sync/bundle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+      body: new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength),
+    });
+    expect(await decodeSyncRequestJson(gzReq)).toEqual(payload);
   });
 });
