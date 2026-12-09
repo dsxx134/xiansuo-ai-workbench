@@ -11,13 +11,16 @@ export type MemorySource = (typeof MEMORY_SOURCES)[number];
 
 export const memoryEvidenceSchema = z.object({
   date: z.string().max(30).default(''),
-  sourceType: z.enum(['result_edit', 'decision_note', 'ledger_file', 'pasted_pair']).default('result_edit'),
+  sourceType: z.enum(['result_edit', 'decision_note', 'ledger_file', 'pasted_pair', 'positive_exemplar']).default('result_edit'),
+  signal: z.enum(['positive', 'negative']).optional(),
+  exemplarRef: z.string().max(160).optional(),
   title: z.string().max(160).default(''),
   before: z.string().max(800).default(''),
   after: z.string().max(800).default(''),
   snippet: z.string().max(800).default(''),
 });
 export type MemoryEvidenceItem = z.infer<typeof memoryEvidenceSchema>;
+export type FeedbackSignal = 'positive' | 'negative';
 
 // 机主自己贴进来的「原稿 / 修改稿」：每次最多几组、每段最多多少字。
 export const PAIR_LIMIT = 5;
@@ -220,15 +223,68 @@ export function collectPreferenceEvidence(input: {
   };
 }
 
+export function memorySignal(evidence: unknown): FeedbackSignal {
+  const items = parseEvidence(evidence);
+  return items.some((e) => e.signal === 'positive' || e.sourceType === 'positive_exemplar') ? 'positive' : 'negative';
+}
+
+export function memoryExemplar(evidence: unknown): { ref: string; snippet: string; title: string } | null {
+  const items = parseEvidence(evidence);
+  const hit = items.find((e) => (e.signal === 'positive' || e.sourceType === 'positive_exemplar') && (e.snippet.trim() || e.exemplarRef?.trim()));
+  if (!hit) return null;
+  return {
+    ref: (hit.exemplarRef ?? '').trim(),
+    snippet: hit.snippet.trim(),
+    title: hit.title.trim(),
+  };
+}
+
+export function buildPositiveEvidence(input: {
+  exemplarRef?: string | undefined;
+  exemplarSnippet?: string | undefined;
+  title?: string | undefined;
+  date?: string | undefined;
+}): MemoryEvidenceItem[] {
+  const date = (input.date || new Date().toISOString()).slice(0, 10);
+  const snippet = (input.exemplarSnippet ?? '').trim().slice(0, 800);
+  const ref = (input.exemplarRef ?? '').trim().slice(0, 160);
+  const title = (input.title ?? '标杆样张').trim().slice(0, 160);
+  return [
+    {
+      date,
+      sourceType: 'positive_exemplar',
+      signal: 'positive',
+      ...(ref ? { exemplarRef: ref } : {}),
+      title,
+      before: '',
+      after: '',
+      snippet,
+    },
+  ];
+}
+
 // 只有老板确认并启用的偏好才会进入 AI 执行上下文；待确认建议和已忽略项绝不生效。
+// 正向保留规则与避坑纠偏规则成对注入，并最多附带 3 条有样张片段的标杆参考，控制上下文不膨胀。
 export function activeMemoriesForRun(
-  memories: Pick<MemoryRecord, 'playbook_id' | 'category' | 'rule' | 'status' | 'enabled'>[],
+  memories: (Pick<MemoryRecord, 'playbook_id' | 'category' | 'rule' | 'status' | 'enabled'> & { evidence?: unknown })[],
   playbookId: string | null,
-): { 类别: string; 偏好要求: string; 适用范围: string }[] {
+): { 类别: string; 信号: '正向保留' | '避坑纠偏'; 偏好要求: string; 适用范围: string; 标杆样张?: string }[] {
+  let exemplarBudget = 3;
   return memories
     .filter((m) => m.enabled && (m.status === 'confirmed' || m.status === 'adopted') && (m.playbook_id === null || (playbookId !== null && m.playbook_id === playbookId)))
     .slice(0, 20)
-    .map((m) => ({ 类别: m.category, 偏好要求: m.rule, 适用范围: m.playbook_id ? '当前 SOP 专属' : '通用偏好' }));
+    .map((m) => {
+      const sig = memorySignal(m.evidence);
+      const ex = sig === 'positive' ? memoryExemplar(m.evidence) : null;
+      const snippet = ex?.snippet && exemplarBudget > 0 ? (exemplarBudget -= 1, ex.snippet) : '';
+      return {
+        类别: m.category,
+        信号: sig === 'positive' ? ('正向保留' as const) : ('避坑纠偏' as const),
+        偏好要求: m.rule,
+        适用范围: m.playbook_id ? '当前 SOP 专属' : '通用偏好',
+        ...(snippet ? { 标杆样张: snippet } : {}),
+      };
+    });
 }
 
 // 将一条已确认的偏好写入目标 SOP 步骤的固定要求中（幂等去重，不覆盖原步骤内容）。

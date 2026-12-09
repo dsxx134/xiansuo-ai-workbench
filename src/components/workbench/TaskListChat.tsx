@@ -1,4 +1,4 @@
-import { ChatPanel, SopProposalCard, useBoardChat, type StackCard } from './ChatPanel';
+import { ChatPanel, SopProposalCard, SystemSopBanner, useBoardChat, type StackCard } from './ChatPanel';
 import { useWorkbench } from '@/lib/workbench-store';
 
 const STARTERS = ['把没归类的事归到合适的项目', '现在先处理哪一件', '新建一件事：', '帮我起草一套 SOP'];
@@ -32,6 +32,7 @@ export function TaskListChat({ onClose, onOpen }: { onClose?: () => void; onOpen
       label="和 AI 说任务"
       placeholder="想怎么归类、要新建或清理哪些事，或起草 SOP…"
       testId="tasks-chat"
+      topBanner={<SystemSopBanner surface="tasks" />}
       onClose={onClose}
       empty="可以让它把任务归到项目、调优先级和长短期，也可以说要新建或删掉哪几件事，或起草一套新 SOP。它只列方案：归类点「就这么定」才生效，新建和删除在左边逐项点。"
       messages={c.messages}

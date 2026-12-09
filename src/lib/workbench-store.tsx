@@ -12,12 +12,13 @@ import { aiStream, isAbortError } from './ai-stream';
 import { isAuthError } from './preview-session';
 import type { ImportedMaterial } from './csv';
 import { applyAction, initialTask, needsUnderstanding, pendingWork, restoreTask, resultsFor, upgradeState, type ImageRef, type TaskState, type UserAction } from './workbench-engine';
-import { isDeviceExecutor } from './device-bridge';
+import { isDeviceExecutor, isPrimaryDeviceEngine, type PrimaryEngineConfig } from './device-bridge';
+import { dispatchChatTurnFn } from './bridge.functions';
 import { addKnowledgeFolder, adoptMemoryToSop, adoptSop, changeTaskLayout, clearChat, createKnowledgeFile, createTask, deleteCategory, deleteMaterial, deleteMaterials, deleteMemory, deletePlaybook, deleteResult, deleteTasks, emptyTrash, wipeMyData, getWorkspace, getWorkspaceWatermark, importMaterials, mutateTask, purgeMaterials, restoreMaterials, saveMaterial, saveMemory, saveResult, saveSettings, saveViewPrefs, settleMemory, suggestKnowledgePlacement } from './workbench.functions';
 import { createWorkspaceBroadcaster, isConflictError } from './workspace-sync';
 import { applyChanges, stageOf, turnOf, type Layout, type LayoutChange, type TaskViewPref, type WorkflowStatus } from './task-tree';
 import { type SkillViewPref, type SopViewPref } from './board-filters';
-import { viewPrefsSchema, type ViewPrefs } from './settings-shape';
+import { kbShape, viewPrefsSchema, type ViewPrefs } from './settings-shape';
 import { findKnowledgeDuplicates } from './knowledge-dedupe.functions';
 import { askDuplicates } from './duplicate-ask';
 import type { WorkflowStep } from './workbench-engine';
@@ -33,12 +34,17 @@ type Workspace = Awaited<ReturnType<typeof getWorkspace>>;
 type TaskRecord = Tables<'workbench_tasks'>;
 export type Material = Workspace['materials'][number];
 export type MemoryItem = Workspace['memories'][number];
-export type SaveMemoryInput = { id?: string; playbookId?: string | null; playbookTitle?: string; stepId?: string; stepTitle?: string; category?: string; rule: string; rationale?: string; enabled?: boolean };
+export type SaveMemoryInput = {
+  id?: string; playbookId?: string | null; playbookTitle?: string; stepId?: string; stepTitle?: string;
+  category?: string; rule: string; rationale?: string; enabled?: boolean;
+  signal?: 'positive' | 'negative'; exemplarRef?: string; exemplarSnippet?: string;
+  taskId?: string | null; target?: 'preference' | 'sop' | 'knowledge' | 'skill'; status?: 'pending' | 'confirmed'; said?: string;
+};
 export type SettleMemoryInput = { id: string; status?: 'pending' | 'confirmed' | 'dismissed'; enabled?: boolean; rule?: string; category?: MemoryCategory };
 export type AdoptMemoryInput = { id: string; playbookId?: string; newSopTitle?: string; rule?: string; category?: MemoryCategory };
 export type MaterialDraft = { id?: string; kind: 'business' | 'client'; category: string; title: string; content: string; alias: string; real_name: string; expectedUpdatedAt?: string };
 export type TaskMetaEntry = { parentId?: string | null; startAt?: string | null; dueDate?: string | null; workflowStatus?: WorkflowStatus | null };
-export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[]; conflictMutedPairs: string[]; chatSessions: ChatSessionRecord[]; taskMeta: Record<string, TaskMetaEntry>; viewPrefs: ViewPrefs }
+export interface KbState { roots: string[]; folders: string[]; workspace: string; chat: { role: 'user' | 'ai'; text: string }[]; fixedAt: string | null; conflicts: Conflict[]; conflictMutedPairs: string[]; chatSessions: ChatSessionRecord[]; taskMeta: Record<string, TaskMetaEntry>; viewPrefs: ViewPrefs; systemDefaultSops: Partial<Record<'knowledge' | 'sop' | 'tasks', string | undefined>> }
 export interface ChatHandoff { target: 'sop' | 'knowledge' | 'tasks'; title: string; prompt: string; taskId?: string; playbookId?: string | null }
 export const materialName = (m: Material, demo: boolean) => (demo && m.kind === 'client' ? m.alias || '客户' : m.title);
 export const materialGroup = (m: Material) => (m.kind === 'client' ? '客户资料' : m.kind === 'business' ? `我的业务${m.category ? ` · ${m.category}` : ''}` : `知识库 · ${m.category || '未分类'}`);
@@ -72,6 +78,8 @@ interface Ctx {
   demoMode: boolean; setDemoMode: (on: boolean) => Promise<void>; mask: (text: string) => string;
   submit: (input: string, opts?: { playbookId?: string | null; sample?: boolean; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
   act: (action: UserAction, remarks?: RemarkInput[]) => Promise<boolean>;
+  primaryEngine: PrimaryEngineConfig;
+  runUnderstandNow: () => Promise<void>;
   runStepNow: () => Promise<void>;
   // 把确认页里的步骤定成你自己的 SOP；已有相近的一套时先返回它们，让你选并入还是新建。
   adoptSop: (o: { mode: 'new' | 'version' | 'original'; title?: string; targetId?: string; force?: boolean }) => Promise<{ ok: boolean; similar: { id: string; title: string }[] }>;
@@ -96,7 +104,7 @@ interface Ctx {
   refresh: () => Promise<void>; loadMore: () => Promise<void>;
   // 和 AI 的对话：统一右侧对话栏，按板块/任务分会话；支持打断和引用资料/图片；方案先放在这里，等你点头才生效。
   chat: ChatMessage[]; assistant: { busy: boolean; status: string; partial: string; pending: string };
-  ask: (surface: Surface, text: string, focus?: { taskId?: string | null; playbookId?: string | null; sessionId?: string | null; sessionTitle?: string; materialIds?: string[]; images?: ImageRef[] }) => Promise<string | null>;
+  ask: (surface: Surface, text: string, focus?: { taskId?: string | null; playbookId?: string | null; sessionId?: string | null; sessionTitle?: string; materialIds?: string[]; images?: ImageRef[]; forceBuiltin?: boolean }) => Promise<string | null>;
   stopAsk: () => void;
   resetChat: () => Promise<void>;
   layoutProposal: LayoutChange[] | null; setLayoutProposal: (p: LayoutChange[] | null) => void;
@@ -183,6 +191,7 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   const matSave = useServerFn(saveMaterial); const matDelete = useServerFn(deleteMaterial); const matImport = useServerFn(importMaterials);
   const imageExtract = useServerFn(extractKnowledgeImageFn);
   const memSave = useServerFn(saveMemory); const memSettle = useServerFn(settleMemory); const memAdopt = useServerFn(adoptMemoryToSop); const memDelete = useServerFn(deleteMemory);
+  const dispatchChatFn = useServerFn(dispatchChatTurnFn);
   const qc = useQueryClient();
   const mutation = useMutation({ mutationFn: cloudMutate }); const create = useMutation({ mutationFn: cloudCreate });
   const busy = mutation.isPending || create.isPending || ai.active;
@@ -302,6 +311,8 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
   };
   const actRef = useRef(act); actRef.current = act; const aiRef = useRef(runAi); aiRef.current = runAi;
 
+  const primaryEngine = kbShape.parse(workspace.settings?.kb ?? {}).bridge.primaryEngine;
+
   // 推进当前这件事：示例任务用内置内容；真实任务轮到 AI 时只调用一次，失败后停住等你决定。
   useEffect(() => {
     if (!inTask || !selected || busy) return;
@@ -312,18 +323,19 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     if (task.status === 'confirming') {
       if (!needsUnderstanding(task) || task.error || task.working) return;
       if (task.sample) return later({ type: 'sample' }, 700);
+      if (isPrimaryDeviceEngine(primaryEngine)) return;
       return once('/api/understand');
     }
     if (task.status !== 'running' || task.paused || task.working) return;
     const workStep = pendingWork(task);
     if (workStep) {
       if (task.sample) return later({ type: 'sample' }, 1200);
-      // 绑定了远程设备执行的步骤不自动跑内置 AI，交给任务页 RemoteStepCard 唤醒对应设备（或由机主手动切回内置 AI）。
-      if (isDeviceExecutor(workStep.executor)) return;
+      // 绑定了远程设备或主引擎切换为 Antigravity 接管时，不自动跑内置 AI，交给任务页卡片处理（支持手动改用内置 DeepSeek）。
+      if (isDeviceExecutor(workStep.executor) || isPrimaryDeviceEngine(primaryEngine)) return;
       return once('/api/run-step');
     }
     return later({ type: 'tick' }, 500);
-  }, [inTask, selected?.id, selected?.revision, busy, task.status, task.paused, task.working, task.error]);
+  }, [inTask, selected?.id, selected?.revision, busy, task.status, task.paused, task.working, task.error, primaryEngine.mode, primaryEngine.deviceId]);
 
   useEffect(() => {
     if (!userId || composer === (workspace.settings?.composer ?? '')) return;
@@ -376,6 +388,13 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
     pendingCount: workspace.tasks.filter((t) => turnOf(stageOf(stateOf(t))) === 'mine').length,
     hasMore: workspace.taskCount > workspace.tasks.length || workspace.resultCount > workspace.results.length,
     submit, act, refresh, returnTo, setReturnTo, chatHandoff, setChatHandoff,
+    primaryEngine,
+    runUnderstandNow: async () => {
+      const snap = live.current;
+      const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
+      if (!row || snap.busy) return;
+      await aiRef.current('/api/understand', row);
+    },
     runStepNow: async () => {
       const snap = live.current;
       const row = snap.workspace.tasks.find((t) => t.id === snap.currentId);
@@ -413,6 +432,37 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
       const hasAttach = (focus.materialIds?.length ?? 0) > 0 || (focus.images?.length ?? 0) > 0;
       if ((!message && !hasAttach) || assistant.busy) return null;
       if (!userId) { askLogin('登录后才能和 AI 对话'); return null; }
+      if (isPrimaryDeviceEngine(primaryEngine) && !focus.forceBuiltin) {
+        const pendingLabel = [message, focus.materialIds?.length ? `（引用了 ${focus.materialIds.length} 份资料）` : '', focus.images?.length ? `（附了 ${focus.images.length} 张图）` : ''].filter(Boolean).join(' ');
+        setAssistant({ busy: true, status: '正在转交 Antigravity…', partial: '', pending: pendingLabel });
+        try {
+          const res = await dispatchChatFn({
+            data: {
+              surface,
+              scope: surface,
+              message,
+              taskId: focus.taskId ?? null,
+              playbookId: focus.playbookId ?? null,
+              ...(focus.sessionId ? { sessionId: focus.sessionId } : {}),
+              ...(focus.sessionTitle ? { sessionTitle: focus.sessionTitle } : {}),
+              ...(focus.materialIds?.length ? { materialIds: focus.materialIds } : {}),
+              ...(focus.images?.length ? { images: focus.images } : {}),
+            },
+          });
+          setWorkspace((w) => ({
+            ...w,
+            chat: [...w.chat, { ...res.userMessage, suggestions: plain([]) } as ChatMessage].slice(-200),
+            ...(res.chatSessions && w.settings ? { settings: { ...w.settings, kb: plain({ ...((w.settings.kb ?? {}) as Record<string, unknown>), chatSessions: res.chatSessions }) } } : {}),
+          }));
+          await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+          return res.sessionId;
+        } catch (e) {
+          if (!isAuthError(e)) toast.error(e instanceof Error ? e.message : '转交 Antigravity 失败');
+          return null;
+        } finally {
+          setAssistant({ busy: false, status: '', partial: '', pending: '' });
+        }
+      }
       const ctrl = new AbortController();
       assistantAbort.current = ctrl;
       const pendingLabel = [message, focus.materialIds?.length ? `（引用了 ${focus.materialIds.length} 份资料）` : '', focus.images?.length ? `（附了 ${focus.images.length} 张图）` : ''].filter(Boolean).join(' ');
@@ -555,12 +605,14 @@ function WorkbenchState({ children, initial, userId }: { children: ReactNode; in
         chatSessions: [] as ChatSessionRecord[],
         taskMeta: {} as Record<string, TaskMetaEntry>,
         viewPrefs: (userId ? {} : guestViewPrefs) as ViewPrefs,
+        systemDefaultSops: {} as KbState['systemDefaultSops'],
         ...((workspace.settings?.kb ?? {}) as Partial<KbState>),
       };
       return {
         ...k,
         roots: k.roots.length ? k.roots : k.workspace ? [k.workspace] : [],
         viewPrefs: userId ? (k.viewPrefs ?? {}) : guestViewPrefs,
+        systemDefaultSops: k.systemDefaultSops ?? {},
       };
     })(),
     // 直接上传文件或图片：文档在浏览器端抽出纯文字、图片走双轨识图，只保存文字入知识库。

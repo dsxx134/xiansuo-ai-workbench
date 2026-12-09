@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activeMemoriesForRun, collectPreferenceEvidence, mergePreferenceIntoSteps } from '@/lib/memory-preferences';
+import { activeMemoriesForRun, buildPositiveEvidence, collectPreferenceEvidence, memoryExemplar, memorySignal, mergePreferenceIntoSteps } from '@/lib/memory-preferences';
 import { initialTask, type WorkflowStep } from '@/lib/workbench-engine';
 
 const NOW = new Date('2026-12-07T04:00:00.000Z');
@@ -65,5 +65,31 @@ describe('记忆与偏好库核心规则', () => {
 
     const second = mergePreferenceIntoSteps(first.steps, 's2', '去 AI 味与终审', '开头不用反问句！');
     expect(second.changed).toBe(false);
+  });
+
+  it('正向保留规则与标杆样张注入受 pending 门禁保护且最多带 3 条样张片段', () => {
+    const ev1 = buildPositiveEvidence({ exemplarRef: 'task:1', exemplarSnippet: '样张片段一：先讲真痛点再讲做法', title: '朋友圈首条', date: '2026-12-08' });
+    const ev2 = buildPositiveEvidence({ exemplarRef: 'task:2', exemplarSnippet: '样张片段二：短句拆行像聊天', title: '周三生活圈' });
+    const ev3 = buildPositiveEvidence({ exemplarRef: 'task:3', exemplarSnippet: '样张片段三：收尾给具体小动作', title: '产品圈' });
+    const ev4 = buildPositiveEvidence({ exemplarRef: 'task:4', exemplarSnippet: '样张片段四：超额条数只留规则不塞正文', title: '成交圈' });
+
+    expect(memorySignal(ev1)).toBe('positive');
+    expect(memoryExemplar(ev1)?.snippet).toContain('样张片段一');
+    expect(memorySignal([])).toBe('negative');
+
+    const active = activeMemoriesForRun([
+      { playbook_id: null, category: '表达语气', rule: '待审核的正向样张不得进入', status: 'pending', enabled: true, evidence: ev1 },
+      { playbook_id: null, category: '表达语气', rule: '正向一', status: 'confirmed', enabled: true, evidence: ev1 },
+      { playbook_id: 'pb-1', category: '结构节奏', rule: '正向二', status: 'adopted', enabled: true, evidence: ev2 },
+      { playbook_id: null, category: '表达语气', rule: '正向三', status: 'confirmed', enabled: true, evidence: ev3 },
+      { playbook_id: null, category: '表达语气', rule: '正向四', status: 'confirmed', enabled: true, evidence: ev4 },
+      { playbook_id: null, category: '禁词避坑', rule: '避坑一：禁用赋能闭环', status: 'confirmed', enabled: true, evidence: [] },
+    ], 'pb-1');
+
+    expect(active.map((x) => x.偏好要求)).toEqual(['正向一', '正向二', '正向三', '正向四', '避坑一：禁用赋能闭环']);
+    expect(active[0]?.信号).toBe('正向保留');
+    expect(active[4]?.信号).toBe('避坑纠偏');
+    expect(active.filter((x) => x.标杆样张)).toHaveLength(3);
+    expect(active[3]?.标杆样张).toBeUndefined();
   });
 });

@@ -1,7 +1,7 @@
 // 任务的“每种状态 × 每种操作”全量枚举：每一格写明允许（ok）、原样不动（same）还是拒绝（no），
 // 并对所有格子检查不变量。新增状态或操作时，这张表必须跟着补，否则测试会失败。
 import { describe, expect, it } from 'vitest';
-import { applyAction, initialTask, systemActionSchema, upgradeState, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
+import { applyAction, initialTask, resolveAskChecks, systemActionSchema, upgradeState, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
 
 const SOP = '11111111-1111-4111-8111-111111111111';
 const M = '22222222-2222-4222-8222-222222222222';
@@ -53,6 +53,7 @@ const ACTIONS: Record<string, (s: TaskState) => TaskAction> = {
   materials: () => ({ type: 'materials', ids: [M] }),
   step: (s) => ({ type: 'step', stepId: current(s), patch: { detail: '再改' } }),
   stepMaterials: (s) => ({ type: 'stepMaterials', stepId: current(s), ids: [M] }),
+  askMode: (s) => ({ type: 'askMode', stepId: s.steps.find((x) => x.kind === 'work' && !!x.ask.trim())?.id ?? current(s), skip: true }),
   reunderstand: () => ({ type: 'reunderstand' }),
   attach: () => ({ type: 'attach', ids: [M], note: '补充说明' }),
   supplement: () => ({ type: 'supplement', value: '补充一句' }),
@@ -87,10 +88,10 @@ function cell(s: TaskState, name: string): { kind: Cell; next: TaskState } {
 const ALLOWED: Record<string, string> = {
   fresh: 'answer materials reunderstand supplement tick= claim understood',
   understanding: 'answer materials reunderstand supplement tick= understood fail',
-  ready: 'answer understanding materials step stepMaterials reunderstand supplement start tick= sop',
-  asked: 'answer understanding materials step stepMaterials reunderstand supplement tick= sop',
-  noSop: 'answer understanding materials step stepMaterials reunderstand supplement tick= sop',
-  dirty: 'answer understanding materials step stepMaterials reunderstand supplement tick= sop',
+  ready: 'answer understanding materials step stepMaterials askMode reunderstand supplement start tick= sop',
+  asked: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
+  noSop: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
+  dirty: 'answer understanding materials step stepMaterials askMode reunderstand supplement tick= sop',
   doingA: 'attach tick= pause resume claim',
   workingA: 'attach tick= pause resume output fail',
   pausedA: 'attach tick= pause resume',
@@ -293,5 +294,69 @@ describe('对齐理解一次问几个问题', () => {
     const plainStart = run(askFirst, { type: 'start' }, { type: 'tick' });
     expect(plainStart.status).toBe('waiting');
     expect(plainStart.decisions.find((d) => d.id === 'input-f1')?.resolved).toBeUndefined();
+  });
+});
+
+describe('步骤开始前 ask 智能去重关卡', () => {
+  it('resolveAskChecks 与 satisfiedAsks：已给齐直接跳过，缺小点增量追问，冷启动和高风险绝不跳过，人可随时切回', () => {
+    const steps: WorkflowStep[] = [
+      step('s1', { title: '定选题方向', ask: '今天发几条？把今天的真实素材贴上来' }),
+      step('s2', { title: '发布上线', kind: 'publish', ask: '准备好了吗' }),
+    ];
+    const resolvedSkip = resolveAskChecks(steps, [
+      { step_title: '定选题方向', status: 'satisfied', basis: '第 0 步已提供今日 3 条实发与 2 条补写方向' },
+      { step_title: '发布上线', status: 'satisfied', basis: '尝试跳过高风险步骤' },
+    ]);
+    expect(resolvedSkip).toEqual({
+      s1: { mode: 'skip', basis: '第 0 步已提供今日 3 条实发与 2 条补写方向' },
+    });
+
+    // satisfied 直接跳过 input-s1 并进入执行态
+    const skippedReady = run(fresh, understood({ steps, satisfiedAsks: resolvedSkip }));
+    const skippedRun = run(skippedReady, { type: 'start' }, { type: 'tick' });
+    expect(skippedRun.status).toBe('running');
+    expect(skippedRun.steps[0]?.status).toBe('doing');
+    expect(skippedRun.decisions.some((d) => d.id === 'input-s1')).toBe(false);
+    // 发布类高风险步骤永远停下来等本人确认
+    const pubTick = run(
+      skippedRun,
+      { type: 'claim', target: 's1' },
+      output('s1'),
+      { type: 'tick' },
+      { type: 'tick' },
+    );
+    expect(pubTick.status).toBe('waiting');
+    expect(pubTick.decisions.some((d) => d.id === 'confirm-s2')).toBe(true);
+
+    // 机主点击「改为执行前停下等我补充」后恢复停顿提问
+    const restored = run(skippedReady, { type: 'askMode', stepId: 's1', skip: false }, { type: 'start' }, { type: 'tick' });
+    expect(restored.status).toBe('waiting');
+    expect(restored.decisions.find((d) => d.id === 'input-s1')?.resolved).toBeUndefined();
+
+    // partial 仅追问增量缺失项
+    const resolvedPartial = resolveAskChecks(steps, [
+      { step_title: '定选题方向', status: 'partial', basis: '已给出今日条数与海报', missing: '请补充今天学员的反馈原话' },
+    ]);
+    const partialRun = run(fresh, understood({ steps, satisfiedAsks: resolvedPartial }), { type: 'start' }, { type: 'tick' });
+    expect(partialRun.status).toBe('waiting');
+    const dec = partialRun.decisions.find((d) => d.id === 'input-s1');
+    expect(dec?.context).toContain('已收到：已给出今日条数与海报');
+    expect(dec?.context).toContain('还差这一点补充：请补充今天学员的反馈原话');
+
+    // 前置 steps 有 held 未问问题（carriedQuestions）时即使 skip 也必须停下来一起问
+    const withHeld = run(
+      fresh,
+      understood({
+        steps: [step('h', { title: '前置' }), step('s1', { title: '定选题方向', ask: '今天发几条' })],
+        satisfiedAsks: resolvedSkip,
+      }),
+      { type: 'start' },
+      { type: 'tick' },
+      { type: 'claim', target: 'h' },
+      gap('h'),
+      { type: 'tick' },
+    );
+    expect(withHeld.status).toBe('waiting');
+    expect(withHeld.decisions.find((d) => d.id === 'input-s1')).toBeDefined();
   });
 });

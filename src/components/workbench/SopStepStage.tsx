@@ -3,7 +3,8 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { OUTPUT_KINDS, stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
+import { OUTPUT_KINDS, stepSchema, type StepToolBinding, type WorkflowStep } from "@/lib/workbench-engine";
+import { STEP_TOOL_CATALOG } from "@/lib/connectors/connector";
 import { CategoryPicker } from "./CategoryPicker";
 import { useLocalSkills } from "./LocalSkillsCard";
 import { useSavedSkills } from "./SkillsBoard";
@@ -30,6 +31,9 @@ interface Props {
 
 export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch, onMove, onRemove, onSelect }: Props) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const [toolChoice, setToolChoice] = useState(`${STEP_TOOL_CATALOG[0]?.connectorId ?? "dedao"}:${STEP_TOOL_CATALOG[0]?.actionId ?? "sprout_archive"}`);
+  const [toolTiming, setToolTiming] = useState<"before_step" | "on_demand">("before_step");
+  const [toolHint, setToolHint] = useState("");
   const risky = RISKY.includes(step.kind);
   const { data: skillData } = useLocalSkills();
   const { data: savedSkills } = useSavedSkills();
@@ -205,6 +209,82 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                   )}
                 </div>
               )}
+              {!risky && (
+                <div className="space-y-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground" data-testid="sop-step-tools">
+                  <span className="block font-medium text-foreground">产前外部工具（只读检索）</span>
+                  {(step.tools ?? []).length > 0 && (
+                    <ul className="space-y-1">
+                      {(step.tools ?? []).map((tb, ti) => {
+                        const meta = STEP_TOOL_CATALOG.find((c) => c.connectorId === tb.connectorId && c.actionId === tb.actionId);
+                        return (
+                          <li key={`${tb.connectorId}:${tb.actionId}:${ti}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-card px-2 py-1 text-foreground">
+                            <span className="min-w-0 flex-1 truncate">
+                              {meta?.title ?? `${tb.connectorId}:${tb.actionId}`}
+                              <span className="ml-1.5 text-[11px] text-muted-foreground">
+                                · {tb.timing === "on_demand" ? "外部 Agent 按需调用" : "步骤前自动读取"}
+                                {tb.inputHint ? ` · ${tb.inputHint}` : ""}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onPatch(step.id, { tools: (step.tools ?? []).filter((_, j) => j !== ti) })}
+                              className="text-[11px] text-muted-foreground hover:text-destructive"
+                            >
+                              移除
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                  {(step.tools ?? []).length < 6 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <select
+                        aria-label={`第 ${idx + 1} 步添加外部工具`}
+                        value={toolChoice}
+                        onChange={(e) => setToolChoice(e.target.value)}
+                        className="h-8 max-w-56 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                      >
+                        {STEP_TOOL_CATALOG.map((o) => (
+                          <option key={`${o.connectorId}:${o.actionId}`} value={`${o.connectorId}:${o.actionId}`}>{o.title}</option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label={`第 ${idx + 1} 步工具触发时机`}
+                        value={toolTiming}
+                        onChange={(e) => setToolTiming(e.target.value === "on_demand" ? "on_demand" : "before_step")}
+                        className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                      >
+                        <option value="before_step">步骤前自动读取</option>
+                        <option value="on_demand">外部 Agent 按需调用</option>
+                      </select>
+                      <Input
+                        aria-label={`第 ${idx + 1} 步工具检索意图`}
+                        value={toolHint}
+                        maxLength={300}
+                        onChange={(e) => setToolHint(e.target.value)}
+                        placeholder="检索关键词或意图提示（可选）"
+                        className="h-8 min-w-40 flex-1 bg-card text-xs text-foreground"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 px-2.5 text-xs"
+                        onClick={() => {
+                          const [connectorId, actionId] = toolChoice.split(":");
+                          if (!connectorId || !actionId) return;
+                          const nextTool: StepToolBinding = { connectorId, actionId, timing: toolTiming, inputHint: toolHint.trim() };
+                          onPatch(step.id, { tools: [...(step.tools ?? []), nextTool].slice(0, 6) });
+                          setToolHint("");
+                        }}
+                      >
+                        添加工具
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl bg-muted/55 p-3 space-y-2.5">
@@ -280,6 +360,9 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                     {risky ? "人工拍板门控" : execIsDevice ? `远程执行：${executorLabel(step.executor)}` : "工作台内置 AI"}
                   </span>
                   {step.skill && <span className="rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">已绑 Skill：{skillLabel}</span>}
+                  {!risky && (step.tools ?? []).length > 0 && (
+                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">已绑工具 {(step.tools ?? []).length} 项</span>
+                  )}
                 </div>
                 {!risky && (
                   <select

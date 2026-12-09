@@ -237,7 +237,7 @@ export function TaskGantt<T extends GanttTask>({
           <div className="flex border-b border-border bg-muted/40 text-[11px] font-medium text-muted-foreground">
             <div
               style={leftStyle}
-              className="sticky left-0 z-10 flex shrink-0 items-center justify-between border-r border-border bg-muted/95 px-2.5 py-2 backdrop-blur-xs sm:px-3"
+              className="sticky left-0 z-30 flex shrink-0 items-center justify-between border-r border-border bg-muted px-2.5 py-2 sm:px-3"
             >
               <span>任务（{allTasks.length}）</span>
               <span className="hidden font-normal sm:inline">状态 · 时间</span>
@@ -249,10 +249,10 @@ export function TaskGantt<T extends GanttTask>({
                 data-testid="gantt-left-resizer"
                 onPointerDown={startLeftResize}
                 onDoubleClick={() => updateWidths(() => ({ leftWidth: GANTT_WIDTH_BOUNDS.leftDefault }))}
-                className={`absolute bottom-0 right-0 top-0 z-20 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
+                className={`absolute bottom-0 right-0 top-0 z-40 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
               />
             </div>
-            <div className="grid shrink-0" style={timelineStyle}>
+            <div className="relative z-0 grid shrink-0 overflow-hidden" style={timelineStyle}>
               {win.cols.map((col, idx) => {
                 const isNowHour = scale === 'hour' && col.isToday && col.key.endsWith(`-${currentHour}`);
                 const activeCol = scale === 'day' ? col.isToday : isNowHour;
@@ -286,7 +286,7 @@ export function TaskGantt<T extends GanttTask>({
                 <div className="flex border-b border-border/70 bg-muted/30">
                   <div
                     style={leftStyle}
-                    className="sticky left-0 z-10 shrink-0 border-r border-border bg-muted/90 px-3 py-1.5 text-xs font-medium text-muted-foreground"
+                    className="sticky left-0 z-20 shrink-0 border-r border-border bg-muted px-3 py-1.5 text-xs font-medium text-muted-foreground"
                   >
                     <span className="block truncate">{g.path.join(' · ')} <span className="ml-1 font-normal">({rows.length})</span></span>
                     <div
@@ -297,7 +297,7 @@ export function TaskGantt<T extends GanttTask>({
                       data-testid="gantt-group-resizer"
                       onPointerDown={startLeftResize}
                       onDoubleClick={() => updateWidths(() => ({ leftWidth: GANTT_WIDTH_BOUNDS.leftDefault }))}
-                      className={`absolute bottom-0 right-0 top-0 z-20 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
+                      className={`absolute bottom-0 right-0 top-0 z-30 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
                     />
                   </div>
                   <div style={{ width: `${timelineWidth}px`, minWidth: `${timelineWidth}px` }} className="shrink-0" />
@@ -330,7 +330,7 @@ export function TaskGantt<T extends GanttTask>({
                   return (
                     <div key={t.id} data-testid="gantt-row" className="flex min-h-11 items-stretch border-t border-border/50 first:border-t-0 hover:bg-muted/25">
                       <div
-                        className="sticky left-0 z-10 flex shrink-0 items-center gap-1.5 border-r border-border bg-card px-2.5 py-1.5"
+                        className="sticky left-0 z-20 flex shrink-0 items-center gap-1.5 border-r border-border bg-card px-2.5 py-1.5"
                         style={{ ...leftStyle, ...(depth > 1 ? { paddingLeft: `${10 + (depth - 1) * 14}px` } : {}) }}
                       >
                         {renderPicker?.(t)}
@@ -361,11 +361,11 @@ export function TaskGantt<T extends GanttTask>({
                           aria-hidden
                           onPointerDown={startLeftResize}
                           onDoubleClick={() => updateWidths(() => ({ leftWidth: GANTT_WIDTH_BOUNDS.leftDefault }))}
-                          className={`absolute bottom-0 right-0 top-0 z-20 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
+                          className={`absolute bottom-0 right-0 top-0 z-30 w-2 translate-x-1/2 cursor-col-resize transition-colors ${dragging === 'left' ? 'bg-primary/60' : 'hover:bg-primary/40'}`}
                         />
                       </div>
 
-                      <div className="relative flex shrink-0 items-center" style={{ width: `${timelineWidth}px`, minWidth: `${timelineWidth}px` }}>
+                      <div className="relative z-0 flex shrink-0 items-center overflow-hidden" style={{ width: `${timelineWidth}px`, minWidth: `${timelineWidth}px` }}>
                         <div className="pointer-events-none absolute inset-0 grid" style={timelineStyle}>
                           {win.cols.map((col) => (
                             <div key={col.key} className={`border-l border-border/40 first:border-l-0 ${col.isToday && scale === 'day' ? 'bg-primary-soft/20' : ''}`} />

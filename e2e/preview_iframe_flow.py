@@ -141,7 +141,7 @@ async def main():
                 with zipfile.ZipFile(zip_path, "w") as zf:
                     zf.writestr("压缩夹/README.md", "# 压缩包同名 README\n\n不应触发唯一键冲突")
                     zf.writestr("压缩夹/笔记.txt", "压缩包里的纯文字内容")
-                await f.get_by_role("link", name="设置").click()
+                await f.get_by_role("button", name="本地文件夹").click()
                 await f.locator('input[aria-label="选择工作区文件夹"]').set_input_files(str(folder_dir))
                 roots_list = f.get_by_role("list", name="已连接的文件夹")
                 await expect(roots_list).to_contain_text("wx-folder", timeout=20000)
@@ -151,7 +151,8 @@ async def main():
                 await expect(f.get_by_text("已连接 2 个")).to_be_visible(timeout=10000)
 
                 # 知识库从零新建文件夹 + 新建文件并让 AI 建议归档位置 + 移入回收站/恢复/彻底删除
-                await f.get_by_role("link", name="知识库").click()
+                await f.get_by_role("button", name="本地文件夹（2）").click()
+                await f.get_by_role("tab", name="资料与目录").click()
                 await f.get_by_role("button", name="新建文件夹", exact=True).click()
                 await f.get_by_label("新文件夹路径").fill("自建项目/一线素材")
                 await f.get_by_role("button", name="创建文件夹").click()
@@ -262,7 +263,7 @@ async def main():
                 shutil.rmtree(p2_dir, ignore_errors=True)
                 p2_dir.mkdir(parents=True, exist_ok=True)
                 (p2_dir / "客户清单.md").write_text("# 账号二文件夹\n\n仅账号二可见", encoding="utf-8")
-                await p2.goto(BASE + "/settings", wait_until="networkidle")
+                await p2.goto(BASE + "/materials?panel=folders", wait_until="networkidle")
                 await p2.get_by_role("button", name="连接本地文件夹").click()
                 await expect(p2.get_by_role("button", name="改用普通方式选择文件夹")).to_be_visible(timeout=5000)
                 await p2.locator('input[aria-label="选择工作区文件夹"]').set_input_files(str(p2_dir))

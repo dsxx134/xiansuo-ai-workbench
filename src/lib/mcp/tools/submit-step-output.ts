@@ -25,6 +25,17 @@ export default defineTool({
       .describe('One card per deliverable object; each must have non-empty body.'),
     questions: z.array(z.string().max(500)).max(20).default([]).describe('Up to 3 critical missing-fact questions for the owner.'),
     agent_name: z.string().max(120).optional().describe('Optional external agent name recorded in step calls.'),
+    connector_calls: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(120),
+          ok: z.boolean().default(true),
+          chars: z.number().int().nonnegative().default(0),
+        }),
+      )
+      .max(6)
+      .default([])
+      .describe('Optional read-only connector/tool invocations performed for this step.'),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   handler: (input, ctx) =>
@@ -38,6 +49,7 @@ export default defineTool({
         items: input.items,
         questions: input.questions,
         ...(input.agent_name ? { agentName: input.agent_name } : {}),
+        ...(input.connector_calls.length ? { connectorCalls: input.connector_calls } : {}),
       }),
     ),
 });

@@ -12,6 +12,14 @@ export const MATERIAL_KINDS = ['business', 'client', 'knowledge'] as const;
 export const RISKY_DONE_LABEL: Record<(typeof RISKY_KINDS)[number], string> = { publish: '我已发完，继续下一步', contact: '我已联系，继续下一步', spend: '我已付款，继续下一步' };
 const isRisky = (kind: string) => (RISKY_KINDS as readonly string[]).includes(kind);
 
+export const stepToolBindingSchema = z.object({
+  connectorId: z.string().min(1).max(60),
+  actionId: z.string().min(1).max(60),
+  timing: z.enum(['before_step', 'on_demand']).default('before_step'),
+  inputHint: z.string().max(300).default(''),
+});
+export type StepToolBinding = z.infer<typeof stepToolBindingSchema>;
+
 export const stepSchema = z.object({
   id: z.string().min(1).max(80),
   title: z.string().min(1).max(120),
@@ -32,18 +40,24 @@ export const stepSchema = z.object({
   skill: skillRefSchema.nullable().optional(),
   // 跨设备执行器（指定哪台已接入设备的哪个 Agent 来做这一步）；危险步始终置空，旧版本按空读取。
   executor: stepExecutorSchema.nullable().optional(),
+  // 步骤级外部只读工具/连接器绑定（仅声明与产前只读预采集，绝不静默触发写入/发布/花钱）。
+  tools: z.array(stepToolBindingSchema).max(6).optional(),
 });
 export type WorkflowStep = z.infer<typeof stepSchema>;
 type RunStep = WorkflowStep & { status: 'todo' | 'doing' | 'done' };
 
 export function normalizeSteps(steps: WorkflowStep[]): WorkflowStep[] {
   if (!steps.length || steps.length > 20 || new Set(steps.map((s) => s.id)).size !== steps.length) throw new Error('SOP 需要 1–20 个不同的步骤');
-  return steps.map((s) => ({
-    ...s,
-    requiresConfirmation: s.requiresConfirmation || isRisky(s.kind),
-    pauseOnQuestion: !!s.pauseOnQuestion,
-    ...(isRisky(s.kind) ? { executor: null } : {}),
-  }));
+  return steps.map((s) => {
+    const clean: WorkflowStep = {
+      ...s,
+      requiresConfirmation: s.requiresConfirmation || isRisky(s.kind),
+      pauseOnQuestion: !!s.pauseOnQuestion,
+      ...(isRisky(s.kind) ? { executor: null } : {}),
+    };
+    if (isRisky(s.kind)) delete clean.tools;
+    return clean;
+  });
 }
 
 export const sampleSteps: WorkflowStep[] = INITIAL_STEPS.map((s, i) => ({
@@ -102,8 +116,17 @@ export interface TaskState {
   stepMaterials: Record<string, string[]>; edited: string[];
   // 重做某一步时先替它留着的配图（按第几条存）；新稿出来后挂回同一条上，并标成“等你确认还用不用”。
   keptImages?: Record<string, ImageRef[][]>;
+  // 开始前补充的智能去重结论：前面已给齐或只缺一小点时跳过或精简提问（人可随时切回）。
+  satisfiedAsks?: Record<string, AskCheck>;
 }
 export type SopSource = 'own' | 'reference' | 'new';
+
+export const askCheckSchema = z.object({
+  mode: z.enum(['skip', 'partial']),
+  basis: z.string().max(300),
+  missing: z.string().max(500).optional(),
+});
+export type AskCheck = z.infer<typeof askCheckSchema>;
 
 const emptyUnderstanding: Understanding = { ready: false, goal: '', materials: [], deliverables: [], plan: [], question: null, questionWhy: '', options: [], basis: '' };
 
@@ -126,7 +149,8 @@ export function upgradeState(raw: unknown): TaskState {
   const base = initialTask(typeof r.input === 'string' ? r.input : '');
   const u = (r.understanding ?? {}) as Partial<Understanding>;
   const steps = z.array(stepSchema.extend({ status: z.enum(['todo', 'doing', 'done']).default('todo') })).safeParse(r.steps ?? []);
-  return {
+  const parsedAsks = z.record(z.string().max(80), askCheckSchema).safeParse(r.satisfiedAsks);
+  const upgraded: TaskState = {
     ...base, ...r,
     understanding: { ...emptyUnderstanding, ...u, ready: legacy ? typeof u.goal === 'string' && u.goal !== '' : !!u.ready },
     steps: steps.success ? steps.data : [],
@@ -146,6 +170,9 @@ export function upgradeState(raw: unknown): TaskState {
     stepMaterials: z.record(z.string(), z.array(z.string())).catch({}).parse(r.stepMaterials ?? {}),
     edited: Array.isArray(r.edited) ? r.edited.filter((x): x is string => typeof x === 'string') : [],
   };
+  if (parsedAsks.success && Object.keys(parsedAsks.data).length) upgraded.satisfiedAsks = parsedAsks.data;
+  else delete upgraded.satisfiedAsks;
+  return upgraded;
 }
 
 export const MAX_MORE_QUESTIONS = 2; // 对齐理解时，除最关键的那个问题外最多再带几个
@@ -158,6 +185,7 @@ const understoodSchema = z.object({
   materialIds: z.array(z.string()).max(100),
   steps: z.array(stepSchema).max(20).optional(), playbookId: z.string().nullable().optional(), playbookVersion: z.number().int().optional(), playbookTitle: z.string().max(120).optional(),
   sopSource: z.enum(['own', 'reference', 'new']).optional(), sopWhy: z.string().max(500).optional(), sopDirty: z.boolean().optional(),
+  satisfiedAsks: z.record(z.string().max(80), askCheckSchema).optional(),
 });
 export type UnderstoodPayload = z.infer<typeof understoodSchema>;
 // settled：提问关卡的结论——第几个问题资料里已有答案、或机主以前答过；只用来在卡片上预填回答，不替机主作数。
@@ -171,9 +199,11 @@ export const userActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('understanding'), patch: z.object({ goal: z.string().max(5000).optional(), materials: z.array(z.string().max(500)).max(30).optional(), deliverables: z.array(z.string().max(500)).max(30).optional() }) }),
   z.object({ type: z.literal('materials'), ids: z.array(z.string().uuid()).max(100) }),
   // 确认页里微调某一步；改过之后要先存回 SOP 才能开始。
-  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), executor: stepExecutorSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
+  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), executor: stepExecutorSchema.nullable().optional(), tools: z.array(stepToolBindingSchema).max(6).optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
   // 给某一步专门选资料：只影响这件事，不改 SOP。
   z.object({ type: z.literal('stepMaterials'), stepId: z.string(), ids: z.array(z.string().uuid()).max(30) }),
+  // 切换某一步开始前是否跳过补充提问（人可随时改回仍停下问）。
+  z.object({ type: z.literal('askMode'), stepId: z.string(), skip: z.boolean() }),
   z.object({ type: z.literal('reunderstand') }),
   // 开始之后随时补充资料、图片或说明。
   z.object({ type: z.literal('attach'), ids: z.array(z.string().uuid()).max(100), note: z.string().max(2000).default(''), images: imagesOpt }),
@@ -219,10 +249,51 @@ export function pendingWork(s: TaskState): RunStep | null {
 // 重新打开时先停住等你点“继续”；步骤已经全部做完的不用停，只差收尾，不会再调用 AI。
 export function restoreTask(s: TaskState): TaskState { return s.status === 'running' && s.steps.some((x) => x.status !== 'done') ? { ...s, paused: true } : s; }
 
+export function resolveAskChecks(
+  steps: readonly Pick<WorkflowStep, 'id' | 'title' | 'kind' | 'ask'>[],
+  checks: readonly { step_title: string; status: 'satisfied' | 'partial' | 'missing'; basis?: string | undefined; missing?: string | undefined }[],
+): Record<string, AskCheck> {
+  const out: Record<string, AskCheck> = {};
+  const candidates = steps.filter((s) => !isRisky(s.kind) && !!s.ask.trim());
+  if (!candidates.length || !checks.length) return out;
+  const matchStep = (rawTitle: string) => {
+    const t = rawTitle.trim();
+    if (!t) return undefined;
+    const exact = candidates.find((s) => s.title.trim() === t);
+    if (exact) return exact;
+    const fuzzy = candidates.filter((s) => s.title.includes(t) || t.includes(s.title));
+    return fuzzy.length === 1 ? fuzzy[0] : undefined;
+  };
+  for (const c of checks) {
+    const step = matchStep(c.step_title);
+    if (!step) continue;
+    const basis = (c.basis ?? '').trim().slice(0, 300);
+    const missing = (c.missing ?? '').trim().slice(0, 500);
+    if (c.status === 'satisfied' && basis.length >= 2) {
+      out[step.id] = { mode: 'skip', basis };
+    } else if (c.status === 'partial' && basis.length >= 2 && missing.length >= 2) {
+      out[step.id] = { mode: 'partial', basis, missing };
+    }
+  }
+  return out;
+}
+
 function applyUnderstood(s: TaskState, p: UnderstoodPayload): TaskState {
   if (!needsUnderstanding(s)) throw new Error('理解已完成');
   const steps = s.steps.length ? s.steps : normalizeSteps(p.steps ?? []).map((x) => ({ ...x, status: 'todo' as const }));
-  return record({
+  const nextAsks: Record<string, AskCheck> = {};
+  if (p.satisfiedAsks) {
+    for (const st of steps) {
+      if (isRisky(st.kind) || !st.ask.trim()) continue;
+      const c = p.satisfiedAsks[st.id];
+      if (!c) continue;
+      const basis = c.basis.trim().slice(0, 300);
+      const missing = c.missing?.trim().slice(0, 500);
+      if (c.mode === 'skip' && basis) nextAsks[st.id] = { mode: 'skip', basis };
+      else if (c.mode === 'partial' && basis && missing) nextAsks[st.id] = { mode: 'partial', basis, missing };
+    }
+  }
+  const nextState: TaskState = {
     ...s, working: null, error: null, steps, materialIds: p.materialIds,
     playbookId: s.steps.length ? s.playbookId : p.playbookId ?? null,
     playbookVersion: s.steps.length ? s.playbookVersion : p.playbookVersion ?? 1,
@@ -230,7 +301,10 @@ function applyUnderstood(s: TaskState, p: UnderstoodPayload): TaskState {
     sopSource: s.steps.length ? s.sopSource : p.sopSource ?? (p.playbookId ? 'own' : p.playbookTitle ? 'reference' : 'new'),
     sopWhy: s.steps.length ? s.sopWhy : p.sopWhy ?? '', sopDirty: s.steps.length ? s.sopDirty : !!p.sopDirty,
     understanding: { ...(p.refs ? { refs: p.refs } : {}), ready: true, goal: p.goal, materials: p.materials, deliverables: p.deliverables, plan: steps.map((x) => x.title), question: s.answer ? null : p.question, questionWhy: p.questionWhy, options: p.options, basis: p.basis, ...(!s.answer && p.question && p.more?.length ? { more: p.more } : {}) },
-  }, 'AI 讲清了它的理解，等你确认');
+  };
+  if (Object.keys(nextAsks).length) nextState.satisfiedAsks = nextAsks;
+  else delete nextState.satisfiedAsks;
+  return record(nextState, 'AI 讲清了它的理解，等你确认');
 }
 
 // 前面几步先占位、还没问过你的问题，按步骤分组列出来。
@@ -300,10 +374,31 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       const patch = Object.fromEntries(Object.entries(action.patch).filter(([, v]) => v !== undefined));
       if (!Object.keys(patch).length) return source;
       Object.assign(step, patch);
-      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; }
+      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; delete step.tools; }
+      if (action.patch.ask !== undefined && s.satisfiedAsks?.[step.id]) {
+        const nextAsks = { ...s.satisfiedAsks };
+        delete nextAsks[step.id];
+        if (Object.keys(nextAsks).length) s.satisfiedAsks = nextAsks;
+        else delete s.satisfiedAsks;
+      }
       s.understanding.plan = s.steps.map((x) => x.title);
       s.sopDirty = true; s.edited = [...new Set([...s.edited, `step:${step.id}`])];
       return record(s, `你调整了步骤「${step.title}」`);
+    }
+    case 'askMode': {
+      if (s.status !== 'confirming' || s.working !== null || !s.understanding.ready) throw new Error('现在不能调整这一步的补充方式');
+      const step = s.steps.find((x) => x.id === action.stepId);
+      if (!step || isRisky(step.kind) || !step.ask.trim()) throw new Error('这一步不支持调整开始前补充开关');
+      const nextAsks = { ...(s.satisfiedAsks ?? {}) };
+      if (action.skip) {
+        nextAsks[step.id] = { mode: 'skip', basis: '你已确认前面给的信息够用了' };
+        s.satisfiedAsks = nextAsks;
+        return record(s, `「${step.title}」已设为开始后直接执行`);
+      }
+      delete nextAsks[step.id];
+      if (Object.keys(nextAsks).length) s.satisfiedAsks = nextAsks;
+      else delete s.satisfiedAsks;
+      return record(s, `「${step.title}」开始前改为停下来等你补充`);
     }
     case 'stepMaterials': {
       if (s.status !== 'confirming' || s.sample) throw new Error('开始后不能更换资料');
@@ -319,10 +414,17 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (!s.understanding.ready) throw new Error('AI 还没讲清理解，不能定 SOP');
       const steps = action.steps ? normalizeSteps(action.steps).map((x) => ({ ...x, status: 'todo' as const })) : s.steps;
       const keep = new Set(steps.map((x) => x.id));
-      return record({ ...s, steps, playbookId: action.playbookId, playbookVersion: action.version, playbookTitle: action.title, sopSource: 'own', sopDirty: false,
+      const keptAsks = Object.fromEntries(Object.entries(s.satisfiedAsks ?? {}).filter(([k]) => {
+        const st = steps.find((x) => x.id === k);
+        return keep.has(k) && !!st && !isRisky(st.kind) && !!st.ask.trim();
+      }));
+      const nextSopState: TaskState = { ...s, steps, playbookId: action.playbookId, playbookVersion: action.version, playbookTitle: action.title, sopSource: 'own', sopDirty: false,
         stepMaterials: Object.fromEntries(Object.entries(s.stepMaterials).filter(([k]) => keep.has(k))),
         edited: action.steps ? s.edited.filter((x) => !x.startsWith('step:')) : s.edited,
-        understanding: { ...s.understanding, plan: steps.map((x) => x.title) } }, `步骤已定为你的 SOP「${action.title}」第 ${action.version} 版`);
+        understanding: { ...s.understanding, plan: steps.map((x) => x.title) } };
+      if (Object.keys(keptAsks).length) nextSopState.satisfiedAsks = keptAsks;
+      else delete nextSopState.satisfiedAsks;
+      return record(nextSopState, `步骤已定为你的 SOP「${action.title}」第 ${action.version} 版`);
     }
     case 'attach': {
       if (s.status !== 'running' && s.status !== 'waiting') throw new Error('现在不能补充资料');
@@ -343,11 +445,16 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (!val && !added.length && !imgs.length) throw new Error('请先写下补充说明、引用资料或附上图片');
       if (s.materialIds.length + added.length > 100) throw new Error('一件事最多用 100 份资料');
       const extraLine = val || [added.length ? `补充了 ${added.length} 份资料` : '', imgs.length ? `附上了 ${imgs.length} 张图片` : ''].filter(Boolean).join('，');
-      return record({ ...s, materialIds: [...s.materialIds, ...added], images: imgs.length ? [...s.images, ...imgs].slice(-6) : s.images, answer: s.answer ? `${s.answer}\n${extraLine}` : extraLine, working: null, error: null, understanding: { ...s.understanding, ready: false } }, '你补充了说明，AI 重新理解');
+      const nextState: TaskState = { ...s, materialIds: [...s.materialIds, ...added], images: imgs.length ? [...s.images, ...imgs].slice(-6) : s.images, answer: s.answer ? `${s.answer}\n${extraLine}` : extraLine, working: null, error: null, understanding: { ...s.understanding, ready: false } };
+      delete nextState.satisfiedAsks;
+      return record(nextState, '你补充了说明，AI 重新理解');
     }
-    case 'reunderstand':
+    case 'reunderstand': {
       if (s.status !== 'confirming') throw new Error('理解已确认');
-      return record({ ...s, working: null, error: null, understanding: { ...s.understanding, ready: false } }, '你让 AI 重新理解');
+      const nextState: TaskState = { ...s, working: null, error: null, understanding: { ...s.understanding, ready: false } };
+      delete nextState.satisfiedAsks;
+      return record(nextState, '你让 AI 重新理解');
+    }
     case 'claim':
       if (s.working !== null) throw new Error('AI 已经在处理，请不要重复提交');
       if (action.target === 'understand' ? !needsUnderstanding(s) : pendingWork(s)?.id !== action.target) throw new Error('现在没有需要 AI 处理的内容');
@@ -529,9 +636,16 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (step.status === 'todo') {
         step.status = 'doing';
         if (step.ask.trim() && !isRisky(step.kind)) {
-          s.status = 'waiting';
+          const check = s.satisfiedAsks?.[step.id];
           const carried = carriedQuestions(s);
-          s.decisions.push({ id: `input-${step.id}`, kind: 'input', title: `开始「${step.title}」前，需要你补充`, context: [step.ask.trim(), carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'provided', label: '补充好了，开始做' }] });
+          if (check?.mode === 'skip' && !carried.text) {
+            return record(s, `开始「${step.title}」（前面已提供所需信息：${check.basis}）`);
+          }
+          const askBody = check?.mode === 'partial' && check.missing?.trim()
+            ? `已收到：${check.basis}\n\n还差这一点补充：${check.missing.trim()}`
+            : step.ask.trim();
+          s.status = 'waiting';
+          s.decisions.push({ id: `input-${step.id}`, kind: 'input', title: `开始「${step.title}」前，需要你补充`, context: [askBody, carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'provided', label: '补充好了，开始做' }] });
           markAsked(s);
           return record(s, `「${step.title}」开始前停下来，等你补充`);
         }

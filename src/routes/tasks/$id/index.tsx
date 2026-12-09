@@ -5,6 +5,7 @@ import { plainText } from "@/lib/doc-text";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { Activity, AlertCircle, ArrowLeft, BookOpen, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Laptop, LayoutGrid, Loader2, Pause, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,8 @@ import { ATTACHED_ONLY, answerKey, answerRemarks, composeAnswers, prefill, quest
 import type { RemarkInput } from "@/lib/remark-graph";
 import { draftId } from "@/lib/drafts";
 import { useDraft } from "@/hooks/use-draft";
+import { cancelBridgeJobFn, dispatchTaskReviseFn } from "@/lib/bridge.functions";
+import { activeJobForRevise, isPrimaryDeviceEngine } from "@/lib/device-bridge";
 import { changePlaybook } from "@/lib/workbench.functions";
 import { aiStream } from "@/lib/ai-stream";
 import { placeholders, type ImageRef, type OutputItem, type StepOutput } from "@/lib/workbench-engine";
@@ -439,6 +442,7 @@ function TaskPage() {
 function InputBox({ taskId, decisionId, stepId, asked }: { taskId: string; decisionId: string; stepId: string; asked: string }) {
   const wb = useWorkbench();
   const [d, setD, clear] = useDraft(draftId(taskId, decisionId), { note: "", materialIds: [] as string[], images: [] as ImageRef[] });
+  const empty = !d.note.trim() && !d.materialIds.length && !d.images.length;
   const go = async () => {
     const note = d.note.trim();
     const ok = await wb.act({
@@ -450,9 +454,10 @@ function InputBox({ taskId, decisionId, stepId, asked }: { taskId: string; decis
     if (ok) clear();
   };
   return (
-    <div className="mt-3">
+    <div className="mt-3 space-y-2">
+      <p className="text-xs text-muted-foreground">第 0 步说的话和已挂载资料已经带给 AI，不用重复粘贴；没新补充可直接点下面开始。</p>
       <SupplementComposer inline label="你的补充" placeholder="写下补充说明…" value={d.note} onChange={(note) => setD({ note })} materialIds={d.materialIds} onMaterialIds={(materialIds) => setD({ materialIds })} images={d.images} onImages={(images) => setD({ images })} disabled={wb.busy}
-        actions={<Button size="sm" disabled={wb.busy} onClick={() => void go()}>补充好了，开始做</Button>} />
+        actions={<Button size="sm" disabled={wb.busy} onClick={() => void go()}>{empty ? "信息已够，直接开始" : "补充好了，开始做"}</Button>} />
     </div>
   );
 }
@@ -564,7 +569,7 @@ function OutputCard({ output, stepTitle, kind, path, done, sample, narrow = fals
           {output.calls?.length ? (
             <details className="mt-2 text-xs text-muted-foreground" data-testid="external-calls">
               <summary className="cursor-pointer">外部调用记录 · {output.calls.length} 次</summary>
-              <ul className="mt-1 space-y-0.5">{output.calls.map((c, i) => <li key={i}>{c.kind === "agent" ? `外部 Agent「${c.name}」产出` : `读取 Skill「${c.name}」`} · {c.ok ? "成功" : "失败"} · {c.chars} 字 · {new Date(c.at).toLocaleString()}</li>)}</ul>
+              <ul className="mt-1 space-y-0.5">{output.calls.map((c, i) => <li key={i}>{c.kind === "agent" ? `外部 Agent「${c.name}」产出` : c.kind === "connector" ? `外部工具「${c.name}」` : `读取 Skill「${c.name}」`} · {c.ok ? "成功" : "失败"} · {c.chars} 字 · {new Date(c.at).toLocaleString()}</li>)}</ul>
             </details>
           ) : null}
         </div>
@@ -593,6 +598,26 @@ function OutputCard({ output, stepTitle, kind, path, done, sample, narrow = fals
 const ITEM_CHIPS = ["语气再口语一点", "缩短一半", "开头更抓人"];
 function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: OutputItem; index: number; stepId: string; canEdit: boolean; done: boolean; single: boolean; pics: boolean }) {
   const wb = useWorkbench();
+  const qc = useQueryClient();
+  const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine) && !wb.task.sample;
+  const { data: bridgeData } = useBridgeState(primaryTakeover);
+  const dispatchReviseFn = useServerFn(dispatchTaskReviseFn);
+  const cancelReviseFn = useServerFn(cancelBridgeJobFn);
+  const activeReviseJob = activeJobForRevise(bridgeData?.jobs ?? [], wb.currentId, stepId, index);
+  const prevReviseIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevReviseIdRef.current;
+    if (prev && !activeReviseJob) {
+      void wb.refresh().then(() => {
+        setMode("view");
+        setAsk("");
+        setRefIds([]);
+        setRefImages([]);
+      });
+    }
+    prevReviseIdRef.current = activeReviseJob?.id ?? null;
+  }, [activeReviseJob?.id]);
+
   const [mode, setMode] = useState<"view" | "edit" | "ai">("view");
   const [open, setOpen] = useState(single);
   const [d, setD] = useState({ title: item.title, body: item.body });
@@ -604,10 +629,32 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
   const [ai, setAi] = useState<{ busy: boolean; status: string; proposal: string | null }>({ busy: false, status: "", proposal: null });
   const long = item.body.length > 160 || item.body.split("\n").length > 4;
   const dot = done || item.ok ? "bg-success" : item.edited ? "bg-attention" : "bg-border";
-  const rewrite = async (said: string, mids = refIds, imgs = refImages) => {
+  const rewrite = async (said: string, mids = refIds, imgs = refImages, forceBuiltin = false) => {
     if ((!said.trim() && !mids.length && !imgs.length) || ai.busy) return;
     // 补上待补充：只填占位的地方，其余不动；你没提到的占位保留。
     const instruction = fill ? `用下面的信息（含附带的参考资料与图片）把正文里【待补充：……】的地方补上；资料里没有提到的【待补充】原样保留，不要猜；其他地方一个字都不改。信息：${said.trim() || "见附带的参考资料或图片"}` : said.trim();
+    if (primaryTakeover && !forceBuiltin) {
+      setAi({ busy: true, status: "正在转交 Antigravity 改卡…", proposal: null });
+      try {
+        await dispatchReviseFn({
+          data: {
+            taskId: wb.currentId,
+            stepId,
+            itemIndex: index,
+            instruction,
+            ...(mids.length ? { materialIds: mids } : {}),
+            ...(imgs.length ? { images: imgs } : {}),
+          },
+        });
+        await qc.invalidateQueries({ queryKey: ["bridge-state"] });
+        toast.success("已交给 Antigravity 修改卡片");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "派发改卡失败");
+      } finally {
+        setAi({ busy: false, status: "", proposal: null });
+      }
+      return;
+    }
     setAi({ busy: true, status: "AI 正在改这一张…", proposal: null });
     try {
       const out = (await aiStream("/api/revise", {
@@ -628,12 +675,42 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
       <div className="flex items-start gap-2">
         <span className={`mt-1.5 size-2 shrink-0 rounded-full ${dot}`} aria-hidden />
         <p className="min-w-0 flex-1 font-medium">{!single && <span className="mr-1.5 text-xs font-normal text-muted-foreground">{index + 1}</span>}{wb.mask(item.title)}{item.edited && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">你改的</span>}{gaps > 0 && <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-attention-soft px-1.5 py-0.5 text-[11px] font-normal text-attention-foreground">{gaps} 处待补充</span>}{item.refs && <SourceBadge subject="这一条" none={{ label: "未引用资料", text: "这一条没有引用知识库里的资料：依据的是你说的话、前面确认过的成果，或者 AI 自己的推断，请你核对。" }} basis={{ from: item.refs.length ? "material" : "guess", sources: item.refs }} />}</p>
-        {canEdit && mode === "view" && (
+        {mode === "view" && (
           <span className="flex shrink-0 items-center gap-1">
-            {gaps > 0 && wb.userId && <button type="button" aria-label={`补上 ${item.title} 的待补充`} onClick={() => { setFill(true); setMode("ai"); }} className="rounded-full border border-attention/40 bg-card px-2 py-0.5 text-xs hover:border-primary hover:text-primary">补上</button>}
-            <button type="button" aria-label={`修改 ${item.title}`} title="修改" onClick={() => { setD({ title: item.title, body: item.body }); setMode("edit"); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Pencil className="size-3.5" /></button>
-            {wb.userId && <button type="button" aria-label={`让 AI 改 ${item.title}`} title="让 AI 改这一张" onClick={() => { setFill(false); setMode("ai"); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Sparkles className="size-3.5" /></button>}
-            {!single && <button type="button" aria-label={`${item.ok ? "取消确认" : "确认"} ${item.title}`} aria-pressed={item.ok} title={item.ok ? "已看过，点一下取消" : "这一张没问题"} disabled={wb.busy} onClick={() => void wb.act({ type: "checkItem", stepId, itemId: item.id, ok: !item.ok })} className={`rounded-md p-1 hover:bg-muted ${item.ok ? "text-success" : "text-muted-foreground hover:text-success"}`}><Check className="size-3.5" /></button>}
+            {canEdit && gaps > 0 && wb.userId && <button type="button" aria-label={`补上 ${item.title} 的待补充`} onClick={() => { setFill(true); setMode("ai"); }} className="rounded-full border border-attention/40 bg-card px-2 py-0.5 text-xs hover:border-primary hover:text-primary">补上</button>}
+            {canEdit && <button type="button" aria-label={`修改 ${item.title}`} title="修改" onClick={() => { setD({ title: item.title, body: item.body }); setMode("edit"); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Pencil className="size-3.5" /></button>}
+            {canEdit && wb.userId && <button type="button" aria-label={`让 AI 改 ${item.title}`} title="让 AI 改这一张" onClick={() => { setFill(false); setMode("ai"); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Sparkles className="size-3.5" /></button>}
+            {!wb.task.sample && wb.userId && item.body.trim().length > 0 && (
+              <button
+                type="button"
+                data-testid="item-save-exemplar"
+                disabled={wb.busy}
+                title="作为标杆样张记进待确认调优"
+                onClick={async () => {
+                  const stTitle = wb.task.steps.find((x) => x.id === stepId)?.title ?? "";
+                  const saved = await wb.saveMemory({
+                    rule: `保留「${item.title}」的写法与结构节奏`,
+                    rationale: "机主标记为标杆样张，待编辑微调后生效",
+                    category: "表达语气",
+                    signal: "positive",
+                    exemplarRef: `task:${wb.currentId}:${stepId}:${item.id}`,
+                    exemplarSnippet: plainText(item.body).slice(0, 800),
+                    taskId: wb.currentId,
+                    target: "preference",
+                    status: "pending",
+                    playbookId: wb.task.playbookId,
+                    playbookTitle: wb.task.playbookTitle,
+                    stepId,
+                    stepTitle: stTitle,
+                  });
+                  if (saved) toast.success("已提交为待确认标杆样张，可在下方调优卡编辑确认");
+                }}
+                className="rounded-full border border-border bg-card px-2 py-0.5 text-[11px] text-muted-foreground hover:border-success/50 hover:text-success"
+              >
+                留作样张
+              </button>
+            )}
+            {canEdit && !single && <button type="button" aria-label={`${item.ok ? "取消确认" : "确认"} ${item.title}`} aria-pressed={item.ok} title={item.ok ? "已看过，点一下取消" : "这一张没问题"} disabled={wb.busy} onClick={() => void wb.act({ type: "checkItem", stepId, itemId: item.id, ok: !item.ok })} className={`rounded-md p-1 hover:bg-muted ${item.ok ? "text-success" : "text-muted-foreground hover:text-success"}`}><Check className="size-3.5" /></button>}
           </span>
         )}
       </div>
@@ -652,9 +729,46 @@ function ItemCard({ item, index, stepId, canEdit, done, single, pics }: { item: 
       {(pics || !!item.images?.length) && mode !== "edit" && (wb.task.status === "running" || wb.task.status === "waiting" || !!item.images?.length) && (
         <div className="pl-4"><ItemImages stepId={stepId} itemId={item.id} title={wb.mask(item.title)} images={item.images ?? []} ask={!!item.imagesAsk} small locked={wb.task.status !== "running" && wb.task.status !== "waiting"} /></div>
       )}
-      {mode === "ai" && (
+      {(mode === "ai" || activeReviseJob) && (
         <div className="mt-3 rounded-lg bg-primary-soft p-3">
-          {ai.proposal !== null ? (
+          {activeReviseJob ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="flex items-center gap-2 text-primary" role="status">
+                <Loader2 className="size-3.5 animate-spin" />
+                {activeReviseJob.status === "queued"
+                  ? activeReviseJob.queueReason || "Antigravity 排队改卡中…"
+                  : activeReviseJob.progress || "Antigravity 正在修改这张卡片…"}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  onClick={() =>
+                    void cancelReviseFn({ data: { id: activeReviseJob.id } }).then(() =>
+                      qc.invalidateQueries({ queryKey: ["bridge-state"] }),
+                    )
+                  }
+                >
+                  中止
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="h-7 px-2 text-xs"
+                  onClick={async () => {
+                    await cancelReviseFn({ data: { id: activeReviseJob.id } }).catch(() => undefined);
+                    await qc.invalidateQueries({ queryKey: ["bridge-state"] });
+                    void rewrite(activeReviseJob.prompt || ask, refIds, refImages, true);
+                  }}
+                >
+                  改用内置 DeepSeek
+                </Button>
+              </div>
+            </div>
+          ) : ai.proposal !== null ? (
             <>
               <p className="text-xs font-medium text-primary">AI 改好的这一张，你看过再采用</p>
               <Textarea aria-label="AI 改好的内容" value={ai.proposal} onChange={(e) => setAi({ ...ai, proposal: e.target.value })} className="mt-2 min-h-40 bg-card leading-relaxed" />

@@ -20,6 +20,7 @@ import {
   BRIDGE_RUNTIME_STATUS_LABEL,
   activeJobForStep,
   isDeviceExecutor,
+  isPrimaryDeviceEngine,
   latestConversationForTask,
   latestJobForStep,
   runtimeStatusOf,
@@ -50,27 +51,69 @@ export function RemoteStepCard({ taskId, revision, step, paused, working, hasOut
   const devices = bridge?.devices ?? [];
   const jobs = bridge?.jobs ?? [];
   const boundExec = isDeviceExecutor(step.executor);
+  const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine) && !boundExec;
   const activeJob = activeJobForStep(jobs, taskId, step.id);
   const lastJob = latestJobForStep(jobs, taskId, step.id);
 
-  const [deviceId, setDeviceId] = useState(step.executor?.deviceId || "");
-  const [agentId, setAgentId] = useState(step.executor?.agentId || "");
+  const [deviceId, setDeviceId] = useState(step.executor?.deviceId || (primaryTakeover ? wb.primaryEngine.deviceId : "") || "");
+  const [agentId, setAgentId] = useState(step.executor?.agentId || (primaryTakeover ? wb.primaryEngine.agentId : "") || "");
   const [cwd, setCwd] = useState(step.executor?.cwd || "");
   const [cwdMode, setCwdMode] = useState<BridgeCwdMode>(step.executor?.cwdMode || "direct");
   const [prompt, setPrompt] = useState("");
   const [recordSeconds, setRecordSeconds] = useState(BRIDGE_RECORD_SEC_DEFAULT);
-  const [allowOfflineQueue, setAllowOfflineQueue] = useState(false);
+  const [allowOfflineQueue, setAllowOfflineQueue] = useState(primaryTakeover);
   const [resumeConv, setResumeConv] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [forcedBuiltin, setForcedBuiltin] = useState(false);
+  const autoStepTriedRef = useRef("");
 
   // 初始化默认设备与 Agent
   useEffect(() => {
     if (!devices.length) return;
     if (!deviceId || !devices.some((d) => d.id === deviceId)) {
-      const preferred = (step.executor?.deviceId && devices.find((d) => d.id === step.executor?.deviceId)) || devices.find((d) => d.online) || devices[0];
+      const preferred =
+        (step.executor?.deviceId && devices.find((d) => d.id === step.executor?.deviceId)) ||
+        (primaryTakeover && devices.find((d) => d.id === wb.primaryEngine.deviceId)) ||
+        devices.find((d) => d.online) ||
+        devices[0];
       if (preferred) setDeviceId(preferred.id);
     }
-  }, [devices, deviceId, step.executor?.deviceId]);
+  }, [devices, deviceId, step.executor?.deviceId, primaryTakeover, wb.primaryEngine.deviceId]);
+
+  useEffect(() => {
+    if (primaryTakeover && !allowOfflineQueue) setAllowOfflineQueue(true);
+  }, [primaryTakeover, allowOfflineQueue]);
+
+  // 主引擎设为 Antigravity 接管时，当前非危险可做步骤自动派发一次给主设备（支持离线排队，随时可改用内置 DeepSeek）
+  useEffect(() => {
+    if (!primaryTakeover || forcedBuiltin || paused || working !== null || hasOutput || activeJob || lastJob || !wb.primaryEngine.deviceId) return;
+    const key = `${taskId}:${step.id}:${revision}`;
+    if (autoStepTriedRef.current === key) return;
+    autoStepTriedRef.current = key;
+    const targetDev = devices.find((d) => d.id === wb.primaryEngine.deviceId);
+    if (!targetDev) return;
+    const targetAgent = wb.primaryEngine.agentId || "agy-app";
+    const matched = targetDev.agents.find((a) => a.id === targetAgent);
+    if (matched && !matched.available) return;
+    const prevConv = latestConversationForTask(jobs, taskId, targetDev.id);
+    void dispatchFn({
+      data: {
+        taskId,
+        revision,
+        deviceId: targetDev.id,
+        agentId: targetAgent,
+        agentLabel: matched?.label,
+        model: wb.primaryEngine.model,
+        cwd: cwd.trim(),
+        cwdMode,
+        ...(prevConv?.conversationId ? { resumeConversationId: prevConv.conversationId } : {}),
+        allowOfflineQueue: true,
+        prompt: "",
+      },
+    })
+      .then(() => qc.invalidateQueries({ queryKey: ["bridge-state"] }))
+      .catch(() => undefined);
+  }, [primaryTakeover, forcedBuiltin, paused, working, hasOutput, activeJob?.id, lastJob?.id, taskId, step.id, revision, devices.length, wb.primaryEngine.deviceId, wb.primaryEngine.agentId, wb.primaryEngine.model]);
 
   const selectedDevice = devices.find((d) => d.id === deviceId) ?? null;
   const agentOptions: BridgeAgent[] = (() => {
@@ -111,7 +154,7 @@ export function RemoteStepCard({ taskId, revision, step, paused, working, hasOut
     prevActiveIdRef.current = activeJob?.id ?? null;
   }, [activeJob?.id]);
 
-  if (!boundExec && !activeJob && !forceShow) return null;
+  if (!boundExec && !activeJob && !forceShow && !(primaryTakeover && !hasOutput)) return null;
 
   const selectedAgent = agentOptions.find((a) => a.id === agentId);
   const prevConvJob = latestConversationForTask(jobs, taskId, selectedDevice?.id);
@@ -138,6 +181,7 @@ export function RemoteStepCard({ taskId, revision, step, paused, working, hasOut
           deviceId: selectedDevice.id,
           agentId,
           agentLabel: selectedAgent?.label,
+          ...(agentId === "agy-app" || agentId === "agy" ? { model: wb.primaryEngine.model } : {}),
           cwd: cwd.trim(),
           cwdMode,
           ...(canResumeConv && resumeConv ? { resumeConversationId: prevConvJob!.conversationId } : {}),
@@ -201,9 +245,27 @@ export function RemoteStepCard({ taskId, revision, step, paused, working, hasOut
                 ? activeJob.queueReason || "排队中，等待设备领取…"
                 : activeJob.progress || "远程设备正在执行…"}
             </span>
-            <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => void handleCancel()}>
-              <Square className="size-3" /> 中止执行
-            </Button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => void handleCancel()}>
+                <Square className="size-3" /> 中止执行
+              </Button>
+              {!hasOutput && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={wb.busy}
+                  onClick={async () => {
+                    setForcedBuiltin(true);
+                    await handleCancel();
+                    void wb.runStepNow();
+                  }}
+                >
+                  <Sparkles className="size-3" /> 等不及，改用内置 DeepSeek
+                </Button>
+              )}
+            </div>
           </div>
           {activeJob.conversationId && (
             <p className="mt-1.5 text-[11px] text-primary">

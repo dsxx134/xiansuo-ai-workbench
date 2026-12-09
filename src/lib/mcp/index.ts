@@ -26,6 +26,7 @@ import listSops from './tools/list-sops';
 import listTasks from './tools/list-tasks';
 import listTuning from './tools/list-tuning';
 import proposeKnowledgeCategory from './tools/propose-knowledge-category';
+import postWorkbenchReply from './tools/post-workbench-reply';
 import proposeTuningNote from './tools/propose-tuning-note';
 import readKnowledgeFile from './tools/read-knowledge-file';
 import readResult from './tools/read-result';
@@ -49,7 +50,7 @@ export default defineMcp({
   name: 'ai-workbench-studio',
   title: 'AI Workbench Studio',
   version: '0.2.0',
-  instructions: 'Tools for the owner\'s AI workbench: read tasks, chat, SOPs, results, skills, tuning notes, remarks, conflicts and the knowledge base; create tasks, claim & submit task understanding or step deliverables, edit unconfirmed draft items, attach context, draft trial SOPs, create/update/restore/soft-delete knowledge files, propose categories or tuning notes, and save skills. Mandatory closing loop after any deliverable or owner feedback: (1) sync the finalized output into the workbench (submit_step_output for task steps, create_knowledge_file/update_knowledge_file for standalone outputs); (2) ask WHY ("why did we write/do it this way, or why did the owner adjust it?"); (3) check list_skills and list_tuning_notes to avoid duplicates, then call propose_tuning_note as pending (setting target=skill/preference/sop/knowledge, rationale=WHY, and said=owner quote) so reusable rules are distilled for the owner to adopt. Never overwrite an existing skill without confirmation, and never confirm understanding or steps, fix SOPs, settle conflicts, adopt tuning notes, execute connectors, publish, contact customers, spend money, or permanently destroy data: the owner approves every irreversible action inside the workbench.',
+  instructions: 'Tools for the owner\'s AI workbench: read tasks, chat, SOPs, results, skills, tuning notes, remarks, conflicts and the knowledge base; create tasks, claim & submit task understanding or step deliverables, edit unconfirmed draft items, attach context, draft trial SOPs, create/update/restore/soft-delete knowledge files, propose categories or tuning notes, and save skills. Mandatory closing loop after any deliverable or owner feedback: (1) sync the finalized output into the workbench (submit_step_output for task steps, create_knowledge_file/update_knowledge_file for standalone outputs); (2) ask WHY ("why did we write/do it this way, or why did the owner adjust it?"); (3) check list_skills and list_tuning_notes to avoid duplicates, then call propose_tuning_note as pending (setting target=skill/preference/sop/knowledge, rationale=WHY, and said=owner quote) so reusable rules are distilled for the owner to adopt. When the owner praises or affirms a draft/output ("that version is great / keep this style"), also proactively call propose_tuning_note with signal="positive" and a short representative exemplar_snippet. Never overwrite an existing skill without confirmation, and never confirm understanding or steps, fix SOPs, settle conflicts, adopt tuning notes, execute connectors, publish, contact customers, spend money, or permanently destroy data: the owner approves every irreversible action inside the workbench.',
   ...(guard ? { auth: guard } : {}),
   tools: [
     listTasks,
@@ -85,6 +86,7 @@ export default defineMcp({
     listConnectors,
     listTuning,
     proposeTuningNote,
+    postWorkbenchReply,
     listRemarks,
     listConflicts,
   ],

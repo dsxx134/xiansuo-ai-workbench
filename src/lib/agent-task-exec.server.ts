@@ -28,6 +28,7 @@ import {
   needsUnderstanding,
   normalizeSteps,
   pendingWork,
+  resolveAskChecks,
   resultsFor,
   scopeSupplements,
   stepSchema,
@@ -148,6 +149,7 @@ export async function agentClaimUnderstanding({ db }: Caller, input: { taskId: s
     request: state.input,
     answer: state.answer ?? '',
     already_assigned_steps: fixed ? state.steps.map((s) => s.title) : null,
+    already_assigned_step_asks: fixed ? state.steps.filter((s) => s.kind === 'work' && s.ask.trim()).map((s) => ({ title: s.title, ask: s.ask })) : [],
     existing_projects: [...new Set((ps.data ?? []).map((x) => x.project))].slice(0, 40),
     knowledge_categories: [...new Set([...PRESET_CATEGORIES, ...(ms.data ?? []).map((m) => m.category).filter(Boolean)])].slice(0, 80),
     own_sops: fixed ? [] : mine.map((c) => ({ id: c.id, title: c.title, status: c.type, purpose: c.when, version: c.version, steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
@@ -183,9 +185,10 @@ export interface SubmitUnderstandingInput {
   priority?: (typeof PRIORITIES)[number];
   horizon?: (typeof HORIZONS)[number];
   known_basis?: { i: number; from: 'material' | 'said' | 'guess'; material_ids?: string[] }[];
+  ask_checks?: { step_title: string; status: 'satisfied' | 'partial' | 'missing'; basis?: string; missing?: string }[];
 }
 
-export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnderstandingInput) {
+export async function agentSubmitUnderstanding({ db, userId }: Caller, input: SubmitUnderstandingInput) {
   const { row, state } = await loadTask(db, input.taskId, input.revision);
   if (state.working !== 'understand' || !needsUnderstanding(state)) {
     agentFail('这件事还没有认领理解，或已经完成理解');
@@ -244,6 +247,13 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
     }),
   );
 
+  const finalSteps = fixed
+    ? state.steps
+    : chosen
+      ? (adapted ? withStepIds(settled.steps.slice(0, 20), 's') : chosen.steps)
+      : withStepIds(draftSteps.slice(0, 6), 't');
+  const satisfiedAsks = resolveAskChecks(finalSteps, input.ask_checks ?? []);
+
   const payload: UnderstoodPayload = {
     ...(Object.keys(refs).length ? { refs } : {}),
     goal: input.goal.slice(0, 5000),
@@ -271,7 +281,7 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
       ? {}
       : chosen
         ? {
-            steps: adapted ? withStepIds(settled.steps.slice(0, 20), 's') : chosen.steps,
+            steps: finalSteps,
             playbookId: chosen.uuid,
             playbookVersion: chosen.version,
             playbookTitle: chosen.title,
@@ -280,7 +290,7 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
             sopWhy: settled.why.slice(0, 500),
           }
         : {
-            steps: withStepIds(draftSteps.slice(0, 6), 't'),
+            steps: finalSteps,
             playbookId: null,
             playbookVersion: 1,
             playbookTitle: '',
@@ -288,6 +298,7 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
             sopDirty: false,
             sopWhy: (input.sop_why ?? '').slice(0, 500),
           }),
+    ...(Object.keys(satisfiedAsks).length ? { satisfiedAsks } : {}),
   };
 
   let next: TaskState;
@@ -308,6 +319,12 @@ export async function agentSubmitUnderstanding({ db }: Caller, input: SubmitUnde
         horizon: input.horizon ?? 'short',
       };
   await db.from('workbench_tasks').update({ title, ...placed }).eq('id', row.id);
+  try {
+    const { syncBridgeJobOnUnderstandSettled } = await import('./bridge.server');
+    await syncBridgeJobOnUnderstandSettled({ db, userId }, { taskId: row.id, outcome: 'done', summary: input.goal || title });
+  } catch {
+    /* 同步外部会话状态失败不影响理解提交 */
+  }
 
   return {
     task_id: row.id,
@@ -401,7 +418,7 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
 
   const kbRow = cited.length ? await db.from('workbench_settings').select('kb').maybeSingle() : { data: null };
   const rulings = rulingsFor(kbShape.parse(kbRow.data?.kb ?? {}).conflicts, cited.map((m) => m.id));
-  const memRows = await db.from('workbench_memories').select('id,playbook_id,category,rule,status,enabled,used_in').in('status', ['confirmed', 'adopted']).eq('enabled', true).limit(40);
+  const memRows = await db.from('workbench_memories').select('id,playbook_id,category,rule,status,enabled,used_in,evidence').in('status', ['confirmed', 'adopted']).eq('enabled', true).limit(40);
   const activePrefs = activeMemoriesForRun(memRows.data ?? [], curState.playbookId);
 
   const usedRows = (memRows.data ?? []).filter((m) => m.playbook_id === null || (curState.playbookId !== null && m.playbook_id === curState.playbookId)).slice(0, 20);
@@ -443,6 +460,7 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
       output_folder: step.outputPath,
       needs_owner_confirmation: step.requiresConfirmation,
       pause_on_question: step.pauseOnQuestion,
+      step_tools: step.tools ?? [],
     },
     request: curState.input,
     goal: curState.understanding.goal,
@@ -479,6 +497,7 @@ export interface SubmitStepOutputInput {
   items: { title: string; body: string; materialIds?: string[] | undefined }[];
   questions?: string[] | undefined;
   agentName?: string | undefined;
+  connectorCalls?: { name: string; ok?: boolean | undefined; chars?: number | undefined }[] | undefined;
 }
 
 export async function agentSubmitStepOutput({ db, userId }: Caller, input: SubmitStepOutputInput) {
@@ -508,6 +527,17 @@ export async function agentSubmitStepOutput({ db, userId }: Caller, input: Submi
   ];
   if (step.skill) {
     calls.push({ kind: 'skill', name: step.skill.name.slice(0, 120), at: new Date().toISOString(), ok: true, chars: 0 });
+  }
+  for (const cc of input.connectorCalls ?? []) {
+    const cname = cc.name.trim().slice(0, 120);
+    if (!cname) continue;
+    calls.push({
+      kind: 'connector',
+      name: cname,
+      at: new Date().toISOString(),
+      ok: cc.ok ?? true,
+      chars: Math.max(0, Math.floor(cc.chars ?? 0)),
+    });
   }
 
   let payload: ReturnType<typeof validateAndBuildStepOutput>;
@@ -565,10 +595,14 @@ export async function agentFailTaskWork({ db, userId }: Caller, input: { taskId:
   const stepId = state.working;
   const next = applyAction(state, { type: 'fail', message: input.message.trim().slice(0, 500) || '外部 Agent 未完成这一步' });
   const savedRev = await saveState(db, row.id, row.revision, next, 'fail');
-  if (stepId && stepId !== 'understand') {
+  if (stepId) {
     try {
-      const { syncBridgeJobOnStepSettled } = await import('./bridge.server');
-      await syncBridgeJobOnStepSettled({ db, userId }, { taskId: row.id, stepId, outcome: 'failed', summary: input.message });
+      const { syncBridgeJobOnStepSettled, syncBridgeJobOnUnderstandSettled } = await import('./bridge.server');
+      if (stepId === 'understand') {
+        await syncBridgeJobOnUnderstandSettled({ db, userId }, { taskId: row.id, outcome: 'failed', summary: input.message });
+      } else {
+        await syncBridgeJobOnStepSettled({ db, userId }, { taskId: row.id, stepId, outcome: 'failed', summary: input.message });
+      }
     } catch {
       /* ignore */
     }
@@ -583,7 +617,7 @@ export async function agentFailTaskWork({ db, userId }: Caller, input: { taskId:
 }
 
 export async function agentUpdateDraftItem(
-  { db }: Caller,
+  { db, userId }: Caller,
   input: { taskId: string; revision: number; stepId: string; itemId: string; body: string; title?: string },
 ) {
   const { row, state } = await loadTask(db, input.taskId, input.revision);
@@ -600,6 +634,12 @@ export async function agentUpdateDraftItem(
     throw new AgentError(e instanceof Error ? e.message : '修改草稿卡片失败');
   }
   const savedRev = await saveState(db, row.id, row.revision, next, 'editItem');
+  try {
+    const { syncBridgeJobOnReviseSettled } = await import('./bridge.server');
+    await syncBridgeJobOnReviseSettled({ db, userId }, { taskId: row.id, stepId: input.stepId, outcome: 'done', summary: input.body.slice(0, 240) });
+  } catch {
+    /* 同步外部会话状态失败不影响草稿保存 */
+  }
   return {
     task_id: row.id,
     revision: savedRev,

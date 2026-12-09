@@ -7,17 +7,20 @@ export const OUTPUT_LIMIT = 256 * 1024;
 const DEFAULT_TIMEOUT = 30_000; const MAX_TIMEOUT = 120_000;
 export interface CliResult { ok: boolean; stdout: string; stderr: string; exitCode: number | null; ms: number; failure?: Failure }
 
-// 可执行文件：先看连接器的「工具之家」，再看 LARK_CLI_PATH 这类环境变量（<EXE>_PATH），最后在 PATH 里找；Windows 上跳过 .cmd 外壳，直接找真正的 .exe。
-export async function resolveExe(connector: CliConnector): Promise<string | null> {
-  const fs = await import('node:fs/promises'); const path = await import('node:path');
+// 可执行文件：先看连接器的「工具之家」，再看 <EXE>_PATH 环境变量，接着在 PATH 和常见用户目录（~/.local/bin、Homebrew）里找；Windows 上跳过 .cmd 外壳，直接找真正的 .exe。
+export async function resolveBinaryPath(exe: string, envVar?: string, homeCfg?: CliConnector['home']): Promise<string | null> {
+  const fs = await import('node:fs/promises'); const os = await import('node:os'); const path = await import('node:path');
   const exists = async (p: string) => { try { return (await fs.stat(p)).isFile(); } catch { return false; } };
-  const exe = connector.exe;
-  const home = connector.home ? process.env[connector.home.env] : undefined;
-  if (connector.home && home && path.isAbsolute(home)) { const p = path.join(home, connector.home.exe); if (await exists(p)) return p; }
-  const fixed = process.env[`${exe.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_PATH`];
+  const home = homeCfg ? process.env[homeCfg.env] : undefined;
+  if (homeCfg && home && path.isAbsolute(home)) { const p = path.join(home, homeCfg.exe); if (await exists(p)) return p; }
+  const fixedKey = envVar || `${exe.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_PATH`;
+  const fixed = process.env[fixedKey];
   if (fixed && path.isAbsolute(fixed) && (await exists(fixed))) return fixed;
   const win = process.platform === 'win32';
-  for (const dir of (process.env['PATH'] ?? '').split(path.delimiter).filter(Boolean)) {
+  const envDirs = (process.env['PATH'] ?? '').split(path.delimiter).filter(Boolean);
+  const extraDirs = win ? [] : [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const dirs = [...new Set([...envDirs, ...extraDirs])];
+  for (const dir of dirs) {
     if (win) {
       if (await exists(path.join(dir, `${exe}.exe`))) return path.join(dir, `${exe}.exe`);
       const inner = path.join(dir, 'node_modules', '@larksuite', 'cli', 'bin', `${exe}.exe`);
@@ -25,6 +28,10 @@ export async function resolveExe(connector: CliConnector): Promise<string | null
     } else if (await exists(path.join(dir, exe))) return path.join(dir, exe);
   }
   return null;
+}
+
+export async function resolveExe(connector: CliConnector): Promise<string | null> {
+  return resolveBinaryPath(connector.exe, undefined, connector.home);
 }
 export async function childEnv(connector: CliConnector): Promise<NodeJS.ProcessEnv> {
   const path = await import('node:path');
@@ -34,7 +41,7 @@ export async function childEnv(connector: CliConnector): Promise<NodeJS.ProcessE
   return env;
 }
 
-export async function runAction(connector: CliConnector, actionId: string, params: Record<string, string> = {}, opts: { limit?: number } = {}): Promise<CliResult> {
+export async function runAction(connector: CliConnector, actionId: string, params: Record<string, string> = {}, opts: { limit?: number; cwd?: string } = {}): Promise<CliResult> {
   const action = actionOf(connector, actionId);
   const args = buildArgs(action, params);
   const started = Date.now();
@@ -50,7 +57,7 @@ export async function runAction(connector: CliConnector, actionId: string, param
   return new Promise<CliResult>((resolve) => {
     execFile(exe, args, {
       shell: false, windowsHide: true, timeout: Math.min(action.timeoutMs ?? DEFAULT_TIMEOUT, MAX_TIMEOUT), maxBuffer: limit, encoding: 'utf8',
-      env,
+      env, ...(opts.cwd ? { cwd: opts.cwd } : {}),
     }, (err, stdout, stderr) => {
       const out = String(stdout ?? ''); const errText = String(stderr ?? '');
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; code?: string | number }) | null;

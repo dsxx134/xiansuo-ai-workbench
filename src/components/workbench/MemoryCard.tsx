@@ -12,6 +12,7 @@ const SOURCE_LABEL: Record<MemoryEvidenceItem["sourceType"], string> = {
   decision_note: "补充意见",
   ledger_file: "改稿台账",
   pasted_pair: "你提交的改稿",
+  positive_exemplar: "标杆样张",
 };
 
 export const CATEGORY_STYLE: Record<string, string> = {

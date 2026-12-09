@@ -5,15 +5,18 @@
 // - AI 回复可附带页面操作提案（回到上一步 / 重做当前步 / 带进后续步骤 / 修改步骤要求）或跨板块专门会话流转提案（去 SOP / 知识库 / 任务清单），均需机主点击确认才生效
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
 import { ArrowDown, ArrowRight, Check, ChevronDown, ChevronLeft, Loader2, MessageSquareText, RotateCcw, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ChatPanel, ChatSide, type PanelMessage, type Sending, type StackCard } from './ChatPanel';
+import { useBridgeState } from './DeviceBridgeCard';
 import { TuningCard } from './TuningCard';
 import { aiStream, isAbortError } from '@/lib/ai-stream';
+import { cancelBridgeJobFn, dispatchChatTurnFn } from '@/lib/bridge.functions';
 import { LEGACY_SESSION_ID, NEW_SESSION_ID, messagesForSession, sessionsForScope, taskScope, type ChatSessionRecord } from '@/lib/chat-sessions';
+import { activeJobForChat, isPrimaryDeviceEngine } from '@/lib/device-bridge';
 import { draftId } from '@/lib/drafts';
 import { KIND_LABEL as REMARK_KIND_LABEL } from '@/lib/remark-graph';
 import { getTaskChat, getTaskRemarks } from '@/lib/tuning.functions';
@@ -63,6 +66,16 @@ export function TaskChatPanel({
   const [dismissedProposals, setDismissedProposals] = useState<Set<string>>(new Set());
   const [executingId, setExecutingId] = useState('');
   const abortRef = useRef<AbortController | null>(null);
+  const qc = useQueryClient();
+  const dispatchChat = useServerFn(dispatchChatTurnFn);
+  const cancelJob = useServerFn(cancelBridgeJobFn);
+  const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine);
+  const bridgeQ = useBridgeState(primaryTakeover);
+  const [remoteProposals, setRemoteProposals] = useState<Record<string, TaskChatProposal>>({});
+  const lastSentRef = useRef<Sending | null>(null);
+  const mountedAtRef = useRef(Date.now());
+  const trackedJobIdsRef = useRef<Set<string>>(new Set());
+  const hydratedJobIdsRef = useRef<Set<string>>(new Set());
 
   const [draft, setDraftState] = useDraft(draftId(taskId, 'chat'), { text: '', materialIds: [] as string[], images: [] as ImageRef[] });
   const setDraft = (patch: Partial<Sending>) => setDraftState({ ...patch });
@@ -84,13 +97,47 @@ export function TaskChatPanel({
 
   // 合并服务端历史消息和本次新发消息（按 id 去重）
   const pastMsgs: LocalMsg[] = (past.data?.messages ?? []).map((m) => ({
-    id: m.id, role: m.role, text: m.text, created_at: m.created_at ?? '',
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    created_at: m.created_at ?? '',
+    ...(remoteProposals[m.id] ? { proposal: remoteProposals[m.id] } : {}),
   }));
   const seenIds = new Set(pastMsgs.map((m) => m.id));
   const allMsgs = [...pastMsgs, ...fresh.filter((m) => !seenIds.has(m.id))];
 
   const sessionList = sessionsForScope(wb.kb.chatSessions, allMsgs, scope);
   const { resolvedId, messages: sessionMsgs } = messagesForSession(wb.kb.chatSessions, allMsgs, scope, sessionId);
+  const realSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
+  const bridgeJobs = bridgeQ.data?.jobs ?? [];
+  const activeJob = resolvedId === NEW_SESSION_ID ? null : activeJobForChat(bridgeJobs, scope, realSessionId);
+  if (activeJob) trackedJobIdsRef.current.add(activeJob.id);
+
+  useEffect(() => {
+    let anyDone = false;
+    for (const j of bridgeJobs) {
+      if (j.kind !== 'chat_turn' || j.chatScope !== scope || hydratedJobIdsRef.current.has(j.id)) continue;
+      const isRecent = trackedJobIdsRef.current.has(j.id) || (!!j.finishedAt && Date.parse(j.finishedAt) >= mountedAtRef.current - 5_000);
+      if (!isRecent) continue;
+      if (j.status === 'done') {
+        hydratedJobIdsRef.current.add(j.id);
+        anyDone = true;
+        const msgId = j.replyPayload?.messageIds?.[0];
+        const tp = j.replyPayload?.taskProposal;
+        if (msgId && tp) {
+          setRemoteProposals((prev) => ({ ...prev, [msgId]: tp as TaskChatProposal }));
+        }
+      } else if (j.status === 'failed') {
+        hydratedJobIdsRef.current.add(j.id);
+        toast.error(j.error || 'Antigravity 对话失败，可改用内置 DeepSeek');
+      }
+    }
+    if (anyDone) {
+      void qc.invalidateQueries({ queryKey: ['task-chat', taskId] });
+      void qc.invalidateQueries({ queryKey: ['task-remarks', taskId] });
+      void wb.refresh();
+    }
+  }, [bridgeJobs, qc, scope, taskId, wb.refresh]);
 
   const runProposal = async (msgId: string, p: TaskChatProposal) => {
     setExecutingId(msgId);
@@ -160,12 +207,12 @@ export function TaskChatPanel({
     }
   };
 
-  const send = async (payload: Sending) => {
+  const send = async (payload: Sending, opts?: { forceBuiltin?: boolean }) => {
     const text = payload.text.trim();
     const hasAttach = payload.materialIds.length > 0 || payload.images.length > 0;
-    if ((!text && !hasAttach) || saying || !canChat) return;
+    if ((!text && !hasAttach) || saying || (!opts?.forceBuiltin && !!activeJob) || !canChat) return;
 
-    const targetSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
+    const targetSessionId = realSessionId;
     const nowIso = new Date().toISOString();
 
     if (hasAttach && attachOnly) {
@@ -194,9 +241,42 @@ export function TaskChatPanel({
       return;
     }
 
+    lastSentRef.current = payload;
     const displayUser = [text, payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' ');
     setDraftState({ text: '', materialIds: [], images: [] });
     setPendingText(displayUser);
+
+    if (primaryTakeover && !opts?.forceBuiltin) {
+      setSaying('正在转交 Antigravity…');
+      try {
+        const res = await dispatchChat({
+          data: {
+            surface: 'tasks',
+            scope,
+            message: text,
+            taskId,
+            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+            ...(payload.materialIds.length ? { materialIds: payload.materialIds } : {}),
+            ...(payload.images.length ? { images: payload.images } : {}),
+          },
+        });
+        trackedJobIdsRef.current.add(res.job.id);
+        wb.syncChatSessions(res.chatSessions);
+        setSessionId(res.sessionId);
+        setFresh((x) => [...x, { id: res.userMessage.id, role: 'me', text: res.userMessage.content, created_at: res.userMessage.created_at }]);
+        await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+        await qc.invalidateQueries({ queryKey: ['task-chat', taskId] });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '转交 Antigravity 失败';
+        toast.error(msg);
+        setDraftState({ text, materialIds: payload.materialIds, images: payload.images });
+      } finally {
+        setSaying('');
+        setPendingText('');
+      }
+      return;
+    }
+
     setSaying('正在想…');
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -239,7 +319,32 @@ export function TaskChatPanel({
     }
   };
 
-  const stop = () => { abortRef.current?.abort(); abortRef.current = null; };
+  const cancelActiveJob = async () => {
+    if (!activeJob) return;
+    try {
+      await cancelJob({ data: { jobId: activeJob.id } });
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '没有中止成功');
+    }
+  };
+
+  const fallbackToBuiltin = async () => {
+    if (!activeJob) return;
+    try {
+      await cancelJob({ data: { jobId: activeJob.id } });
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+    } catch {
+      // ignore cancel error so user can still fall back immediately
+    }
+    const lastSent = lastSentRef.current;
+    await send(lastSent ?? { text: activeJob.prompt, materialIds: [], images: [] }, { forceBuiltin: true });
+  };
+
+  const stop = () => {
+    if (activeJob) void cancelActiveJob();
+    else { abortRef.current?.abort(); abortRef.current = null; }
+  };
 
   // 组织成 ChatPanel 需要的消息数组，附带「提案确认卡」和「带进后续步骤」快捷操作
   const panelMessages: PanelMessage[] = sessionMsgs.map((m, idx) => {
@@ -349,7 +454,20 @@ export function TaskChatPanel({
           onClose={() => onOpenChange(false)}
           empty={canChat ? '可以在这里让 AI 帮你回退步骤、重做当前步、调整要求，或者把想法带去「业务 SOP / 知识库」开专门会话继续。' : '这是示例任务，上方可以随时查看步骤和 SOP 进度。'}
           messages={panelMessages}
-          live={saying ? { pending: pendingText, status: saying } : null}
+          live={
+            saying
+              ? { pending: pendingText, status: saying }
+              : activeJob
+                ? {
+                    status: activeJob.progress || activeJob.queueReason || (activeJob.status === 'queued' ? '正在排队等 Antigravity 接单…' : 'Antigravity 正在处理这件事…'),
+                    takeover: {
+                      ...(activeJob.conversationId ? { conversationId: activeJob.conversationId } : {}),
+                      onCancel: () => void cancelActiveJob(),
+                      onFallbackBuiltin: () => void fallbackToBuiltin(),
+                    },
+                  }
+                : null
+          }
           chips={canChat ? STARTERS : []}
           onChip={(text) => void send({ text, materialIds: [], images: [] })}
           stack={stack}

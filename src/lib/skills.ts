@@ -28,7 +28,7 @@ export function savedSkillFields(input: { name: string; content: string }): { na
 }
 
 // 成果卡上的「外部调用记录」：只记用了什么、何时、成没成、读了多少字，不记正文。
-export const callSchema = z.object({ kind: z.enum(['skill', 'agent']), name: z.string().max(120), at: z.string().max(40), ok: z.boolean(), chars: z.number().int().nonnegative() });
+export const callSchema = z.object({ kind: z.enum(['skill', 'agent', 'connector']), name: z.string().max(120), at: z.string().max(40), ok: z.boolean(), chars: z.number().int().nonnegative() });
 export type ExternalCall = z.infer<typeof callSchema>;
 
 export const SKILL_MAX_CHARS = 256 * 1024;

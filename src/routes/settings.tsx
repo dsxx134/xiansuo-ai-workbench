@@ -2,14 +2,11 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { EyeOff, LogOut, Settings, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { WorkspaceCard } from "@/components/workbench/KnowledgeBase";
-import { KnowledgeBackupCard } from "@/components/workbench/KnowledgeBackupCard";
 import { LocalModelCard } from "@/components/workbench/LocalModelCard";
 import { PageHeader } from "@/components/workbench/bits";
 import { useAuth } from "@/lib/auth-context";
 import { WIPE_WORD, useWorkbench } from "@/lib/workbench-store";
 import { AgentConnectCard } from "@/components/workbench/AgentConnectCard";
-import { DeviceBridgeCard } from "@/components/workbench/DeviceBridgeCard";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { toast } from "sonner";
 
@@ -42,10 +39,7 @@ function SettingsPage() {
             <div className="min-w-0"><h2 className="font-semibold">Skill</h2><p className="text-sm text-muted-foreground">Skill 的添加、查看和电脑文件夹接入，已搬到左侧的「Skill」板块。</p></div>
             <Button asChild variant="outline" size="sm" className="shrink-0"><Link to="/skills">去 Skill 板块</Link></Button>
           </section>
-          <WorkspaceCard />
-          <KnowledgeBackupCard />
           <AgentConnectCard />
-          <DeviceBridgeCard />
           <section className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card p-5" aria-label="演示模式">
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary-soft text-primary"><EyeOff className="size-5" /></span>

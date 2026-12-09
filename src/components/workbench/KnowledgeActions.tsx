@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, FilePlus2, FolderPlus, Loader2, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { BookOpen, FilePlus2, FolderPlus, Loader2, RotateCcw, Scissors, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { ConfirmDelete } from './ConfirmDelete';
-import { FeishuImport, useFeishuState } from './FeishuImport';
+import { ExternalSyncDialog, type SplitTransferPayload } from './ExternalSyncDialog';
+import { LargeFileSplitDialog, type SplitInitialFile } from './LargeFileSplitDialog';
+import { AiRenameDialog } from './AiRenameDialog';
+import { getExternalSyncStatusFn } from '@/lib/connectors/external-sync.functions';
+import { useQuery } from '@tanstack/react-query';
+import { useServerFn } from '@tanstack/react-start';
 import { parseDocumentBytes } from '@/lib/doc-parser';
 import { isImageFile } from '@/lib/image-upload';
-import { KNOWLEDGE_ACCEPT, MAX_CHARS, MAX_FILE_BYTES, UNSORTED, cleanCategory, isImageFileName } from '@/lib/knowledge';
+import { KNOWLEDGE_ACCEPT, MAX_CHARS, UNSORTED, cleanCategory, isImageFileName } from '@/lib/knowledge';
+import { LARGE_FILE_MAX_BYTES } from '@/lib/large-file-split';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
 
 interface Suggestion { category: string; isNewFolder: boolean; reason: string; alternatives: string[] }
-interface OverCapPending { id: string; name: string; title: string; totalChars: number; truncatedText: string }
+interface OverCapPending { id: string; name: string; title: string; totalChars: number; fullText: string }
 
 // 知识库快捷工具栏：从零新建文件夹、新建文件（含 AI 归档建议）、回收站（恢复/彻底删除）。
 export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCategory, onPrefillConsumed }: { disabled: boolean; openTrash: boolean; onToggleTrash: () => void; prefillCategory?: string | null; onPrefillConsumed?: () => void }) {
@@ -27,9 +33,18 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState('');
   const [overCapList, setOverCapList] = useState<OverCapPending[]>([]);
-  const [feishuOpen, setFeishuOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [splitInitial, setSplitInitial] = useState<SplitInitialFile | null>(null);
+  const [aiRenameOpen, setAiRenameOpen] = useState(false);
   const uploadRef = useRef<HTMLInputElement>(null);
-  const feishu = useFeishuState(!!wb.userId);
+  const fetchExtStatus = useServerFn(getExternalSyncStatusFn);
+  const extSync = useQuery({
+    queryKey: ['external-sync-available'],
+    queryFn: () => fetchExtStatus(),
+    enabled: !!wb.userId,
+    staleTime: 60_000,
+  });
 
   useEffect(() => {
     if (prefillCategory === undefined || prefillCategory === null) return;
@@ -78,8 +93,8 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
           await wb.addFile(file, { category: cleanCategory(category) });
           continue;
         }
-        if (file.size > MAX_FILE_BYTES) {
-          toast.error(`「${file.name}」超过 20 MB 上限，将由大文件拆分功能处理`);
+        if (file.size > LARGE_FILE_MAX_BYTES) {
+          toast.error(`「${file.name}」超过 50 MB 上限，请先分割或缩小后再导入`);
           continue;
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -97,7 +112,7 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
               name: file.name,
               title,
               totalChars: parsed.totalChars,
-              truncatedText: parsed.text.slice(0, MAX_CHARS),
+              fullText: parsed.text,
             },
           ]);
           continue;
@@ -121,7 +136,7 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
     setSaving(true);
     const ok = await wb.createKnowledgeFile({
       title: item.title,
-      content: item.truncatedText,
+      content: item.fullText.slice(0, MAX_CHARS),
       category: '',
       source: `上传文件（前4万字）：${item.name}`.slice(0, 200),
       path: item.name.slice(0, 300),
@@ -169,8 +184,57 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
         <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled || !!uploading} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
           <FolderPlus className="size-3.5" />新建文件夹
         </Button>
-        {feishu.data?.available && <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => setFeishuOpen(true)} data-testid="feishu-open"><BookOpen className="size-3.5" />从飞书读取</Button>}
-        {feishuOpen && <FeishuImport open onOpenChange={setFeishuOpen} />}
+        {extSync.data?.available && (
+          <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => setSyncOpen(true)} data-testid="feishu-open">
+            <BookOpen className="size-3.5" />
+            从外部同步
+          </Button>
+        )}
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled || !!uploading}
+          onClick={() => { setSplitInitial(null); setSplitOpen(true); }}
+          data-testid="kb-split-open"
+        >
+          <Scissors className="size-3.5" />
+          拆超大文件
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled || !!uploading}
+          onClick={() => setAiRenameOpen(true)}
+          data-testid="kb-ai-rename-open"
+        >
+          <Sparkles className="size-3.5" />
+          AI 智能命名
+        </Button>
+        {syncOpen && (
+          <ExternalSyncDialog
+            open
+            onOpenChange={setSyncOpen}
+            onRequestSplit={(payload: SplitTransferPayload) => {
+              setSplitInitial({ name: payload.title, text: payload.text, materialId: payload.materialId });
+              setSplitOpen(true);
+            }}
+          />
+        )}
+        {splitOpen && (
+          <LargeFileSplitDialog
+            open
+            onOpenChange={(o) => {
+              setSplitOpen(o);
+              if (!o) setSplitInitial(null);
+            }}
+            initialFile={splitInitial}
+          />
+        )}
+        {aiRenameOpen && (
+          <AiRenameDialog open onOpenChange={setAiRenameOpen} />
+        )}
         <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled || !!uploading} onClick={onToggleTrash} className="ml-auto">
           <Trash2 className="size-3.5" />回收站{wb.trashedMaterials.length > 0 ? `（${wb.trashedMaterials.length}）` : ''}
         </Button>
@@ -180,12 +244,25 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
         <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-3.5 text-xs text-attention-foreground" role="status">
           <div className="min-w-0 flex-1">
             <p className="font-semibold">「{item.name}」约 {(item.totalChars / 10000).toFixed(1)} 万字，超过了单份 4 万字上限</p>
-            <p className="mt-0.5">为免悄悄丢失后半段，我们没有直接截断。你可以先只存开头 4 万字，或留待大文件拆分按主题切分。</p>
+            <p className="mt-0.5">为免悄悄丢失后半段，完整原文已保留在当前窗口。你可以直接按主题「对话拆分」成多份子文件，或仅暂存前 4 万字。</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="sm" disabled={saving} onClick={() => void saveTruncated(item)}>仅存前 4 万字</Button>
-            <Button type="button" size="sm" variant="outline" className="bg-card" disabled={saving} onClick={() => setOverCapList((prev) => prev.filter((x) => x.id !== item.id))}>
-              <X className="size-3.5" />暂不截断（留待拆分）
+            <Button
+              type="button"
+              size="sm"
+              disabled={saving}
+              onClick={() => {
+                setOverCapList((prev) => prev.filter((x) => x.id !== item.id));
+                setSplitInitial({ name: item.name, text: item.fullText });
+                setSplitOpen(true);
+              }}
+            >
+              <Scissors className="size-3.5" />
+              进入对话拆分
+            </Button>
+            <Button type="button" size="sm" variant="outline" className="bg-card" disabled={saving} onClick={() => void saveTruncated(item)}>仅存前 4 万字</Button>
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOverCapList((prev) => prev.filter((x) => x.id !== item.id))}>
+              <X className="size-3.5" />
             </Button>
           </div>
         </div>

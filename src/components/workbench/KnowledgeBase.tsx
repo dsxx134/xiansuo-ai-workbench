@@ -3,6 +3,10 @@ import { ConfirmDelete } from './ConfirmDelete';
 import { DocArea } from './DocArea';
 import { KnowledgeToolbar, KnowledgeTrash } from './KnowledgeActions';
 import { KnowledgeConflicts } from './KnowledgeConflicts';
+import { LargeFileSplitDialog, type SplitInitialFile } from './LargeFileSplitDialog';
+import { AiRenameDialog } from './AiRenameDialog';
+import { PROTECTED_ROOT_FOLDERS } from '@/lib/kb-rename';
+import { renameKnowledgeFileFn, renameKnowledgeFolderFn } from '@/lib/kb-rename.functions';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { getMaterialText, saveMaterialText } from '@/lib/workbench.functions';
 import { isConflictError } from '@/lib/workspace-sync';
@@ -11,7 +15,7 @@ import { useServerFn } from '@tanstack/react-start';
 import { useQuery } from '@tanstack/react-query';
 import { askDuplicates } from '@/lib/duplicate-ask';
 import { findKnowledgeDuplicates } from '@/lib/knowledge-dedupe.functions';
-import { Building2, Check, ChevronRight, Copy, ExternalLink, FileArchive, FilePlus2, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Pencil, Plus, Sparkles, Trash2, Upload, UserRound, X } from 'lucide-react';
+import { Building2, Check, ChevronRight, Copy, ExternalLink, FileArchive, FilePlus2, FileSpreadsheet, FileText, Folder, FolderOpen, Loader2, Pencil, Plus, Scissors, Sparkles, Trash2, Upload, UserRound, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -23,8 +27,8 @@ import { getMaterialRaw, moveKnowledge, settleKnowledge, setWorkspaceName, syncK
 import { getBackupStatusFn, restoreFromMirrorFn } from '@/lib/kb-backup.functions';
 import { useAuth } from '@/lib/auth-context';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
-import { isFeishuSource } from '@/lib/connectors/connector';
-import { resyncFeishu } from '@/lib/connectors/feishu.functions';
+import { externalSourceLabel, parseExternalSource } from '@/lib/connectors/connector';
+import { resyncExternalSourceFn } from '@/lib/connectors/external-sync.functions';
 
 const BUSINESS = '我的业务'; const CLIENTS = '客户资料';
 type IndexRow = { path: string; title: string; category: string };
@@ -35,7 +39,7 @@ async function saveIndex(rows: IndexRow[]) {
 }
 const indexRows = (files: Material[], useProposal: boolean): IndexRow[] => files.filter((f) => f.kind === 'knowledge').map((f) => ({ path: f.path, title: f.title, category: (useProposal ? f.proposed_category ?? f.category : f.category) || UNSORTED }));
 
-// 本地工作区（放在设置页）：选一个本地文件夹，里面的文字文件按原路径一一对应进知识库。
+// 本地工作区（放在知识库页）：选一个本地文件夹，里面的文字文件按原路径一一对应进知识库。
 export function WorkspaceCard() {
   const wb = useWorkbench();
   const sync = useServerFn(syncKnowledge); const rename = useServerFn(setWorkspaceName);
@@ -190,6 +194,8 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [openTrash, setOpenTrash] = useState(false);
   const [prefillCategory, setPrefillCategory] = useState<string | null>(null);
+  const [splitFile, setSplitFile] = useState<SplitInitialFile | null>(null);
+  const [renameFolderScope, setRenameFolderScope] = useState<string | null>(null);
   const toggle = (id: string) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const files = wb.materials.filter((m) => m.kind === 'knowledge');
   const reviewing = files.some((f) => f.proposed_category !== null);
@@ -258,32 +264,120 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
       </div>}
       <PickFiles.Provider value={{ on: picking, picked, toggle }}>
       <div className="space-y-2">
-        {tree.children.map((n) => <Branch key={n.path} node={n} depth={0} reviewing={reviewing} disabled={busy || wb.demoMode} actions={actions} onMove={moveTo} onEdit={onEdit} onCreateFile={(cat) => { setPrefillCategory(cat); window.scrollTo({ top: 0, behavior: 'smooth' }); }} />)}
+        {tree.children.map((n) => <Branch key={n.path} node={n} depth={0} reviewing={reviewing} disabled={busy || wb.demoMode} actions={actions} onMove={moveTo} onEdit={onEdit} onCreateFile={(cat) => { setPrefillCategory(cat); window.scrollTo({ top: 0, behavior: 'smooth' }); }} onSplitFile={setSplitFile} onAiRenameFolder={setRenameFolderScope} />)}
       </div>
       </PickFiles.Provider>
+      {splitFile && (
+        <LargeFileSplitDialog
+          open
+          onOpenChange={(o) => { if (!o) setSplitFile(null); }}
+          initialFile={splitFile}
+        />
+      )}
+      {renameFolderScope !== null && (
+        <AiRenameDialog
+          open
+          folder={renameFolderScope}
+          onOpenChange={(o) => { if (!o) setRenameFolderScope(null); }}
+          onApplied={() => saveIndex(indexRows(wb.materials, false)).catch(() => undefined)}
+        />
+      )}
     </section>
   );
 }
 
-function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onCreateFile }: { node: TreeNode<Material>; depth: number; reviewing: boolean; disabled: boolean; actions: (name: string) => ReactNode; onMove: (id: string, category: string) => void; onEdit: (m: Material) => void; onCreateFile: (category: string) => void }) {
+function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onCreateFile, onSplitFile, onAiRenameFolder }: { node: TreeNode<Material>; depth: number; reviewing: boolean; disabled: boolean; actions: (name: string) => ReactNode; onMove: (id: string, category: string) => void; onEdit: (m: Material) => void; onCreateFile: (category: string) => void; onSplitFile: (f: SplitInitialFile) => void; onAiRenameFolder: (folder: string) => void }) {
   // 有内容的分类默认展开；你自己点过开合后以你的为准。
   const [toggled, setOpen] = useState<boolean | null>(null);
   const [shown, setShown] = useState(100);
   const open = toggled ?? (depth > 0 || node.count > 0 || node.children.length > 0);
   const top = depth === 0;
   const wb = useWorkbench();
+  const renameFolderFn = useServerFn(renameKnowledgeFolderFn);
+  const [renamingFolder, setRenamingFolder] = useState(false);
+  const [folderDraft, setFolderDraft] = useState(node.path);
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [folderConflict, setFolderConflict] = useState<{ targetPath: string; existingCount: number } | null>(null);
+
   const inside = subtreeFiles(node);
   const own = (c: string) => c === node.path || c.startsWith(`${node.path}/`);
-  const deletable = !reviewing && !disabled && node.path !== BUSINESS && !node.path.startsWith(`${BUSINESS}/`) && node.path !== CLIENTS && (inside.length > 0 || wb.kb.folders.some(own));
-  const canAddKnowledgeFile = !disabled && node.path !== BUSINESS && !node.path.startsWith(`${BUSINESS}/`) && node.path !== CLIENTS;
+  const isProtected = PROTECTED_ROOT_FOLDERS.has(node.path) || node.path.startsWith(`${BUSINESS}/`);
+  const deletable = !reviewing && !disabled && !isProtected && (inside.length > 0 || wb.kb.folders.some(own));
+  const canAddKnowledgeFile = !disabled && !isProtected && node.path !== CLIENTS;
+
+  const submitFolderRename = async (allowMerge = false) => {
+    const nextPath = folderDraft.trim();
+    if (!nextPath || nextPath === node.path) {
+      setRenamingFolder(false);
+      setFolderConflict(null);
+      return;
+    }
+    setSavingFolder(true);
+    try {
+      const res = await renameFolderFn({ data: { oldPath: node.path, newPath: nextPath, allowMerge } });
+      if (!res.ok && res.conflict) {
+        setFolderConflict({ targetPath: res.targetPath, existingCount: res.existingCount });
+        return;
+      }
+      if (res.ok) {
+        await wb.refresh();
+        await saveIndex(indexRows(wb.materials, false)).catch(() => undefined);
+        toast.success(`文件夹已改名为「${res.newPath}」`);
+        setRenamingFolder(false);
+        setFolderConflict(null);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '文件夹改名失败');
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
   return (
     <div className={top ? 'rounded-2xl border border-border bg-card p-2' : 'pl-4'}>
       <div className="flex items-center gap-1">
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-sm hover:bg-muted">
-          <ChevronRight className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-90' : ''}`} /><Folder className={`size-4 shrink-0 ${node.count ? 'text-primary' : 'text-muted-foreground'}`} />
-          <span className={`min-w-0 truncate ${top ? 'font-semibold' : 'font-medium'} ${node.count ? '' : 'text-muted-foreground'}`}>{node.name}</span><span className="rounded-full bg-muted px-1.5 text-xs text-muted-foreground">{node.count}</span>
-        </button>
+        {renamingFolder ? (
+          <form
+            className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5"
+            onSubmit={(e) => { e.preventDefault(); void submitFolderRename(false); }}
+          >
+            <Folder className="size-4 shrink-0 text-primary" />
+            <Input
+              autoFocus
+              value={folderDraft}
+              maxLength={130}
+              disabled={savingFolder}
+              aria-label={`重命名文件夹 ${node.path}`}
+              onChange={(e) => { setFolderDraft(e.target.value); setFolderConflict(null); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setRenamingFolder(false);
+                  setFolderConflict(null);
+                }
+              }}
+              className="h-7 min-w-36 flex-1 text-xs"
+            />
+            <Button type="submit" size="sm" variant="outline" className="h-7 text-xs" disabled={savingFolder || !folderDraft.trim()}>
+              {savingFolder ? '保存中…' : '确定'}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" disabled={savingFolder} onClick={() => { setRenamingFolder(false); setFolderConflict(null); }}>
+              取消
+            </Button>
+          </form>
+        ) : (
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-sm hover:bg-muted">
+            <ChevronRight className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-90' : ''}`} /><Folder className={`size-4 shrink-0 ${node.count ? 'text-primary' : 'text-muted-foreground'}`} />
+            <span className={`min-w-0 truncate ${top ? 'font-semibold' : 'font-medium'} ${node.count ? '' : 'text-muted-foreground'}`}>{node.name}</span><span className="rounded-full bg-muted px-1.5 text-xs text-muted-foreground">{node.count}</span>
+          </button>
+        )}
         {top && actions(node.name)}
+        {!reviewing && !disabled && inside.length > 0 && !isProtected && (
+          <button type="button" title={`让 AI 给「${node.path}」里的资料起名`} aria-label={`AI 命名 ${node.path}`} onClick={() => onAiRenameFolder(node.path)} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Sparkles className="size-3.5" /></button>
+        )}
+        {!reviewing && !disabled && !isProtected && !renamingFolder && (
+          <button type="button" title={`重命名文件夹「${node.path}」`} aria-label={`重命名文件夹「${node.path}」`} onClick={() => { setFolderDraft(node.path); setFolderConflict(null); setRenamingFolder(true); }} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Pencil className="size-3.5" /></button>
+        )}
         {canAddKnowledgeFile && (
           <button type="button" title={`在「${node.path}」下新建文件`} aria-label={`在「${node.path}」下新建文件`} onClick={() => onCreateFile(node.path === UNSORTED ? '' : node.path)} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><FilePlus2 className="size-3.5" /></button>
         )}
@@ -293,9 +387,18 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
           <p>会保留：你电脑上的原文件、用过这些文件的任务和成果。</p>
         </ConfirmDelete>}
       </div>
+      {folderConflict && (
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground" role="status">
+          <span>目标文件夹「{folderConflict.targetPath}」已存在（含 {folderConflict.existingCount} 项），要合并到一起还是换个名字？</span>
+          <span className="flex gap-2">
+            <Button type="button" size="sm" disabled={savingFolder} onClick={() => void submitFolderRename(true)}>合并到目标文件夹</Button>
+            <Button type="button" size="sm" variant="outline" className="bg-card" disabled={savingFolder} onClick={() => setFolderConflict(null)}>换个名字</Button>
+          </span>
+        </div>
+      )}
       {open && <>
-        {node.children.map((c) => <Branch key={c.path} node={c} depth={depth + 1} reviewing={reviewing} disabled={disabled} actions={actions} onMove={onMove} onEdit={onEdit} onCreateFile={onCreateFile} />)}
-        <ul className="pl-6">{node.items.slice(0, shown).map((f) => f.kind === 'knowledge' ? <FileRow key={f.id} file={f} reviewing={reviewing} disabled={disabled} onMove={onMove} /> : <MaterialRow key={f.id} m={f} onEdit={() => onEdit(f)} />)}</ul>
+        {node.children.map((c) => <Branch key={c.path} node={c} depth={depth + 1} reviewing={reviewing} disabled={disabled} actions={actions} onMove={onMove} onEdit={onEdit} onCreateFile={onCreateFile} onSplitFile={onSplitFile} onAiRenameFolder={onAiRenameFolder} />)}
+        <ul className="pl-6">{node.items.slice(0, shown).map((f) => f.kind === 'knowledge' ? <FileRow key={f.id} file={f} reviewing={reviewing} disabled={disabled} onMove={onMove} onSplitFile={onSplitFile} /> : <MaterialRow key={f.id} m={f} onEdit={() => onEdit(f)} />)}</ul>
         {node.items.length > shown && <div className="pl-8 pt-1"><Button type="button" size="sm" variant="ghost" onClick={() => setShown((n) => n + 100)}>再显示 100 份（还有 {node.items.length - shown} 份）</Button></div>}
         {top && !node.count && <p className="px-8 pb-1 text-xs text-muted-foreground">{node.name === BUSINESS ? '先写三条：卖什么、客户付费前常问什么、一个真实案例。' : node.name === CLIENTS ? '导入你收集的诊断表，或手动添加一位。' : '还没有资料归到这里。'}</p>}
       </>}
@@ -303,16 +406,48 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
   );
 }
 
-function FileRow({ file, reviewing, disabled, onMove }: { file: Material; reviewing: boolean; disabled: boolean; onMove: (id: string, category: string) => void }) {
+function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Material; reviewing: boolean; disabled: boolean; onMove: (id: string, category: string) => void; onSplitFile: (f: SplitInitialFile) => void }) {
   const wb = useWorkbench();
   const pick = useContext(PickFiles);
   const readText = useServerFn(getMaterialText); const writeText = useServerFn(saveMaterialText);
+  const renameFileFn = useServerFn(renameKnowledgeFileFn);
+  const [renamingFile, setRenamingFile] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(file.title);
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  const commitFileRename = async () => {
+    const next = titleDraft.trim();
+    if (!next || next === file.title) {
+      setRenamingFile(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await renameFileFn({ data: { id: file.id, title: next } });
+      await wb.refresh();
+      await saveIndex(indexRows(wb.materials, false)).catch(() => undefined);
+      toast.success('已改名（不改动电脑原文件）');
+      setRenamingFile(false);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '改名失败');
+    } finally {
+      setSavingTitle(false);
+    }
+  };
   const [doc, setDoc] = useState<{ title: string; category: string; text: string; draft: string; updatedAt: string; editing: boolean; saving: boolean } | null>(null);
   const openDoc = async (startEditing = false) => {
     try {
       const r = await readText({ data: { id: file.id } });
       setDoc({ title: file.title, category: file.category || '', text: r.content, draft: r.content, updatedAt: r.updated_at, editing: startEditing && !wb.demoMode, saving: false });
     } catch (e) { toast.error(e instanceof Error ? e.message : '没有打开'); }
+  };
+  const triggerSplit = async () => {
+    try {
+      const r = await readText({ data: { id: file.id } });
+      onSplitFile({ name: file.title, text: r.content, materialId: file.id });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '没有读取到文件正文');
+    }
   };
   const saveDoc = async () => {
     if (!doc || !doc.draft.trim() || !doc.title.trim()) return;
@@ -335,13 +470,15 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
   };
   const [moving, setMoving] = useState(false);
   const [target, setTarget] = useState('');
-  const resync = useServerFn(resyncFeishu); const [syncing, setSyncing] = useState(false);
-  const fromFeishu = isFeishuSource(file.source);
+  const resync = useServerFn(resyncExternalSourceFn); const [syncing, setSyncing] = useState(false);
+  const extSource = parseExternalSource(file.source);
+  const extLabel = externalSourceLabel(file.source);
+  const canResync = !!extSource;
   const doResync = async () => {
     setSyncing(true);
     try {
       const r = await resync({ data: { id: file.id } });
-      if (r.ok) { await wb.refresh(); toast.success('已更新为飞书里的最新内容'); } else toast.error(`${r.problem.message}，工作台里这一份没有动`);
+      if (r.ok) { await wb.refresh(); toast.success(`已更新为${extLabel || '外部来源'}里的最新内容`); } else toast.error(`${r.problem.message}，工作台里这一份没有动`);
     } catch (e) { toast.error(e instanceof Error ? e.message : '没有同步成功'); } finally { setSyncing(false); }
   };
   const was = file.category || UNSORTED;
@@ -351,12 +488,36 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
       <div className="flex items-start gap-1.5">
         {pick.on ? <input type="checkbox" aria-label={`选中 ${file.title}`} checked={pick.picked.has(file.id)} onChange={() => pick.toggle(file.id)} className="mt-0.5 size-3.5 shrink-0" /> : <FileText className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />}
         <div className="min-w-0 flex-1">
-          <button type="button" title="打开阅读" onClick={() => void openDoc(false)} className="block max-w-full truncate text-left hover:text-primary hover:underline">{wb.mask(file.title)}</button>
+          {renamingFile ? (
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={(e) => { e.preventDefault(); void commitFileRename(); }}
+            >
+              <Input
+                autoFocus
+                value={titleDraft}
+                maxLength={120}
+                disabled={savingTitle}
+                aria-label={`重命名 ${file.title}`}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRenamingFile(false);
+                  }
+                }}
+                onBlur={() => { if (!savingTitle) void commitFileRename(); }}
+                className="h-7 min-w-36 flex-1 text-xs"
+              />
+            </form>
+          ) : (
+            <button type="button" title="打开阅读" onClick={() => void openDoc(false)} className="block max-w-full truncate text-left hover:text-primary hover:underline">{wb.mask(file.title)}</button>
+          )}
           {doc && <Dialog open onOpenChange={(o) => { if (!o && !doc.saving) setDoc(null); }}>
             <DialogContent className="flex max-h-[88vh] max-w-3xl flex-col">
               <DialogHeader>
                 <DialogTitle>{doc.editing ? '编辑知识库文件' : wb.mask(doc.title)}</DialogTitle>
-                <DialogDescription>{fromFeishu ? '从飞书读来的。在这里改的只是工作台里的这一份，不会写回飞书；点「重新同步」时以飞书里的为准。' : file.path ? `${file.source} / ${file.path}。在这里改的只是工作台里的这一份，不会写回你电脑上的文件；重新读取这个文件夹时，以电脑上的为准。` : (file.source || '手动新建')}</DialogDescription>
+                <DialogDescription>{extLabel ? `从${extLabel}同步来的。在这里改的只是工作台里的这一份，不会写回原平台${canResync ? '；点「重新同步」时以原平台最新为准' : ''}。` : file.path ? `${file.source} / ${file.path}。在这里改的只是工作台里的这一份，不会写回你电脑上的文件；重新读取这个文件夹时，以电脑上的为准。` : (file.source || '手动新建')}</DialogDescription>
               </DialogHeader>
               {doc.editing && (
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -367,16 +528,21 @@ function FileRow({ file, reviewing, disabled, onMove }: { file: Material; review
               <div className="min-h-0 flex-1 overflow-y-auto"><DocArea value={doc.editing ? doc.text : wb.mask(doc.text)} editable={doc.editing} onChange={(draft) => setDoc((d) => (d ? { ...d, draft } : d))} label="文件内容" /></div>
               <div className="flex justify-end gap-2">
                 {doc.editing ? <><Button variant="ghost" disabled={doc.saving} onClick={() => setDoc({ ...doc, title: file.title, category: file.category || '', draft: doc.text, editing: false })}>取消</Button><Button disabled={doc.saving || !doc.draft.trim() || !doc.title.trim()} onClick={() => void saveDoc()}>{doc.saving ? '正在保存…' : '保存'}</Button></>
-                  : !wb.demoMode && <Button variant="outline" onClick={() => setDoc({ ...doc, editing: true })}><Pencil className="size-3.5" />编辑</Button>}
+                  : !wb.demoMode && <>
+                    <Button variant="ghost" onClick={() => { const full = doc.text; setDoc(null); onSplitFile({ name: file.title, text: full, materialId: file.id }); }}><Scissors className="size-3.5" />对话拆分</Button>
+                    <Button variant="outline" onClick={() => setDoc({ ...doc, editing: true })}><Pencil className="size-3.5" />编辑</Button>
+                  </>}
               </div>
             </DialogContent>
           </Dialog>}
-          <p className="truncate text-xs text-muted-foreground">{fromFeishu ? <><span className="mr-1 rounded bg-primary-soft px-1 text-primary">飞书</span>更新于 {file.updated_at.slice(0, 10)}</> : file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
+          <p className="truncate text-xs text-muted-foreground">{extLabel ? <><span className="mr-1 rounded bg-primary-soft px-1 text-primary">{extLabel}</span>更新于 {file.updated_at.slice(0, 10)}</> : file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
         </div>
         {!moving && (
           <span className="flex shrink-0 gap-2 text-xs text-muted-foreground">
             {!wb.demoMode && <button type="button" disabled={disabled} aria-label={`编辑 ${file.title}`} className="hover:text-primary" onClick={() => void openDoc(true)}>编辑</button>}
-            {fromFeishu && !wb.demoMode && <button type="button" disabled={disabled || syncing} className="hover:text-primary" onClick={() => void doResync()}>{syncing ? '同步中…' : '重新同步'}</button>}
+            {!wb.demoMode && <button type="button" disabled={disabled} aria-label={`重命名 ${file.title}`} className="hover:text-primary" onClick={() => { setTitleDraft(file.title); setRenamingFile(true); }}>重命名</button>}
+            {!wb.demoMode && <button type="button" disabled={disabled} aria-label={`对话拆分 ${file.title}`} className="hover:text-primary" onClick={() => void triggerSplit()}>拆分</button>}
+            {canResync && !wb.demoMode && <button type="button" disabled={disabled || syncing} className="hover:text-primary" onClick={() => void doResync()}>{syncing ? '同步中…' : '重新同步'}</button>}
             <button type="button" disabled={disabled} className="hover:text-primary" onClick={() => { setTarget(''); setMoving(true); }}>移到</button>
             {!reviewing && (
               <ConfirmDelete title={`把「${wb.mask(file.title)}」移入回收站？`} action="移入回收站" trigger={<button type="button" disabled={disabled} className="hover:text-destructive">移除</button>}

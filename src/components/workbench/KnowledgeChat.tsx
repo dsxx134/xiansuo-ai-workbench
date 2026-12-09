@@ -1,4 +1,4 @@
-import { ChatPanel, SopProposalCard, useBoardChat, type StackCard } from './ChatPanel';
+import { ChatPanel, SopProposalCard, SystemSopBanner, useBoardChat, type StackCard } from './ChatPanel';
 import { useWorkbench } from '@/lib/workbench-store';
 
 const STARTERS = ['帮我把未分类的资料归好类', '哪些资料说法对不上', '根据知识库起草一套 SOP'];
@@ -34,6 +34,7 @@ export function KnowledgeChat({ onClose, onOpen }: { onClose?: () => void; onOpe
       label="和 AI 说知识库"
       placeholder="哪些资料该放哪、哪两份对不上，或起草 SOP…"
       testId="kb-chat"
+      topBanner={<SystemSopBanner surface="knowledge" />}
       onClose={onClose}
       empty="可以让它整理分类、讲清哪两份资料说法对不上、看看还缺什么资料，或者结合知识库直接起草一套 SOP。所有方案都在页面上点了才生效。"
       messages={c.messages}

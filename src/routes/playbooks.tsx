@@ -3,7 +3,7 @@ import { SopChat } from "@/components/workbench/SopChat";
 import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
 import { CascadeGroupBar, FilterSelect, GroupSectionHeader, SaveViewButton, SortControl } from "@/components/workbench/BoardToolbar";
 import { createFileRoute } from "@tanstack/react-router";
-import { BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, Search, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "@/components/workbench/bits";
 import { useServerFn } from "@tanstack/react-start";
@@ -20,13 +20,19 @@ import {
 } from "@/lib/board-filters";
 import { BUILTIN_PLAYBOOKS, type BuiltinPlaybook } from "@/lib/builtin-playbooks";
 import { skillRefKey, skillRefSchema } from "@/lib/skills";
-import { changePlaybook } from "@/lib/workbench.functions";
+import { changePlaybook, restoreSystemDefaultSopFn } from "@/lib/workbench.functions";
+import { SYSTEM_SOP_DEFS, systemSopDefByKey, systemSopKeyForPlaybook, type SystemSopKey } from "@/lib/system-default-sops";
 import { SopEditor } from "@/components/workbench/SopEditor";
 import { ReferenceDraftGrid, SopGalleryGrid, SopTableView } from "@/components/workbench/SopGallery";
 import { cleanRuns, normalizeSteps, stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
 import { stateOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/playbooks")({
+  validateSearch: (search: Record<string, unknown>): { open?: string } => {
+    const out: { open?: string } = {};
+    if (typeof search["open"] === "string" && search["open"]) out.open = search["open"];
+    return out;
+  },
   head: () => ({
     meta: [
       { title: "业务 SOP · 线索 AI" },
@@ -62,8 +68,11 @@ function normalizeSopFilter(f: SopFilter): SopFilter {
 
 function PlaybooksPage() {
   const wb = useWorkbench();
+  const routeSearch = Route.useSearch();
   const fn = useServerFn(changePlaybook);
+  const restoreDefaultFn = useServerFn(restoreSystemDefaultSopFn);
   const mut = useMutation({ mutationFn: fn });
+  const [restoringKey, setRestoringKey] = useState<SystemSopKey | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [purpose, setPurpose] = useState("");
@@ -122,6 +131,25 @@ function PlaybooksPage() {
     if (!p || !list.length) { toast.error("这套 SOP 读取失败"); return; }
     setShowCreateBox(false); setEditing(id); setTitle(p.title); setPurpose(p.purpose); setSteps(list); setNote(""); window.scrollTo({ top: 0 });
   };
+  useEffect(() => {
+    if (!routeSearch.open) return;
+    const target = wb.playbooks.find((x) => x.id === routeSearch.open);
+    if (target && editing !== target.id) openExisting(target.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeSearch.open, wb.playbooks.length]);
+  const handleRestoreDefault = async (key: SystemSopKey) => {
+    setRestoringKey(key);
+    try {
+      const res = await restoreDefaultFn({ data: { key } });
+      await wb.refresh();
+      toast.success(`已将「${res.title}」恢复为默认步骤并存为第 ${res.version} 版（历史版本已保留）`);
+      if (editing === res.id) setEditing(null);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "恢复默认步骤失败");
+    } finally {
+      setRestoringKey(null);
+    }
+  };
   const patch = (id: string, change: Partial<WorkflowStep>) => setSteps((a) => a.map((x) => (x.id === id ? { ...x, ...change } : x)));
   const move = (i: number, by: number) => setSteps((a) => { const b = [...a]; const x = b[i]; const y = b[i + by]; if (!x || !y) return a; b[i] = y; b[i + by] = x; return b; });
   const save = async () => {
@@ -159,7 +187,10 @@ function PlaybooksPage() {
   const activeRuns = activePlaybook ? cleanRuns(states, activePlaybook.id, activePlaybook.current_version) : 0;
   const activeVersions = activePlaybook ? wb.versions.filter((v) => v.playbook_id === activePlaybook.id) : [];
   const pbById = new Map(wb.playbooks.map((p) => [p.id, p]));
-  const sopMetaList: SopRowMeta[] = useMemo(() => wb.playbooks.map((p) => {
+  const sysMap = wb.kb.systemDefaultSops;
+  const systemSopIds = new Set(Object.values(sysMap ?? {}).filter((id): id is string => !!id));
+  const ownPlaybooks = wb.playbooks.filter((p) => !systemSopIds.has(p.id));
+  const sopMetaList: SopRowMeta[] = useMemo(() => ownPlaybooks.map((p) => {
     const list = stepsOf(p.id, p.current_version);
     const verUpdated = wb.versions.find((v) => v.playbook_id === p.id && v.version === p.current_version)?.created_at;
     const relatedTasks = states.filter((s) => s.playbookId === p.id);
@@ -265,6 +296,16 @@ function PlaybooksPage() {
           onFix={(id) => void fix(id)}
           onRollback={rollbackVersion}
           onClose={() => setEditing(null)}
+          systemInfo={activePlaybook ? (() => {
+            const key = systemSopKeyForPlaybook(activePlaybook.id, sysMap);
+            if (!key) return undefined;
+            const def = systemSopDefByKey(key);
+            return {
+              boardLabel: def.boardLabel,
+              restoring: restoringKey === key,
+              onRestore: () => handleRestoreDefault(key),
+            };
+          })() : undefined}
         />
         {wb.userId && (
           <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
@@ -454,13 +495,13 @@ function PlaybooksPage() {
       )}
 
       <div className="mt-4 flex items-baseline justify-between gap-2">
-        <h2 className="text-base font-semibold">我的 SOP{wb.playbooks.length > 0 ? `（${visiblePlaybooks.length}）` : ""}</h2>
-        {wb.playbooks.length > 0 && <span className="text-xs text-muted-foreground">点击任意画册卡片展开编辑</span>}
+        <h2 className="text-base font-semibold">我的业务 SOP{ownPlaybooks.length > 0 ? `（${visiblePlaybooks.length}）` : ""}</h2>
+        {ownPlaybooks.length > 0 && <span className="text-xs text-muted-foreground">点击任意画册卡片展开编辑</span>}
       </div>
       {visiblePlaybooks.length === 0 ? (
         <div className="mt-3 flex flex-col items-center rounded-2xl border border-dashed border-border bg-card/60 p-6 text-center text-sm text-muted-foreground">
-          {wb.playbooks.length === 0
-            ? "你还没有保存过自己的 SOP。可以在右下角的线索 AI 气泡里让 AI 帮你起草一套，或者点下方任意参考草稿卡片复制来审定。"
+          {ownPlaybooks.length === 0
+            ? "你还没有保存过自己的业务 SOP。可以在右侧的线索 AI 里起草一套，或者点下方任意参考草稿卡片复制来审定。"
             : (
               <>
                 <p>当前筛选条件下没有 SOP。</p>
@@ -487,6 +528,44 @@ function PlaybooksPage() {
         <SopGalleryGrid playbooks={visiblePlaybooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
       ) : (
         <SopTableView playbooks={visiblePlaybooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
+      )}
+
+      {wb.userId && (
+        <section className="mt-6" aria-label="工作台默认 SOP" data-testid="system-default-sops">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold">工作台默认 SOP（3）</h2>
+            <span className="text-xs text-muted-foreground">直接驱动三大板块右侧对话栏的整理规矩，支持微调、留版和恢复默认步骤</span>
+          </div>
+          <div className="mt-3 grid gap-3 md:grid-cols-3">
+            {SYSTEM_SOP_DEFS.map((def) => {
+              const id = sysMap?.[def.key];
+              const pb = id ? pbById.get(id) : undefined;
+              const ver = pb?.current_version ?? 1;
+              const stepList = pb ? stepsOf(pb.id, pb.current_version) : def.defaultSteps;
+              return (
+                <article key={def.key} className="flex flex-col justify-between rounded-2xl border border-border bg-card p-4 shadow-2xs">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="rounded-full bg-primary-soft px-2 py-0.5 font-medium text-primary">{def.boardLabel}</span>
+                      <span className="text-muted-foreground">第 {ver} 版 · {stepList.length} 步</span>
+                    </div>
+                    <h3 className="mt-2 font-semibold text-foreground">{pb?.title ?? def.title}</h3>
+                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{pb?.purpose || def.purpose}</p>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={!pb} onClick={() => { if (pb) openExisting(pb.id); }}>
+                      查看与微调
+                    </Button>
+                    <Button type="button" size="sm" variant="ghost" className="h-7 text-xs text-muted-foreground" disabled={!pb || restoringKey === def.key} onClick={() => void handleRestoreDefault(def.key)}>
+                      <RotateCcw className="size-3" />
+                      {restoringKey === def.key ? "恢复中…" : "恢复默认步骤"}
+                    </Button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       <section className="mt-6">

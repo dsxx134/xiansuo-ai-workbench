@@ -43,19 +43,30 @@ export const searchSopsByMeaning = createServerFn({ method: 'POST' })
       return { id: p.id, 名称: p.title, 状态: p.status === 'fixed' ? '已固化' : '试跑中', 适用情况: p.purpose, 步骤: steps };
     });
     const allowed = new Set(own.map((p) => p.id));
-    const { askJson } = await import('./model.server');
-    const out = await askJson({
-      name: 'sop_semantic_search',
-      schema: matchJson,
-      parse: (v) => matchOutput.parse(v),
-      system: '你在帮一人公司老板从他自己的业务 SOP 里按意思检索最贴合的流程。\n规则：\n1. 按语义、业务场景和步骤内容匹配，不只看字面是否包含（例如搜“发圈”“日常种草”可匹配“朋友圈日更”，搜“获客”“谈单”可匹配相关引流或成交流程）。\n2. 只能返回“可用 SOP”列表里真实存在的 id，按贴合度从高到低排，最多 6 个；已固化优先于同等贴合的试跑中。\n3. reason 用 16 个字以内的大白话说明为什么贴合。\n4. 确实没有贴合的就返回空数组，不要硬凑。',
-      user: { 老板搜的词: data.query, ...(data.taskInput ? { 当前这件事: data.taskInput } : {}), 可用SOP: candidates },
-    });
-    const seen = new Set<string>();
-    const matches = out.matches.flatMap((m) => {
-      if (!allowed.has(m.id) || seen.has(m.id)) return [];
-      seen.add(m.id);
-      return [{ id: m.id, reason: m.reason.trim().slice(0, 60) }];
-    }).slice(0, 6);
-    return { matches };
+    const { ModelError, askJson } = await import('./model.server');
+    try {
+      const out = await askJson({
+        name: 'sop_semantic_search',
+        schema: matchJson,
+        parse: (v) => matchOutput.parse(v),
+        system: '你在帮一人公司老板从他自己的业务 SOP 里按意思检索最贴合的流程。\n规则：\n1. 按语义、业务场景和步骤内容匹配，不只看字面是否包含（例如搜“发圈”“日常种草”可匹配“朋友圈日更”，搜“获客”“谈单”可匹配相关引流或成交流程）。\n2. 只能返回“可用 SOP”列表里真实存在的 id，按贴合度从高到低排，最多 6 个；已固化优先于同等贴合的试跑中。\n3. reason 用 16 个字以内的大白话说明为什么贴合。\n4. 确实没有贴合的就返回空数组，不要硬凑。',
+        user: { 老板搜的词: data.query, ...(data.taskInput ? { 当前这件事: data.taskInput } : {}), 可用SOP: candidates },
+      });
+      const seen = new Set<string>();
+      const matches = out.matches.flatMap((m) => {
+        if (!allowed.has(m.id) || seen.has(m.id)) return [];
+        seen.add(m.id);
+        return [{ id: m.id, reason: m.reason.trim().slice(0, 60) }];
+      }).slice(0, 6);
+      return { matches };
+    } catch (e) {
+      if (e instanceof ModelError && e.status === 400) {
+        const [{ kbShape }, { isPrimaryDeviceEngine }] = await Promise.all([import('./settings-shape'), import('./device-bridge')]);
+        const st = await db.from('workbench_settings').select('kb').maybeSingle();
+        if (isPrimaryDeviceEngine(kbShape.parse(st.data?.kb ?? {}).bridge.primaryEngine)) {
+          return { matches: [] as { id: string; reason: string }[] };
+        }
+      }
+      throw e;
+    }
   });
