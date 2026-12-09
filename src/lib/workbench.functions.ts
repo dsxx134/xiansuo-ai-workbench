@@ -66,6 +66,7 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([requir
         if (!refreshed.error && refreshed.data) settingsRow = refreshed.data;
       }
     }
+    void import('./agent-snapshot.server').then(({ refreshLocalAgentSnapshotSafe }) => refreshLocalAgentSnapshotSafe(db)).catch(() => undefined);
   }
   const safeKb = rawKb ? { ...rawKb, bridge: stripBridgeSecrets(rawKb.bridge) } : null;
   return {

@@ -490,7 +490,7 @@ function buildStepPrompt(job, context, taskFile, { mcpAsync = false, imagePaths 
       imagePaths.length ? `【机主附带截图（可用 read_file 查看）】\n${imagePaths.join('\n')}` : '',
       `【完整上下文文件】${taskFile}`,
       mcpAsync
-        ? `【交回方式（必须遵守）】改好后请直接调用 xiansuo-ai MCP 工具 update_draft_item（task_id=${context.task_id || job.taskId}, revision=${context.revision}, step_id=${context.step_id || job.stepId}, item_id=${context.item_id}）更新卡片正文；若认为值得沉淀为长期规则，同时反问一次 WHY 并调用 propose_tuning_note。`
+        ? `【交回方式（必须遵守）】改好后请直接调用 xiansuo-ai MCP 工具 update_draft_item（task_id=${context.task_id || job.taskId}, revision=${context.revision}, step_id=${context.step_id || job.stepId}, item_id=${context.item_id}）更新卡片正文；若认为值得沉淀为长期规则或含新业务口径，同时反问一次 WHY 并调用 sync_workbench_delta / propose_tuning_note，并在末尾附工作台同步回执。`
         : '请直接输出修改后的完整卡片正文。',
     ].filter(Boolean).join('\n\n');
   }
@@ -516,7 +516,7 @@ function buildStepPrompt(job, context, taskFile, { mcpAsync = false, imagePaths 
       imagePaths.length ? `【机主附带截图（可用 read_file 查看）】\n${imagePaths.join('\n')}` : '',
       `【完整上下文文件】${taskFile}`,
       mcpAsync
-        ? `【回复交回方式（必须遵守）】如有需要可先调用只读 MCP 工具（list_tasks / get_task / search_knowledge / list_sops / list_skills / list_tuning_notes）核实上下文；最后**必须调用 xiansuo-ai MCP 工具 post_workbench_reply**（传 job_id="${job.id}" 与 reply，以及可选 suggestions / task_proposal / sop_proposal / layout / task_plan / kb_categories）把回复和待确认提案推回工作台右侧对话框。所有提案仅作展示、绝不代点确认。`
+        ? `【回复交回方式（必须遵守）】如有需要可先调用只读 MCP 工具（list_tasks / get_task / search_knowledge / list_sops / list_skills / list_tuning_notes）核实上下文；若机主本轮提供了增量业务事实、改稿偏好或排期，务必随 post_workbench_reply 的 deltas 参数（或单独调用 sync_workbench_delta）同步入库，并在回复末尾附「工作台同步回执」；最后**必须调用 xiansuo-ai MCP 工具 post_workbench_reply**（传 job_id="${job.id}" 与 reply，以及可选 suggestions / task_proposal / sop_proposal / layout / task_plan / kb_categories / deltas）把回复和待确认提案推回工作台右侧对话框。所有提案仅作展示、绝不代点确认。`
         : '请用简洁大白话回答机主的问题或给出方案建议。',
     ].filter(Boolean).join('\n\n');
   }
@@ -545,7 +545,7 @@ function buildStepPrompt(job, context, taskFile, { mcpAsync = false, imagePaths 
   ];
   if (mcpAsync) {
     lines.push(
-      `【完成交回方式（必须遵守）】当前已由工作台预先认领这一步（task_id=${context.task_id || job.taskId}, step_id=${s.id || job.stepId}）。完成后请调用 xiansuo-ai MCP 工具 submit_step_output 提交步骤成果（items 至少 1 条非空正文；materialIds 仅填参考资料 id），遇到无法解决的阻塞请调用 fail_task_work。绝不替机主点击确认、固化 SOP 或对外发布。`,
+      `【完成交回方式（必须遵守）】当前已由工作台预先认领这一步（task_id=${context.task_id || job.taskId}, step_id=${s.id || job.stepId}）。完成后请调用 xiansuo-ai MCP 工具 submit_step_output 提交步骤成果（items 至少 1 条非空正文；materialIds 仅填参考资料 id），若本步沉淀了新业务规则/偏好请一并调用 sync_workbench_delta / propose_tuning_note 并附工作台同步回执；遇到无法解决的阻塞请调用 fail_task_work。绝不替机主点击确认、固化 SOP 或对外发布。`,
     );
   } else {
     lines.push(`请直接给出清晰、可交付的执行结果正文（不要空话；如果有实际写入或变更的文件路径，请写明）。`);

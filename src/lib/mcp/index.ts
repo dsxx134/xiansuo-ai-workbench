@@ -36,6 +36,7 @@ import saveSkill from './tools/save-skill';
 import searchKnowledge from './tools/search-knowledge';
 import submitStepOutput from './tools/submit-step-output';
 import submitTaskUnderstanding from './tools/submit-task-understanding';
+import syncWorkbenchDelta from './tools/sync-workbench-delta';
 import updateDraftItem from './tools/update-draft-item';
 import updateKnowledgeFile from './tools/update-knowledge-file';
 
@@ -49,8 +50,8 @@ const guard =
 export default defineMcp({
   name: 'ai-workbench-studio',
   title: 'AI Workbench Studio',
-  version: '0.2.0',
-  instructions: 'Tools for the owner\'s AI workbench: read tasks, chat, SOPs, results, skills, tuning notes, remarks, conflicts and the knowledge base; create tasks, claim & submit task understanding or step deliverables, edit unconfirmed draft items, attach context, draft trial SOPs, create/update/restore/soft-delete knowledge files, propose categories or tuning notes, and save skills. Mandatory closing loop after any deliverable or owner feedback: (1) sync the finalized output into the workbench (submit_step_output for task steps, create_knowledge_file/update_knowledge_file for standalone outputs); (2) ask WHY ("why did we write/do it this way, or why did the owner adjust it?"); (3) check list_skills and list_tuning_notes to avoid duplicates, then call propose_tuning_note as pending (setting target=skill/preference/sop/knowledge, rationale=WHY, and said=owner quote) so reusable rules are distilled for the owner to adopt. When the owner praises or affirms a draft/output ("that version is great / keep this style"), also proactively call propose_tuning_note with signal="positive" and a short representative exemplar_snippet. Never overwrite an existing skill without confirmation, and never confirm understanding or steps, fix SOPs, settle conflicts, adopt tuning notes, execute connectors, publish, contact customers, spend money, or permanently destroy data: the owner approves every irreversible action inside the workbench.',
+  version: '0.3.0',
+  instructions: 'Tools for the owner\'s AI workbench: read tasks, chat, SOPs, results, skills, tuning notes, remarks, conflicts and the knowledge base; create tasks, claim & submit task understanding or step deliverables, edit unconfirmed draft items, attach context, draft trial SOPs, create/update/restore/soft-delete knowledge files, propose categories or tuning notes, batch-sync increments via sync_workbench_delta, and save skills. Mandatory closing loop after any deliverable, business increment, or owner feedback: (1) prefer calling sync_workbench_delta (one call to update/append knowledge_updates, submit pending tuning_notes with target+rationale+said, and attach/create task_updates), or submit_step_output / post_workbench_reply(deltas) for task/board handoffs; (2) ask WHY ("why did we write/do it this way, or why did the owner adjust it?") and check list_skills/list_tuning_notes to avoid duplicates; (3) when the owner praises or affirms a draft ("that version is great / keep this style"), proactively submit a positive tuning note with signal="positive" and a representative exemplar_snippet; (4) end every business/incremental turn with an explicit 工作台同步回执 block (or explicitly state 本轮无新增业务增量). Never overwrite an existing skill without confirmation, and never confirm understanding or steps, fix SOPs, settle conflicts, adopt tuning notes, execute connectors, publish, contact customers, spend money, or permanently destroy data.',
   ...(guard ? { auth: guard } : {}),
   tools: [
     listTasks,
@@ -86,6 +87,7 @@ export default defineMcp({
     listConnectors,
     listTuning,
     proposeTuningNote,
+    syncWorkbenchDelta,
     postWorkbenchReply,
     listRemarks,
     listConflicts,

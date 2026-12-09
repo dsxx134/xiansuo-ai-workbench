@@ -7,6 +7,14 @@ import { AgentError, agentFail, asJson, taskBrief, validUuid, waitingFor } from 
 import { type Caller } from './caller.server';
 import { serverAuthMode } from './hosting';
 import { MAX_CHARS, PRESET_CATEGORIES, UNSORTED, cleanCategory, knownPaths } from './knowledge';
+import { refreshLocalAgentSnapshotSafe } from './agent-snapshot.server';
+import {
+  appendKnowledgeContent,
+  formatSyncReceipt,
+  hasAnyDelta,
+  workbenchDeltaInputSchema,
+  type WorkbenchDeltaApplied,
+} from './workbench-delta';
 import { findDuplicates, type DupDoc } from './knowledge-dedupe';
 import { buildPositiveEvidence, dedupeRuleKey, memoryExemplar, memorySignal, normalizeCategory } from './memory-preferences';
 import { kbShape } from './settings-shape';
@@ -1046,4 +1054,113 @@ export async function agentListConflicts({ db }: Caller, input: { status: 'open'
       owner_note: c.note,
       at: c.at,
     }));
+}
+
+// 单次聚合增量回写：合并知识库新建/追加、待确认调优/样张、任务建卡或上下文补充，降低多步漏写概率。
+export async function agentSyncWorkbenchDelta(caller: Caller, rawInput: unknown) {
+  const input = workbenchDeltaInputSchema.parse(rawInput ?? {});
+  if (!hasAnyDelta(input)) {
+    agentFail('请至少提供一项知识库、调优意见或任务增量');
+  }
+
+  const applied: WorkbenchDeltaApplied = { knowledge: [], tuning: [], tasks: [] };
+  const skipped: string[] = [];
+  const errors: string[] = [];
+
+  for (const k of input.knowledge_updates) {
+    try {
+      if (k.mode === 'create' || !k.id) {
+        const title = k.title?.trim() || '外部同步资料';
+        const created = await agentCreateKnowledge(caller, {
+          title,
+          content: k.content,
+          ...(k.kind ? { kind: k.kind } : {}),
+          ...(k.category ? { category: k.category } : {}),
+          ...(k.source ? { source: k.source } : {}),
+        });
+        applied.knowledge.push({ id: created.id, title: created.title, mode: 'create', folder: created.folder });
+      } else if (k.mode === 'append') {
+        const existing = await agentReadKnowledge(caller, k.id);
+        const appended = appendKnowledgeContent(existing.content, k.content);
+        if (appended.duplicate) {
+          skipped.push(`《${existing.title}》已有相同增量内容`);
+          continue;
+        }
+        const updated = await agentUpdateKnowledge(caller, {
+          id: existing.id,
+          content: appended.content,
+          ...(k.title ? { title: k.title } : {}),
+          ...(k.category !== undefined ? { category: k.category } : {}),
+        });
+        applied.knowledge.push({ id: updated.id, title: updated.title, mode: 'append', folder: updated.folder });
+      } else {
+        const updated = await agentUpdateKnowledge(caller, {
+          id: k.id,
+          content: k.content,
+          ...(k.title ? { title: k.title } : {}),
+          ...(k.category !== undefined ? { category: k.category } : {}),
+        });
+        applied.knowledge.push({ id: updated.id, title: updated.title, mode: 'replace', folder: updated.folder });
+      }
+    } catch (e) {
+      errors.push(`知识库(${k.title || k.id || k.mode})：${e instanceof Error ? e.message : '写入失败'}`);
+    }
+  }
+
+  for (const t of input.tuning_notes) {
+    try {
+      const res = await agentProposeTuning(caller, {
+        rule: t.rule,
+        target: t.target,
+        category: t.category,
+        rationale: t.rationale,
+        said: t.said,
+        ...(t.task_id ? { task_id: t.task_id } : {}),
+        ...(t.playbook_id ? { playbook_id: t.playbook_id } : {}),
+        step_title: t.step_title,
+        target_ref: t.target_ref,
+        signal: t.signal,
+        exemplar_ref: t.exemplar_ref,
+        exemplar_snippet: t.exemplar_snippet,
+      });
+      if ('duplicate' in res && res.duplicate) {
+        skipped.push(`调优「${t.rule.slice(0, 24)}」已存在`);
+      } else if ('id' in res && typeof res.id === 'string') {
+        applied.tuning.push({ id: res.id, rule: t.rule, target: t.target, signal: t.signal });
+      }
+    } catch (e) {
+      errors.push(`调优(${t.rule.slice(0, 20)})：${e instanceof Error ? e.message : '提交失败'}`);
+    }
+  }
+
+  for (const tk of input.task_updates) {
+    try {
+      if (tk.mode === 'create') {
+        if (!tk.input?.trim()) agentFail('新建任务请填写 input 内容');
+        const created = await agentCreateTask(caller, tk.input);
+        applied.tasks.push({ id: created.id, title: created.title, mode: 'create', revision: 0 });
+      } else {
+        if (!tk.task_id) agentFail('补充任务上下文请提供 task_id');
+        const [{ agentAttachTaskContext }, info] = await Promise.all([
+          import('./agent-task-exec.server'),
+          agentGetTask(caller, tk.task_id),
+        ]);
+        const rev = tk.revision ?? info.revision;
+        const attached = await agentAttachTaskContext(caller, {
+          taskId: tk.task_id,
+          revision: rev,
+          materialIds: tk.material_ids ?? [],
+          note: tk.note ?? '',
+        });
+        applied.tasks.push({ id: attached.task_id, title: info.title, mode: 'attach', revision: attached.revision });
+      }
+    } catch (e) {
+      errors.push(`任务(${tk.task_id || 'new'})：${e instanceof Error ? e.message : '更新失败'}`);
+    }
+  }
+
+  await refreshLocalAgentSnapshotSafe(caller.db);
+  const summary = input.summary?.trim() || '已完成工作台增量同步';
+  const result = { ok: errors.length === 0, summary, applied, skipped, errors };
+  return { ...result, receipt_markdown: formatSyncReceipt(result) };
 }

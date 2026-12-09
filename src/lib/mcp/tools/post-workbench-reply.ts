@@ -1,6 +1,7 @@
 import { defineTool } from '@lovable.dev/mcp-js';
 import { z } from 'zod';
 import { withCaller } from '../run';
+import { workbenchDeltaInputFields } from '../../workbench-delta';
 
 const stepSchema = z.object({
   title: z.string().min(1).max(120),
@@ -77,6 +78,10 @@ export default defineTool({
       .max(200)
       .default([])
       .describe('Optional proposed knowledge-base folder placements (sets proposed_category only; never settles).'),
+    deltas: z
+      .object(workbenchDeltaInputFields)
+      .optional()
+      .describe('Optional incremental knowledge/tuning/task deltas to sync atomically alongside this reply.'),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   handler: (input, ctx) =>
@@ -128,6 +133,7 @@ export default defineTool({
             }
           : {}),
         kbCategories: input.kb_categories.map((k) => ({ materialId: k.material_id, category: k.category })),
+        ...(input.deltas ? { deltas: input.deltas } : {}),
       }),
     ),
 });

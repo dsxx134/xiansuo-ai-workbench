@@ -55,8 +55,8 @@ import { useWorkbench } from "@/lib/workbench-store";
 
 const COLLAB_PROMPT = `每次连接本工作台干活时，必须严格走完以下三步闭环：
 1. 动手前先读：查 list_skills、list_sops、list_tuning_notes 和 search_knowledge，按我已有的资料、Skill 规矩和偏好来做，不瞎猜。
-2. 出了定稿立刻存：任务步骤用 submit_step_output 交回；独立产出（文案、公告、方案、链接汇总等）立刻用 create_knowledge_file / update_knowledge_file 存进知识库对应目录。
-3. 每步有产出或收到我改稿/纠偏后，强制反问一次 WHY（“我为什么要这么写 / 为什么机主这么改？”）：先用 list_skills 和 list_tuning_notes 查重，再调用 propose_tuning_note 把可复用的规矩、写法或避坑点提议成待确认记录（target 选 skill / preference / sop / knowledge，rationale 写清 WHY，said 保留我的原话），留给我自己在工作台一键采纳固化；绝不未经确认直接覆盖我已有的 Skill 或代点确认。`;
+2. 出了定稿或收到增量立刻存：任务步骤用 submit_step_output 交回；只要我提出任何新的业务口径、改稿偏好、排期或待办增量，优先调用一次 sync_workbench_delta（或随 post_workbench_reply 传 deltas）同时更新知识库（create/append）、提交待确认调优/样张与补充/新建任务。
+3. 反问 WHY 并给回执：每次有产出或收到改稿/夸奖后反问 WHY，查重后把可复用规矩（或正向样张）提议成 pending 调优；涉及业务或增量的回合末尾必须附一段「工作台同步回执」（写清更新了哪条，或写明本轮无新增业务增量），绝不代点确认或覆盖已有 Skill。`;
 
 interface McpToolGuide {
   id: string;

@@ -6,6 +6,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Database, Json } from '@/integrations/supabase/types';
 import { AgentError, validUuid } from './agent-errors';
+import { hasAnyDelta, workbenchDeltaInputSchema } from './workbench-delta';
 import {
   agentClaimStep,
   agentClaimUnderstanding,
@@ -1256,12 +1257,13 @@ export const postWorkbenchReplySchema = z.object({
     )
     .max(200)
     .default([]),
+  deltas: workbenchDeltaInputSchema.optional(),
 });
 
 export async function postWorkbenchReply(
   caller: Caller,
   rawInput: z.infer<typeof postWorkbenchReplySchema>,
-): Promise<{ ok: true; jobId: string; messageId: string; conversationId: string }> {
+): Promise<{ ok: true; jobId: string; messageId: string; conversationId: string; deltaReceipt?: string }> {
   const input = postWorkbenchReplySchema.parse(rawInput);
   const kb0 = await loadKb(caller.db);
   const job = kb0.bridge.jobs.find((j) => j.id === input.jobId && j.kind === 'chat_turn');
@@ -1388,6 +1390,13 @@ export async function postWorkbenchReply(
   if (ins.error || !ins.data) throw new AgentError('保存回复消息失败，请重试');
 
   const convId = (input.conversationId?.trim() || job.conversationId).slice(0, 120);
+  let deltaReceipt = '';
+  if (input.deltas && hasAnyDelta(input.deltas)) {
+    const { agentSyncWorkbenchDelta } = await import('./agent-api.server');
+    const syncRes = await agentSyncWorkbenchDelta(caller, input.deltas);
+    deltaReceipt = syncRes.receipt_markdown;
+  }
+
   const replyPayload: BridgeChatReply = {
     reply,
     messageIds: [ins.data.id],
@@ -1422,7 +1431,10 @@ export async function postWorkbenchReply(
             progress: '已由 Antigravity 回传回复',
             resultSummary: reply.slice(0, 400),
             replyPayload,
-            logs: [...j.logs, `${nowIso.slice(11, 19)} 已经 post_workbench_reply 交回回复`].slice(-BRIDGE_LOG_LIMIT),
+            logs: [
+              ...j.logs,
+              `${nowIso.slice(11, 19)} 已经 post_workbench_reply 交回回复${deltaReceipt ? '（含增量同步）' : ''}`,
+            ].slice(-BRIDGE_LOG_LIMIT),
           }
         : j,
     );
@@ -1430,8 +1442,14 @@ export async function postWorkbenchReply(
   });
 
   wakeDevice(caller.userId, job.deviceId);
-  log('info', 'bridge.job_synced_mcp', { outcome: 'done' });
-  return { ok: true, jobId: job.id, messageId: ins.data.id, conversationId: convId };
+  log('info', 'bridge.job_synced_mcp', { outcome: 'done', hasDeltas: !!deltaReceipt });
+  return {
+    ok: true,
+    jobId: job.id,
+    messageId: ins.data.id,
+    conversationId: convId,
+    ...(deltaReceipt ? { deltaReceipt } : {}),
+  };
 }
 
 // ── 设备侧 HTTP 接口鉴权、安装令牌交换与回调核心（可脱离 HTTP 单元测试） ──
