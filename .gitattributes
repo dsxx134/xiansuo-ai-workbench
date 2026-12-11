@@ -1,0 +1,3 @@
+# 保持跨平台 ESM 与 Shell 脚本为 LF，防止 Windows autocrlf 导致 #!/usr/bin/env node 与 Vite/Rolldown 解析异常
+*.mjs text eol=lf
+*.sh text eol=lf
