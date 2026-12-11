@@ -4,7 +4,8 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { serverAuthMode } from './hosting';
+import { serverCapabilities } from './edition';
+import { readJsonSafe, writeJsonAtomic } from './local-json-store.server';
 import {
   classifyModelHttpError,
   maskKeyLast4,
@@ -125,7 +126,7 @@ export function verifyTestToken(fp: string, token: string, now = Date.now()): bo
 }
 
 function assertLocalMode(): void {
-  if (serverAuthMode() !== 'local') throw new Error('仅本机版支持在工作台内配置模型。');
+  if (!serverCapabilities().localModelConfigEnabled) throw new Error('仅本机版支持在工作台内配置模型。');
 }
 
 function validateInput(raw: LocalModelInput): { provider: LocalModelProvider; baseUrl: string; model: string; apiKey: string } {
@@ -139,9 +140,8 @@ function validateInput(raw: LocalModelInput): { provider: LocalModelProvider; ba
 
 async function readStored(): Promise<{ record: StoredRecord; apiKey: string; storageNote: string } | null> {
   try {
-    const raw = await readFile(configPath(), 'utf8');
-    const record = JSON.parse(raw) as StoredRecord;
-    if (record.version !== 1 || !record.baseUrl || !record.model || !record.keyCipher) return null;
+    const record = await readJsonSafe<StoredRecord | null>(configPath(), null);
+    if (!record || record.version !== 1 || !record.baseUrl || !record.model || !record.keyCipher) return null;
     const { key, note } = await encryptionKey();
     const apiKey = decryptSecret(record, key);
     if (!apiKey) return null;
@@ -152,7 +152,7 @@ async function readStored(): Promise<{ record: StoredRecord; apiKey: string; sto
 }
 
 export async function resolveLocalModel(): Promise<ResolvedModel | null> {
-  if (serverAuthMode() !== 'local') return null;
+  if (!serverCapabilities().localModelConfigEnabled) return null;
   const stored = await readStored();
   if (stored) {
     return { base: stored.record.baseUrl, key: stored.apiKey, model: stored.record.model, source: 'file' };
@@ -165,7 +165,7 @@ export async function resolveLocalModel(): Promise<ResolvedModel | null> {
 }
 
 export async function getLocalModelStatus(): Promise<LocalModelStatus> {
-  if (serverAuthMode() !== 'local') {
+  if (!serverCapabilities().localModelConfigEnabled) {
     return { supported: false, configured: true, source: 'env', provider: 'custom', baseUrl: '', model: '', keyLast4: '', updatedAt: null, storageNote: '' };
   }
   const stored = await readStored();
@@ -249,10 +249,7 @@ export async function saveLocalModelConfig(raw: LocalModelInput, testToken: stri
     keyCipher: enc.cipher,
     updatedAt: new Date().toISOString(),
   };
-  const path = configPath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, JSON.stringify(record, null, 2), { mode: 0o600 });
-  await chmod(path, 0o600).catch(() => undefined);
+  await writeJsonAtomic(configPath(), record);
   log('info', 'local_model.saved', { provider: input.provider, model: input.model });
   return {
     supported: true,

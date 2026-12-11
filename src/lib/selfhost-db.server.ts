@@ -1,8 +1,7 @@
 // 自己服务器上的数据读写：直接连 PostgreSQL，写法与云端客户端保持一致（只实现本项目用到的那部分）。
 // 每次读写都在一个事务里切到 authenticated 身份并带上当前用户，所以“只能看到自己的数据”仍由数据库的行级规则保证。
 import pg from 'pg';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import type { Database } from '@/integrations/supabase/types';
+import type { WorkbenchDb } from './caller.server';
 import { log } from './log.server';
 
 type Row = Record<string, unknown>;
@@ -67,11 +66,12 @@ class Query implements PromiseLike<Result> {
   private filters: ((bind: Bind) => string)[] = []; private orders: string[] = [];
   private lim: number | null = null; private off: number | null = null; private one: 'single' | 'maybe' | null = null;
   private rows: Row[] = [];
+  private conflictTarget: string | null = null;
   constructor(private readonly userId: string, private readonly table: string) { if (!TABLES.has(table)) throw new Error(`不支持的表：${table}`); }
 
   select(cols = '*', opts?: { count?: string }) { if (this.op === 'select') { this.cols = cols; this.wantCount = opts?.count === 'exact'; } else this.returning = cols; return this; }
   insert(rows: Row | Row[]) { this.op = 'insert'; this.rows = Array.isArray(rows) ? rows : [rows]; return this; }
-  upsert(rows: Row | Row[]) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; return this; }
+  upsert(rows: Row | Row[], opts?: { onConflict?: string }) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; this.conflictTarget = opts?.onConflict ?? null; return this; }
   update(patch: Row) { this.op = 'update'; this.rows = [patch]; return this; }
   delete() { this.op = 'delete'; return this; }
   eq(col: string, value: unknown) { this.filters.push((b) => `${column(col)} = ${b(value)}`); return this; }
@@ -106,9 +106,17 @@ class Query implements PromiseLike<Result> {
         const values = this.rows.map((r) => `(${keys.map((k) => (r[k] === undefined ? 'DEFAULT' : bind(r[k]))).join(',')})`).join(',');
         sql = `INSERT INTO ${t} (${keys.map(ident).join(',')}) VALUES ${values}`;
         if (this.op === 'upsert') {
-          const target = CONFLICT[this.table] ?? 'id';
-          const rest = keys.filter((k) => k !== target);
-          sql += ` ON CONFLICT (${ident(target)}) DO ${rest.length ? `UPDATE SET ${rest.map((k) => `${ident(k)} = EXCLUDED.${ident(k)}`).join(',')}` : 'NOTHING'}`;
+          let targets: string[];
+          if (this.conflictTarget !== null) {
+            targets = this.conflictTarget.split(',').map((c) => c.trim()).filter(Boolean);
+            if (!targets.length) throw new Error('不支持的冲突字段');
+            targets.forEach(ident);
+          } else {
+            targets = [CONFLICT[this.table] ?? 'id'];
+          }
+          const targetSet = new Set(targets);
+          const rest = keys.filter((k) => !targetSet.has(k));
+          sql += ` ON CONFLICT (${targets.map(ident).join(',')}) DO ${rest.length ? `UPDATE SET ${rest.map((k) => `${ident(k)} = EXCLUDED.${ident(k)}`).join(',')}` : 'NOTHING'}`;
         }
       } else if (this.op === 'update') {
         const patch = this.rows[0] ?? {}; const keys = Object.keys(patch).filter((k) => patch[k] !== undefined);
@@ -140,8 +148,13 @@ class Query implements PromiseLike<Result> {
   }
 }
 
+const SELF_DB_USER = Symbol('xiansuo.selfDbUserId');
+
 class SelfDb {
-  constructor(private readonly userId: string) {}
+  readonly [SELF_DB_USER]: string;
+  constructor(private readonly userId: string) {
+    this[SELF_DB_USER] = userId;
+  }
   from(table: string) { return new Query(this.userId, table); }
   async rpc(name: string, args?: Row | null): Promise<Result> {
     try {
@@ -154,5 +167,115 @@ class SelfDb {
   }
 }
 
+export function selfDbUserId(db: unknown): string | null {
+  if (typeof db === 'object' && db !== null && SELF_DB_USER in db) {
+    const uid = (db as Record<symbol, unknown>)[SELF_DB_USER];
+    return typeof uid === 'string' && uid ? uid : null;
+  }
+  return null;
+}
+
+export interface WorkspaceMaterialPreviewRow {
+  id: string;
+  owner_id: string;
+  kind: string;
+  category: string;
+  title: string;
+  content: string;
+  alias: string;
+  real_name: string;
+  source: string;
+  path: string;
+  proposed_category: string | null;
+  task_id: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+// 工作台初始化按需拉取资料列表：在 SQL 层直接截断 knowledge 正文为前 240 字符，
+// 避免把数千篇 40KB 全文搬运进 Node 内存再丢弃，同时严格维持 authenticated 行级隔离。
+export async function listMaterialsForWorkspaceSelfhost(
+  userId: string,
+  deleted: boolean,
+  limit: number,
+): Promise<WorkspaceMaterialPreviewRow[]> {
+  const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
+  if (safeLimit === 0) return [];
+  const sql = deleted
+    ? `SELECT id, owner_id, kind, category, title, CASE WHEN kind = 'knowledge' THEN LEFT(content, 240) ELSE content END AS content, alias, real_name, source, path, proposed_category, task_id, created_at, updated_at, deleted_at FROM public.workbench_materials WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1`
+    : `SELECT id, owner_id, kind, category, title, CASE WHEN kind = 'knowledge' THEN LEFT(content, 240) ELSE content END AS content, alias, real_name, source, path, proposed_category, task_id, created_at, updated_at, deleted_at FROM public.workbench_materials WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT $1`;
+  return asUser(userId, async (client) => {
+    const res = await client.query<WorkspaceMaterialPreviewRow>(sql, [safeLimit]);
+    return res.rows;
+  });
+}
+
+export interface WorkingTaskLeaseRow {
+  id: string;
+  revision: number;
+  working: string;
+  workingSince: string | null;
+}
+
+// 租约回收专用轻量查询：在 SQL 层直接筛选正在执行（state->>'working' 非空）的任务且不拉取整块 state JSONB/配图，
+// 彻底消除只扫最新 50 条任务带来的沉底任务漏回收盲区。
+export async function listWorkingTasksSelfhost(
+  userId: string,
+  limit = 500,
+): Promise<WorkingTaskLeaseRow[]> {
+  const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
+  if (safeLimit === 0) return [];
+  return asUser(userId, async (client) => {
+    const res = await client.query<{
+      id: string;
+      revision: number;
+      working: string;
+      working_since: string | null;
+    }>(
+      `SELECT id, revision, state->>'working' AS working, state->>'workingSince' AS working_since FROM public.workbench_tasks WHERE state->>'working' IS NOT NULL AND state->>'working' <> '' ORDER BY updated_at ASC LIMIT $1`,
+      [safeLimit],
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      revision: Number(r.revision),
+      working: r.working,
+      workingSince: r.working_since ?? null,
+    }));
+  });
+}
+
+// 在同一事务内以 FOR UPDATE 行级锁原子更新 workbench_settings.kb，避免不同板块与设备心跳并发互覆。
+export async function mutateSelfDbSettingsKb<T>(
+  userId: string,
+  mutator: (rawKb: unknown) => Promise<{ nextKb?: Record<string, unknown>; result: T; touchUpdatedAt?: boolean }> | { nextKb?: Record<string, unknown>; result: T; touchUpdatedAt?: boolean },
+): Promise<T> {
+  return asUser(userId, async (client) => {
+    await client.query(
+      'INSERT INTO public.workbench_settings (owner_id, kb) VALUES ($1, $2::jsonb) ON CONFLICT (owner_id) DO NOTHING',
+      [userId, '{}'],
+    );
+    const locked = await client.query<{ kb: unknown }>(
+      'SELECT kb FROM public.workbench_settings WHERE owner_id = $1 FOR UPDATE',
+      [userId],
+    );
+    const out = await mutator(locked.rows[0]?.kb ?? {});
+    if (out.nextKb !== undefined) {
+      if (out.touchUpdatedAt) {
+        await client.query(
+          'UPDATE public.workbench_settings SET kb = $1::jsonb, updated_at = $2 WHERE owner_id = $3',
+          [JSON.stringify(out.nextKb), new Date().toISOString(), userId],
+        );
+      } else {
+        await client.query(
+          'UPDATE public.workbench_settings SET kb = $1::jsonb WHERE owner_id = $2',
+          [JSON.stringify(out.nextKb), userId],
+        );
+      }
+    }
+    return out.result;
+  });
+}
+
 // 只实现了本项目用到的读写写法；新增写法时先补这里和 selfhost-db.test.ts。
-export const selfDb = (userId: string) => new SelfDb(userId) as unknown as SupabaseClient<Database>;
+export const selfDb = (userId: string) => new SelfDb(userId) as unknown as WorkbenchDb;

@@ -88,6 +88,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
+      { name: "referrer", content: "same-origin" },
       { title: "线索 AI · 一人公司工作台" },
       { name: "description", content: "看清业务进度，协作改写笔记并管理成果。" },
       { name: "author", content: "Lovable" },

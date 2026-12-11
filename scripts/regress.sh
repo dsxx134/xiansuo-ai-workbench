@@ -66,7 +66,13 @@ psql "$E2E_PG_URL" -qc "CREATE DATABASE ${DB}"
 DATABASE_URL="$DB_URL" node scripts/selfhost-migrate.mjs >/dev/null
 
 if want 1; then
-  stage "1 规则测试（含数据库隔离与删除）"
+  stage "1 规则测试（含数据库隔离、Schema 对齐与开源导出体检）"
+  node scripts/check-schema-parity.mjs
+  if [ -f scripts/public-export.mjs ]; then
+    PUB_TMP="/tmp/xiansuo-regress-pub-$$"
+    node scripts/public-export.mjs "$PUB_TMP" >/dev/null
+    rm -rf "$PUB_TMP"
+  fi
   SELFHOST_TEST_DATABASE_URL="$DB_URL" npx vitest run --maxWorkers=2
   passed
 fi

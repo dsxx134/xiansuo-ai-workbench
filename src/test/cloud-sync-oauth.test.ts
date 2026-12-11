@@ -462,4 +462,72 @@ describe('本地版 <-> 云端 OAuth 同步权限隔离与 Push/Pull 闭环', ()
     expect(r4.skipped).toBe(true);
     expect(r4.reason).toBe('auto_disabled');
   });
+
+  it('刷新令牌遇到云端 524 / 5xx 临时超时时不清空本地 refreshToken，恢复后可自动续期同步', async () => {
+    let failRefresh = true;
+    let refreshAttempt = 0;
+    const server = createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/oauth/token' && req.method === 'POST') {
+        refreshAttempt += 1;
+        if (failRefresh) {
+          res.writeHead(524, { 'Content-Type': 'text/plain' });
+          res.end('Cloudflare 524 Timeout');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'fresh-tok', refresh_token: 'fresh-rt', expires_in: 3600 }));
+        return;
+      }
+      if (u.pathname === '/api/sync/watermark') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, watermark: 'wm-after-524' }));
+        return;
+      }
+      if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ bundle: workspaceBundleSchema.parse({ version: 1, exportedAt: '2026-12-09T16:40:00Z', sourceEdition: 'wechat' }) }));
+        return;
+      }
+      if (u.pathname === '/api/sync/bundle' && req.method === 'POST') {
+        const zero = { added: 0, updated: 0, deleted: 0, skipped: 1, renamed: 0 };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ applied: { materials: zero, foldersAdded: 0, playbooks: zero, skills: zero, memories: zero, tasks: zero, results: zero, conflicts: zero, totalAdded: 0, totalUpdated: 0, totalDeleted: 0, totalSkipped: 1 } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    const { port } = server.address() as { port: number };
+    const origin = `http://127.0.0.1:${port}`;
+
+    const dir = makeTempDir('xiansuo-524-');
+    const filePath = join(dir, 'cloud-sync.json');
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        cloudUrl: origin,
+        clientId: 'cid-1',
+        accessToken: 'expired-tok',
+        refreshToken: 'valid-rt',
+        expiresAt: Date.now() - 1000,
+        tokenEndpoint: `${origin}/oauth/token`,
+      }),
+    );
+
+    const { caller } = createMinimalCaller();
+    const first = await runBidirectionalSync(caller, { filePath });
+    expect(first.ok).toBe(false);
+    // 关键断言：遇到 524 后仍保持 connected（refreshToken 绝不被抹掉）
+    const statusAfter524 = await getLocalCloudSyncStatus(filePath);
+    expect(statusAfter524.connected).toBe(true);
+
+    // 云端恢复后第二次同步自动续期成功，无需重新 OAuth 登录
+    failRefresh = false;
+    const second = await runBidirectionalSync(caller, { filePath });
+    expect(second.ok).toBe(true);
+    expect(refreshAttempt).toBeGreaterThanOrEqual(2);
+  });
 });

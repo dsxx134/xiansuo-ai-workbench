@@ -1,21 +1,24 @@
-// 知识库非破坏行内改名与 AI 智能命名服务端逻辑：绝不触碰硬盘原文件或 path 字段。
+// 知识库非破坏行内改名与 AI 智能命名服务端逻辑：
+// - 绝不触碰硬盘原文件或 path 字段；
+// - AI 智能命名自动串联原任务标题、所属 SOP、任务排期与归档日期，优先揪出缺日期/含「本场」「文案一」等模糊标题；
+// - 当 L3 辅助模型不可用或漏掉明显缺日期成果时，自动补齐基于真实任务的确定性命名建议，杜绝编造日期与场次。
 import { z } from 'zod';
-import type { Json } from '@/integrations/supabase/types';
 import type { Db } from './caller.server';
+import { readKb } from './kb-settings.server';
 import {
-  DEFAULT_AI_NAMING_FORMAT,
+  detectAmbiguousTitleReason,
+  extractNormalizedDate,
+  formatFiledTaskOutputTitle,
+} from './kb-naming';
+import {
+  AI_NAMING_PRESETS,
   normalizeSuggestedTitle,
-  planFolderRename,
-  rewriteCategoryPrefix,
-  validateFileTitle,
   type AiRenameProposal,
 } from './kb-rename';
-import { mirrorIfLocal } from './kb-mirror.server';
+import { KnowledgeRepository } from './knowledge-store.server';
 import { cleanCategory } from './knowledge';
-import { askJson } from './model.server';
-import { kbShape } from './settings-shape';
-
-const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
+import { runL3Json } from './cognitive-l3.server';
+import { upgradeState } from './workbench-engine';
 
 export async function renameKnowledgeFile(
   db: Db,
@@ -23,19 +26,11 @@ export async function renameKnowledgeFile(
   id: string,
   rawTitle: string,
 ): Promise<{ id: string; title: string }> {
-  const checked = validateFileTitle(rawTitle);
-  if (!checked.ok) throw new Error(checked.error);
-  const res = await db
-    .from('workbench_materials')
-    .update({ title: checked.title, updated_at: new Date().toISOString() })
-    .eq('id', id)
-    .eq('kind', 'knowledge')
-    .is('deleted_at' as never, null)
-    .select('id,title')
-    .single();
-  if (res.error) throw new Error('没找到这份资料或改名失败，请重试');
-  await mirrorIfLocal(db, userId);
-  return { id, title: checked.title };
+  return KnowledgeRepository.moveOrRenamePath(db, userId, {
+    kind: 'rename_file',
+    id,
+    title: rawTitle,
+  });
 }
 
 export async function renameKnowledgeFolder(
@@ -48,68 +43,12 @@ export async function renameKnowledgeFolder(
   | { ok: false; conflict: true; targetPath: string; existingCount: number }
   | { ok: true; newPath: string; updatedFiles: number }
 > {
-  const [matRes, stRes] = await Promise.all([
-    db
-      .from('workbench_materials')
-      .select('id,category,proposed_category')
-      .eq('kind', 'knowledge')
-      .is('deleted_at' as never, null)
-      .limit(5500),
-    db.from('workbench_settings').select('kb').maybeSingle(),
-  ]);
-  if (matRes.error) throw new Error('读取知识库分类失败，请重试');
-
-  const rows = (matRes.data ?? []) as { id: string; category: string; proposed_category: string | null }[];
-  const kb = kbShape.parse(stRes.data?.kb ?? {});
-
-  const plan = planFolderRename({
+  return KnowledgeRepository.moveOrRenamePath(db, userId, {
+    kind: 'rename_folder',
     oldPath,
     newPath,
-    categories: rows.map((r) => r.category),
-    folders: kb.folders,
+    allowMerge,
   });
-  if (!plan.ok) throw new Error(plan.error);
-
-  if (plan.conflict && !allowMerge) {
-    return {
-      ok: false,
-      conflict: true,
-      targetPath: plan.newPath,
-      existingCount: plan.existingCount,
-    };
-  }
-
-  const underOld = (p: string) => {
-    const c = cleanCategory(p);
-    return c === plan.oldPath || c.startsWith(`${plan.oldPath}/`);
-  };
-
-  let updatedFiles = 0;
-  for (const r of rows) {
-    const catChanged = underOld(r.category);
-    const propChanged = r.proposed_category !== null && underOld(r.proposed_category);
-    if (!catChanged && !propChanged) continue;
-    const nextCat = catChanged ? rewriteCategoryPrefix(r.category, plan.oldPath, plan.newPath) : r.category;
-    const nextProp = propChanged && r.proposed_category ? rewriteCategoryPrefix(r.proposed_category, plan.oldPath, plan.newPath) : r.proposed_category;
-    const up = await db
-      .from('workbench_materials')
-      .update({
-        category: nextCat,
-        ...(propChanged ? { proposed_category: nextProp } : {}),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', r.id);
-    if (up.error) throw new Error('更新文件夹下的资料路径失败，请重试');
-    updatedFiles += 1;
-  }
-
-  await db.from('workbench_settings').upsert({
-    owner_id: userId,
-    kb: json({ ...kb, folders: plan.nextFolders }),
-  });
-
-  await mirrorIfLocal(db, userId);
-  return { ok: true, newPath: plan.newPath, updatedFiles };
 }
 
 const aiRenameOutputSchema = z.object({
@@ -143,13 +82,24 @@ const aiRenameJsonSchema = {
   additionalProperties: false,
 };
 
+interface RenameCandidateRow {
+  id: string;
+  title: string;
+  category: string;
+  source: string;
+  content: string;
+  task_id?: string | null;
+  updated_at?: string | null;
+}
+
 export async function proposeAiRename(
   db: Db,
+  userId: string,
   input: { ids?: string[]; folder?: string; customRule?: string },
 ): Promise<{ proposals: AiRenameProposal[] }> {
   let query = db
     .from('workbench_materials')
-    .select('id,title,category,source,content')
+    .select('id,title,category,source,content,task_id,updated_at')
     .eq('kind', 'knowledge')
     .is('deleted_at' as never, null)
     .order('updated_at', { ascending: false });
@@ -157,52 +107,152 @@ export async function proposeAiRename(
   if (input.ids?.length) {
     query = query.in('id', input.ids.slice(0, 30));
   } else {
-    query = query.limit(200);
+    query = query.limit(250);
   }
 
   const res = await query;
   if (res.error) throw new Error('读取资料列表失败，请重试');
 
   const folderClean = input.folder ? cleanCategory(input.folder) : '';
-  const candidates = ((res.data ?? []) as { id: string; title: string; category: string; source: string; content: string }[])
-    .filter((m) => !folderClean || m.category === folderClean || m.category.startsWith(`${folderClean}/`))
+  const filtered = ((res.data ?? []) as RenameCandidateRow[]).filter(
+    (m) => !folderClean || m.category === folderClean || m.category.startsWith(`${folderClean}/`),
+  );
+
+  if (!filtered.length) return { proposals: [] };
+
+  // 优先把缺日期/模糊指代（本场/文案一/未标日期的成果）排到前 30 条，避免被已规范的长尾文件挤掉
+  const prioritized = [...filtered]
+    .sort((a, b) => {
+      const amA = detectAmbiguousTitleReason({ title: a.title, source: a.source, taskId: a.task_id, category: a.category }) ? 1 : 0;
+      const amB = detectAmbiguousTitleReason({ title: b.title, source: b.source, taskId: b.task_id, category: b.category }) ? 1 : 0;
+      if (amA !== amB) return amB - amA;
+      return (b.updated_at ?? '').localeCompare(a.updated_at ?? '');
+    })
     .slice(0, 30);
 
-  if (!candidates.length) return { proposals: [] };
+  // 批量回查关联原任务（获取真实任务名、所属业务 SOP 与排期日期），消除「本场/哪一天/哪个场景」信息断层
+  const taskIds = [...new Set(prioritized.map((m) => m.task_id).filter((id): id is string => Boolean(id)))];
+  const taskInfoMap = new Map<string, { title: string; playbookTitle: string; scheduleDate: string | null }>();
+  if (taskIds.length) {
+    const [tasksRes, kb] = await Promise.all([
+      db.from('workbench_tasks').select('id,title,state').in('id', taskIds.slice(0, 50)),
+      readKb(db).catch(() => null),
+    ]);
+    if (!tasksRes.error) {
+      for (const t of tasksRes.data ?? []) {
+        const st = upgradeState(t.state);
+        const meta = kb?.taskMeta?.[t.id];
+        taskInfoMap.set(t.id, {
+          title: t.title,
+          playbookTitle: st.playbookTitle || '',
+          scheduleDate: meta?.startAt ?? meta?.dueDate ?? null,
+        });
+      }
+    }
+  }
 
-  const ruleText = (input.customRule ?? '').trim() || DEFAULT_AI_NAMING_FORMAT;
-  const out = await askJson({
-    name: 'kb_ai_rename',
-    schema: aiRenameJsonSchema,
-    parse: (v) => aiRenameOutputSchema.parse(v),
-    system: `你是线索 AI 知识库文件整理助手。请根据每份资料的分类目录、来源标记和开头内容，为它们起清晰统一的标题。默认格式参考：「${ruleText}」。只从真实内容中提取日期、对象、主题，绝不编造信息；如果原标题已经非常清晰规范，可以跳过或仅微调。每条给一句简短命名理由。`,
-    user: {
-      命名规则要求: ruleText,
-      待命名资料列表: candidates.map((m) => ({
-        id: m.id,
-        当前标题: m.title,
-        分类目录: m.category || '未分类',
-        来源: m.source || '手动新建',
-        内容开头: m.content.slice(0, 600),
-      })),
-    },
+  const enriched = prioritized.map((m) => {
+    const tInfo = m.task_id ? taskInfoMap.get(m.task_id) : undefined;
+    const ambiguousReason = detectAmbiguousTitleReason({
+      title: m.title,
+      source: m.source,
+      taskId: m.task_id,
+      category: m.category,
+    });
+    const filedDate = extractNormalizedDate({
+      title: m.title,
+      taskTitle: tInfo?.title,
+      scheduleDate: tInfo?.scheduleDate,
+      content: m.content,
+      filedAtIso: m.updated_at,
+    });
+    const deterministicTitle = formatFiledTaskOutputTitle({
+      rawTitle: m.title,
+      taskTitle: tInfo?.title,
+      playbookTitle: tInfo?.playbookTitle,
+      category: m.category,
+      content: m.content,
+      scheduleDate: tInfo?.scheduleDate,
+      filedAtIso: m.updated_at,
+    });
+    return { row: m, tInfo, ambiguousReason, filedDate, deterministicTitle };
   });
 
-  const byId = new Map(candidates.map((m) => [m.id, m]));
+  const ruleText = (input.customRule ?? '').trim() || AI_NAMING_PRESETS[0].rule;
+  const l3 = await runL3Json(
+    { db, userId },
+    {
+      name: 'kb_ai_rename',
+      schema: aiRenameJsonSchema,
+      parse: (v) => aiRenameOutputSchema.parse(v),
+      system: `你是线索 AI 知识库文件智能命名助手。请结合每份资料的分类目录、所属原任务、归档日期和正文开头，为标题不清晰或缺日期的资料起可直接辨认的规范标题。
+规则要求：「${ruleText}」。
+硬性要求：
+1. 凡任务成果、朋友圈日更、直播备课、海报/PPT 大纲等具有时效或场次的文件，标题必须带上真实日期（YYYY-MM-DD）和具体场景/场次（例如 2026-12-09｜朋友圈·14:00｜…、2026-12-08｜行动营Day2｜…）；
+2. 严禁保留脱离上下文后看不懂的孤立词（「本场」「本次」「今日」「文案一」「文案二」「定稿说明」等），必须用所属任务名/正文里的真实场次和主题替换；
+3. 日期、场次、对象只能从「所属任务标题」「归档日期」「正文开头」里提取，绝不编造；
+4. 若原标题已经自带清晰日期与场景，可以跳过。每条给一句简短理由。`,
+      user: {
+        命名规则要求: ruleText,
+        待命名资料列表: enriched.map(({ row: m, tInfo, ambiguousReason, filedDate, deterministicTitle }) => ({
+          id: m.id,
+          当前标题: m.title,
+          分类目录: m.category || '未分类',
+          归档日期: filedDate,
+          ...(tInfo ? { 所属任务标题: tInfo.title, 所属业务SOP: tInfo.playbookTitle || null, 任务排期: tInfo.scheduleDate } : {}),
+          ...(ambiguousReason ? { 标题问题诊断: ambiguousReason } : {}),
+          ...(deterministicTitle !== m.title ? { 规则预拟参考名: deterministicTitle } : {}),
+          内容开头: m.content.slice(0, 800),
+        })),
+      },
+    },
+  );
+
+  const byId = new Map(enriched.map((item) => [item.row.id, item]));
   const proposals: AiRenameProposal[] = [];
-  for (const p of out.proposals) {
-    const src = byId.get(p.id);
-    if (!src) continue;
-    const cleanNew = normalizeSuggestedTitle(p.newTitle, src.title);
-    if (cleanNew === src.title) continue;
+  const seen = new Set<string>();
+
+  if (l3.ok) {
+    for (const p of l3.data.proposals) {
+      const item = byId.get(p.id);
+      if (!item || seen.has(p.id)) continue;
+      const cleanNew = normalizeSuggestedTitle(p.newTitle, item.row.title);
+      if (cleanNew === item.row.title) continue;
+      seen.add(p.id);
+      proposals.push({
+        id: item.row.id,
+        oldTitle: item.row.title,
+        newTitle: cleanNew,
+        reason: p.reason.trim().slice(0, 120) || '按日期、场次与内容要素规范命名',
+        category: item.row.category,
+        ...(item.tInfo?.title ? { taskTitle: item.tInfo.title } : {}),
+        filedDate: item.filedDate,
+      });
+    }
+  }
+
+  // 对明显缺日期/模糊指代的资料，若 L3 未覆盖或当前离线不可用，使用基于真实原任务的确定性命名兜底，确保永远有准确建议可用
+  for (const item of enriched) {
+    if (seen.has(item.row.id)) continue;
+    if (!item.ambiguousReason || item.deterministicTitle === item.row.title) continue;
+    seen.add(item.row.id);
     proposals.push({
-      id: src.id,
-      oldTitle: src.title,
-      newTitle: cleanNew,
-      reason: p.reason.trim().slice(0, 120) || '按内容要素与统一格式规范命名',
-      category: src.category,
+      id: item.row.id,
+      oldTitle: item.row.title,
+      newTitle: item.deterministicTitle,
+      reason: item.tInfo?.title
+        ? `按原任务「${item.tInfo.title}」自动补齐日期（${item.filedDate}）与场景标识`
+        : `${item.ambiguousReason}，已按归档日期（${item.filedDate}）与目录补齐`,
+      category: item.row.category,
+      ...(item.tInfo?.title ? { taskTitle: item.tInfo.title } : {}),
+      filedDate: item.filedDate,
     });
   }
+
+  if (!l3.ok && proposals.length === 0) {
+    throw new Error(l3.reason);
+  }
+
   return { proposals };
 }
 
@@ -211,20 +261,8 @@ export async function applyBatchRename(
   userId: string,
   items: { id: string; title: string }[],
 ): Promise<{ updated: number }> {
-  const now = new Date().toISOString();
-  let updated = 0;
-  for (const item of items) {
-    const checked = validateFileTitle(item.title);
-    if (!checked.ok) throw new Error(checked.error);
-    const r = await db
-      .from('workbench_materials')
-      .update({ title: checked.title, updated_at: now })
-      .eq('id', item.id)
-      .eq('kind', 'knowledge')
-      .is('deleted_at' as never, null);
-    if (r.error) throw new Error('批量改名保存失败，请重试');
-    updated += 1;
-  }
-  if (updated > 0) await mirrorIfLocal(db, userId);
-  return { updated };
+  return KnowledgeRepository.moveOrRenamePath(db, userId, {
+    kind: 'batch_rename_files',
+    items,
+  });
 }

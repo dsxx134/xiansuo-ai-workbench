@@ -4,6 +4,9 @@ export interface AuthorizeParams { client_id: string; redirect_uri: string; resp
 export interface AgentGrant { id: string; name: string; createdAt: string; lastUsedAt: string }
 export const oauthEnabled = (): boolean => false;
 export const corsPreflight = () => new Response(null, { status: 204 });
+export const validRedirect = (_uri: string): boolean => false;
+export const redirectMatches = (_registered: string[], _uri: string): boolean => false;
+export const pkceMatches = (_verifier: string, _challenge: string): boolean => false;
 export const metadataResponse = (): Response => notFound();
 export const jwksResponse = async (): Promise<Response> => notFound();
 export const registerResponse = async (_request: Request): Promise<Response> => notFound();

@@ -1,18 +1,21 @@
+import { ConfirmDelete } from "./ConfirmDelete";
 import { SourceBadge } from "./SourceBadge";
 import { DeliverableDestBadge } from "./DeliverableDestBadge";
-import { ParentChildrenStrip } from "./FanOutPanel";
+import { ParentChildrenStrip, ParentTaskBreadcrumb } from "./FanOutPanel";
+import { AuditRepairLoopStrip } from "./WorkbenchAuditCard";
 import { useSavedSkills } from "./SkillsBoard";
+import { StepSkillsField, notifySkillPeers } from "./StepSkillsField";
 import type { LineBasis } from "@/lib/workbench-engine";
 import { resolveDeliverableDests } from "@/lib/deliverable-dest";
-import { Link } from "@tanstack/react-router";
-import { AlertCircle, ArrowLeft, BookOpen, Check, ChevronDown, Circle, Clock3, FileOutput, FolderPlus, Hand, HelpCircle, Laptop, LayoutGrid, Loader2, Pencil, Search, ShieldAlert, Sparkles, Square, UserCheck, X } from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { AlertCircle, ArrowLeft, BookOpen, Check, ChevronDown, Circle, Clock3, FileOutput, FolderPlus, Hand, HelpCircle, Laptop, LayoutGrid, Loader2, Pencil, Search, ShieldAlert, SlidersHorizontal, Sparkles, Square, Trash2, UserCheck, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { useBridgeState } from "./DeviceBridgeCard";
-import { cancelBridgeJobFn, dispatchTaskUnderstandFn } from "@/lib/bridge.functions";
-import { activeJobForUnderstand, isPrimaryDeviceEngine } from "@/lib/device-bridge";
+import { useBridgeTakeover } from "@/hooks/use-bridge-takeover";
+import { isPrimaryDeviceEngine } from "@/lib/device-bridge";
+import { formatJobSessionBadge } from "@/lib/session-cascade";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -30,7 +33,8 @@ import type { ImageRef, TaskState } from "@/lib/workbench-engine";
 import { WorkflowStatusPicker } from "@/components/workbench/bits";
 import { parentRollupOf, stageOf, todayIso } from "@/lib/task-tree";
 import { skillRefKey, type SkillRef } from "@/lib/skills";
-import { detectSpecificSopNameWarning, generalizeSopName, stepSkillsOf } from "@/lib/sop-skill";
+import { detectSpecificSopNameWarning, generalizeSopName, resolveInheritedBrief, stepSkillsOf } from "@/lib/sop-skill";
+import { systemSopKeyForPlaybook } from "@/lib/system-default-sops";
 import { layoutOf, materialName, materialPath, stateOf, useWorkbench } from "@/lib/workbench-store";
 
 // 对齐理解是一件事的第 0 步，和后面每一步一个长相：单列一条流，决定卡在页面里就地回答，底部步骤条贴着聊天框。
@@ -38,39 +42,79 @@ import { layoutOf, materialName, materialPath, stateOf, useWorkbench } from "@/l
 export function TaskConfirm({ id, review = false }: { id: string; review?: boolean }) {
   const wb = useWorkbench();
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const t = wb.task;
   const taskRev = wb.tasks.find((x) => x.id === id)?.revision ?? 0;
   const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine) && !t.sample && !!wb.userId;
-  const { data: bridge } = useBridgeState(primaryTakeover && !t.understanding.ready);
-  const dispatchUnderstand = useServerFn(dispatchTaskUnderstandFn);
-  const cancelBridgeJob = useServerFn(cancelBridgeJobFn);
-  const [forcedBuiltin, setForcedBuiltin] = useState(false);
   const autoTriedRef = useRef("");
-  const prevUnderstandJobRef = useRef<string | null>(null);
-  const understandJob = activeJobForUnderstand(bridge?.jobs ?? [], id);
-  const lastFailedUnderstand = (bridge?.jobs ?? []).find(
-    (j) => j.kind === "task_understand" && j.taskId === id && (j.status === "failed" || j.status === "cancelled"),
+  const takeover = useBridgeTakeover({
+    kind: "task_understand",
+    targetKey: id,
+    userId: wb.userId,
+    fast: primaryTakeover && !t.understanding.ready,
+    isTargetStale: !t.understanding.ready,
+    onComplete: () => {
+      void wb.refresh();
+    },
+    onError: () => {
+      void wb.refresh();
+    },
+    onFallbackBuiltin: async () => {
+      await wb.refresh();
+      await new Promise((r) => setTimeout(r, 0));
+      await wb.runUnderstandNow({ allowBuiltinFallback: true });
+    },
+  });
+  const understandJob = takeover.activeJob;
+  const lastFailedUnderstand =
+    takeover.latestJob && (takeover.latestJob.status === "failed" || takeover.latestJob.status === "cancelled")
+      ? takeover.latestJob
+      : undefined;
+  const understandSessionBadge = formatJobSessionBadge(understandJob || lastFailedUnderstand);
+  const orphanedUnderstandLock = Boolean(
+    takeover.readyForAutoDispatch && !understandJob && !wb.ai.active && !t.understanding.ready && t.working === "understand",
   );
 
-  // 主 AI 引擎切到 Antigravity 时，自动向默认设备派发理解（不重复触发，失败或中止后停住等人点）
+  // 主 AI 引擎切到 Antigravity 时，必须等待本次挂载周期的服务端桥接状态落定后再自动派发，且跨卸载/重挂载去重
   useEffect(() => {
-    if (!primaryTakeover || forcedBuiltin || t.understanding.ready || t.error || t.working || wb.ai.active || understandJob || lastFailedUnderstand) return;
+    if (
+      !primaryTakeover ||
+      !takeover.readyForAutoDispatch ||
+      takeover.dispatching ||
+      takeover.forcedBuiltin ||
+      t.understanding.ready ||
+      t.error ||
+      t.working ||
+      wb.ai.active ||
+      understandJob ||
+      lastFailedUnderstand
+    ) {
+      return;
+    }
     const key = `${id}:${taskRev}`;
-    if (autoTriedRef.current === key) return;
+    if (autoTriedRef.current === key || takeover.hasAutoDispatched(key)) return;
     autoTriedRef.current = key;
-    void dispatchUnderstand({ data: { taskId: id, revision: taskRev } })
-      .then(() => qc.invalidateQueries({ queryKey: ["bridge-state"] }))
-      .catch((e) => {
-        toast.error(e instanceof Error ? e.message : "派发 Antigravity 理解失败");
-      });
-  }, [primaryTakeover, forcedBuiltin, t.understanding.ready, t.error, t.working, wb.ai.active, understandJob?.id, lastFailedUnderstand?.id, id, taskRev]);
-
-  // 当 Antigravity 交回理解后立刻拉取最新任务状态
-  useEffect(() => {
-    const prev = prevUnderstandJobRef.current;
-    if (prev && !understandJob) void wb.refresh();
-    prevUnderstandJobRef.current = understandJob?.id ?? null;
-  }, [understandJob?.id]);
+    takeover.markAutoDispatched(key);
+    void takeover.dispatchUnderstand({ taskId: id, revision: taskRev }).catch((e) => {
+      toast.error(e instanceof Error ? e.message : "派发 Antigravity 理解失败");
+    });
+  }, [
+    primaryTakeover,
+    takeover.readyForAutoDispatch,
+    takeover.dispatching,
+    takeover.forcedBuiltin,
+    takeover.hasAutoDispatched,
+    takeover.markAutoDispatched,
+    takeover.dispatchUnderstand,
+    t.understanding.ready,
+    t.error,
+    t.working,
+    wb.ai.active,
+    understandJob?.id,
+    lastFailedUnderstand?.id,
+    id,
+    taskRev,
+  ]);
   // 填到一半的补充自动存着，切页面回来还在。
   const [draft, setDraft, clearDraft] = useDraft(draftId(id, review ? "confirm-review" : "confirm"), { extra: "", mats: [] as string[], imgs: [] as ImageRef[], ans: {} as Record<string, string> });
   const extra = draft.extra; const extraMats = draft.mats; const extraImgs = draft.imgs;
@@ -106,7 +150,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
     window.setTimeout(() => setFlashStep((cur) => (cur === stepIndex ? null : cur)), 1800);
   };
   const focusRightStepAsk = () => {
-    setChatOpen(true);
+    if (wide) setChatOpen(true);
     setBubbleOpen(true);
     setFlashAsk(true);
     window.setTimeout(() => setFlashAsk(false), 1800);
@@ -139,13 +183,76 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
   const canStart = u.ready && !needAnswer && sopReady;
   const hint = !u.ready ? "AI 讲清理解后，你确认了才会开始。" : needAnswer ? (qs.length > 1 ? "先回答上面的问题并点「提交回答」（第 1 个必须答），再开始。" : "先回答上面这个问题，再开始。") : !sopReady ? "先在上面把步骤定成你的 SOP，再开始产出。" : "都没问题就可以开始了。对外发布、联系客户、花钱之前一定会再问你。";
 
+  const taskMetaEntry = wb.kb.taskMeta[id];
+  const parentRow = taskMetaEntry?.parentId ? wb.tasks.find((x) => x.id === taskMetaEntry.parentId) : undefined;
+  const inheritedBrief = !t.sample
+    ? resolveInheritedBrief(t.input, { parentTitle: parentRow?.title, isFanOut: Boolean(taskMetaEntry?.fanOutOrigin) })
+    : null;
+
   const content = (
     <>
-      <div className="mt-6 rounded-xl bg-muted p-4 text-sm">
-        <p className="text-xs text-muted-foreground">你说的</p>
-        <p className="mt-1 whitespace-pre-wrap leading-relaxed">{wb.mask(t.input)}</p>
-        {t.answer && <p className="mt-3 border-t border-border pt-3"><span className="text-xs text-muted-foreground">你的补充：</span>{wb.mask(t.answer)}</p>}
-      </div>
+      {inheritedBrief ? (
+        <details
+          data-testid="inherited-brief-card"
+          className="group mt-6 rounded-2xl border border-primary/25 bg-primary-soft/25 p-4 text-sm"
+        >
+          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium text-primary">
+                来自母任务「{wb.mask(inheritedBrief.parentTitle)}」的交接内容
+                {inheritedBrief.topicTitle ? ` · ${wb.mask(inheritedBrief.topicTitle)}` : ""}
+              </p>
+              {inheritedBrief.body && (
+                <p className="mt-1 line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere] group-open:hidden">
+                  {wb.mask(inheritedBrief.body)}
+                </p>
+              )}
+            </div>
+            {inheritedBrief.body && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-primary/30 bg-card px-2.5 py-1 text-xs font-medium text-primary">
+                <span className="group-open:hidden">展开全文（{inheritedBrief.body.length} 字）</span>
+                <span className="hidden group-open:inline">收起</span>
+                <ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />
+              </span>
+            )}
+          </summary>
+          {inheritedBrief.body && (
+            <div className="mt-3 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-border/70 bg-card p-3.5 text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
+              {wb.mask(inheritedBrief.body)}
+            </div>
+          )}
+          {t.answer && <p className="mt-3 border-t border-border/70 pt-3 text-xs"><span className="text-muted-foreground">你的补充：</span>{wb.mask(t.answer)}</p>}
+        </details>
+      ) : t.input.trim().length > 320 ? (
+        <details
+          data-testid="task-input-fold"
+          className="group mt-6 rounded-xl bg-muted p-4 text-sm"
+        >
+          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-muted-foreground">{parentRow ? `你说的（归属母任务「${wb.mask(parentRow.title)}」）` : "你说的"}</p>
+              <p className="mt-1 line-clamp-3 break-words text-xs leading-relaxed text-foreground/85 [overflow-wrap:anywhere] group-open:hidden">
+                {wb.mask(t.input)}
+              </p>
+            </div>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-primary">
+              <span className="group-open:hidden">展开全文（{t.input.trim().length} 字）</span>
+              <span className="hidden group-open:inline">收起</span>
+              <ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />
+            </span>
+          </summary>
+          <p className="mt-3 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-card p-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
+            {wb.mask(t.input)}
+          </p>
+          {t.answer && <p className="mt-3 border-t border-border pt-3"><span className="text-xs text-muted-foreground">你的补充：</span>{wb.mask(t.answer)}</p>}
+        </details>
+      ) : (
+        <div className="mt-6 rounded-xl bg-muted p-4 text-sm">
+          <p className="text-xs text-muted-foreground">你说的</p>
+          <p className="mt-1 whitespace-pre-wrap break-words leading-relaxed [overflow-wrap:anywhere]">{wb.mask(t.input)}</p>
+          {t.answer && <p className="mt-3 border-t border-border pt-3"><span className="text-xs text-muted-foreground">你的补充：</span>{wb.mask(t.answer)}</p>}
+        </div>
+      )}
 
       {!u.ready ? (
         <div className="mt-8 rounded-2xl border border-border bg-card p-6" role="status">
@@ -176,10 +283,13 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
                     type="button"
                     size="sm"
                     variant="outline"
+                    disabled={takeover.cancelling}
                     onClick={() =>
-                      void cancelBridgeJob({ data: { id: understandJob.id } }).then(async () => {
-                        await Promise.all([qc.invalidateQueries({ queryKey: ["bridge-state"] }), wb.refresh()]);
-                        toast.success("已中止等待");
+                      void takeover.cancel({
+                        onAfterCancel: async () => {
+                          await wb.refresh();
+                          toast.success("已中止等待");
+                        },
                       })
                     }
                   >
@@ -189,18 +299,33 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
                     type="button"
                     size="sm"
                     variant="secondary"
-                    disabled={wb.busy}
-                    onClick={async () => {
-                      setForcedBuiltin(true);
-                      await cancelBridgeJob({ data: { id: understandJob.id } }).catch(() => undefined);
-                      await Promise.all([qc.invalidateQueries({ queryKey: ["bridge-state"] }), wb.refresh()]);
-                      void wb.runUnderstandNow();
-                    }}
+                    disabled={wb.busy || takeover.cancelling}
+                    onClick={() => void takeover.fallbackBuiltin()}
                   >
-                    <Sparkles className="size-3.5" /> 等不及，这次改用内置 DeepSeek
+                    <Sparkles className="size-3.5" /> 仅这次改用内置 DeepSeek
                   </Button>
                 </div>
               </div>
+              <p
+                data-testid="understand-wait-elapsed"
+                className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground"
+              >
+                <Clock3 className="size-3.5 shrink-0 text-primary/80" />
+                <span>
+                  已等待 {takeover.elapsedSec}s ·{" "}
+                  {understandJob.status === "queued"
+                    ? "排队等待 Antigravity 接单…"
+                    : "等待 Antigravity 回传理解…"}
+                </span>
+                {understandSessionBadge && (
+                  <span
+                    data-testid="understand-session-badge"
+                    className="inline-flex shrink-0 items-center rounded-full border border-primary/20 bg-primary-soft/60 px-2 py-0.5 text-[11px] font-medium text-primary"
+                  >
+                    {understandSessionBadge}
+                  </span>
+                )}
+              </p>
               {understandJob.conversationId && (
                 <p className="text-xs text-muted-foreground">
                   已关联 Antigravity 可见会话 <code className="rounded bg-muted px-1 py-0.5">{understandJob.conversationId.slice(0, 8)}</code>
@@ -208,38 +333,77 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
                 </p>
               )}
             </div>
-          ) : primaryTakeover && !forcedBuiltin ? (
+          ) : primaryTakeover && !takeover.forcedBuiltin && !takeover.readyForAutoDispatch ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="understand-bridge-hydrating">
+              <Loader2 className="size-4 animate-spin text-primary" />
+              <span>正在衔接 Antigravity 执行状态…</span>
+            </div>
+          ) : primaryTakeover && !takeover.forcedBuiltin ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-sm text-muted-foreground">
-                {lastFailedUnderstand
-                  ? `Antigravity 理解未完成：${lastFailedUnderstand.error || "已中止"}`
-                  : "已开启 Antigravity App 主引擎接管，等待梳理理解…"}
+              <div className="space-y-1 text-sm text-muted-foreground">
+                <p>
+                  {lastFailedUnderstand
+                    ? `Antigravity 理解未完成：${lastFailedUnderstand.error || "已中止"}`
+                    : orphanedUnderstandLock
+                      ? "上次外部理解已中断但等待锁未释放，点右侧即可直接衔接重跑（可在右侧栏看当时的思考过程）。"
+                      : "已开启 Antigravity App 主引擎接管，等待梳理理解…"}
+                </p>
+                {understandSessionBadge && (
+                  <span
+                    data-testid="understand-session-badge"
+                    className="inline-flex items-center rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] text-muted-foreground"
+                  >
+                    {understandSessionBadge}
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
+                  disabled={takeover.dispatching}
                   onClick={() => {
                     autoTriedRef.current = `${id}:${taskRev}`;
-                    void dispatchUnderstand({ data: { taskId: id, revision: taskRev } })
-                      .then(() => qc.invalidateQueries({ queryKey: ["bridge-state"] }))
+                    void takeover.retry(() => takeover.dispatchUnderstand({ taskId: id, revision: taskRev }))
+                      .then(() => wb.refresh())
                       .catch((e) => toast.error(e instanceof Error ? e.message : "派发失败"));
                   }}
                 >
                   <Laptop className="size-3.5" /> 重新交给 Antigravity
                 </Button>
+                {(lastFailedUnderstand || orphanedUnderstandLock) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="understand-fresh-session-retry"
+                    disabled={takeover.dispatching}
+                    onClick={() => {
+                      autoTriedRef.current = `${id}:${taskRev}`;
+                      void takeover
+                        .retry(() =>
+                          takeover.dispatchUnderstand({
+                            taskId: id,
+                            revision: taskRev,
+                            forceFreshSession: true,
+                          }),
+                        )
+                        .then(() => wb.refresh())
+                        .catch((e) => toast.error(e instanceof Error ? e.message : "派发失败"));
+                    }}
+                  >
+                    新开会话重跑
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
                   variant="secondary"
                   disabled={wb.busy}
-                  onClick={() => {
-                    setForcedBuiltin(true);
-                    void wb.runUnderstandNow();
-                  }}
+                  onClick={() => void takeover.fallbackBuiltin()}
                 >
-                  <Sparkles className="size-3.5" /> 改用内置 DeepSeek
+                  <Sparkles className="size-3.5" /> 仅这次改用内置 DeepSeek
                 </Button>
               </div>
             </div>
@@ -255,6 +419,21 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
       ) : (
           <div className="mt-6 space-y-6">
             <div className="space-y-4 rounded-2xl border border-border bg-card/60 p-4 md:p-5">
+              {u.engineLabel && (
+                <div className="flex items-center justify-end">
+                  <span
+                    data-testid="understand-engine-badge"
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                      u.engineLabel.includes("Antigravity")
+                        ? "border-primary/30 bg-primary-soft text-primary"
+                        : "border-border bg-muted/60 text-muted-foreground"
+                    }`}
+                  >
+                    {u.engineLabel.includes("Antigravity") ? <Laptop className="size-3" /> : <Sparkles className="size-3" />}
+                    由 {u.engineLabel} 梳理
+                  </span>
+                </div>
+              )}
               <EditableBlock label="我理解你想" edited={t.edited.includes("goal")} value={wb.mask(u.goal)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { goal: v } })} />
               <div className="grid gap-4 border-t border-border/70 pt-4 sm:grid-cols-2">
                 <EditableList label="我已经掌握的资料" refs={u.refs} edited={t.edited.includes("materials")} items={u.materials.map(wb.mask)} locked={locked || wb.demoMode} onSave={(v) => void wb.act({ type: "understanding", patch: { materials: v } })} />
@@ -275,7 +454,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
               <h2 className="mb-2 flex items-center gap-1.5 text-sm font-medium text-primary"><BookOpen className="size-4" />先定做法：走通用 SOP 还是单点 Skill 直跑</h2>
               {t.sample ? <p className="mb-3 text-xs text-muted-foreground">{u.basis}</p> : <SopCard t={t} id={id} locked={locked} />}
               {editable
-                ? <ol className="space-y-2" aria-label="SOP 步骤">{t.steps.map((s, i) => <StepCard key={s.id} t={t} index={i} stepId={s.id} id={id} highlighted={flashStep === i} hasRightPrefill={i === 0 && hasExtra} onJumpRight={focusRightStepAsk} />)}</ol>
+                ? <ol className="space-y-2" aria-label="SOP 步骤">{t.steps.map((s, i) => <StepCard key={s.id} t={t} index={i} stepId={s.id} id={id} highlighted={flashStep === i} hasRightPrefill={i === 0 && hasExtra} wide={Boolean(wide)} onJumpRight={focusRightStepAsk} />)}</ol>
                 : <SopFlow steps={t.steps} />}
             </section>
             {!t.sample && (
@@ -417,7 +596,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
               来自第 1 步「{firstStepAsk.title}」· 开始前要补充
             </span>
             <button type="button" onClick={() => locateStep(0)} className="shrink-0 font-medium text-primary hover:underline">
-              看左侧步骤
+              {dockConfirm ? "看左侧步骤" : "看上方步骤"}
             </button>
           </div>
           <p className="mt-1 whitespace-pre-wrap leading-relaxed text-foreground">{wb.mask(firstStepAsk.ask)}</p>
@@ -428,7 +607,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
       )}
       {laterStepAsks.length > 0 && (
         <p className="mt-2 text-[11px] text-attention-foreground">
-          提示：后续 {laterStepAsks.map((x) => `第 ${x.idx + 1} 步「${x.s.title}」`).join("、")} 开始前也会在右侧停下提醒补充。
+          提示：后续 {laterStepAsks.map((x) => `第 ${x.idx + 1} 步「${x.s.title}」`).join("、")} {dockConfirm ? "开始前也会在右侧停下提醒补充。" : "开始前也会停下提醒补充。"}
         </p>
       )}
       <div className="mt-2.5">
@@ -471,6 +650,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
         <div className="flex flex-wrap items-center gap-2">
           <Link to="/tasks" className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"><ArrowLeft className="size-3.5" />任务清单</Link>
           <Link to="/tasks" search={{ card: id }} className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary hover:text-primary" data-testid="task-to-card"><LayoutGrid className="size-3.5" />任务卡</Link>
+          {!t.sample && <ParentTaskBreadcrumb taskId={id} />}
           {(() => {
             const row = wb.tasks.find((x) => x.id === id);
             const curLayout = row ? layoutOf(row, wb.kb.taskMeta) : null;
@@ -491,11 +671,38 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
               />
             );
           })()}
+          <ConfirmDelete
+            title={`删除「${wb.mask(title)}」？`}
+            trigger={
+              <button
+                type="button"
+                title="删除这件任务"
+                aria-label="删除这件任务"
+                data-testid="confirm-delete-task"
+                className="inline-flex items-center rounded-full border border-border bg-card p-1.5 text-muted-foreground transition-colors hover:border-destructive hover:text-destructive"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            }
+            onConfirm={async () => {
+              const ok = await wb.removeTasks([id], false);
+              if (ok) {
+                toast.success("已删除这件任务");
+                void navigate({ to: "/tasks" });
+              }
+              return ok;
+            }}
+          >
+            <p>会一起删掉：这件任务的步骤进度、过程记录和名下的 {wb.results.filter((r) => r.taskId === id).length} 份成果。删除后不能恢复。</p>
+            <p>会保留：所用的 SOP、知识库里的资料和已归档的产出文件（要一起删请到任务清单里删）。</p>
+            {(wb.ai.active || !!understandJob) && <p className="text-attention-foreground">AI 正在理解中，删除后这次理解会直接作废。</p>}
+          </ConfirmDelete>
           {!chatOpen && <Button variant="outline" size="sm" className="ml-auto rounded-full" onClick={() => setChatOpen(true)}><Sparkles className="size-3.5" />步骤与 AI 对话</Button>}
         </div>
         <h1 className="mt-3 text-lg font-semibold leading-snug">{wb.mask(title)}</h1>
         {t.sample && <p className="mt-1 text-xs text-muted-foreground">示例演示 · 不调用 AI</p>}
         {!t.sample && <ParentChildrenStrip taskId={id} />}
+        {!t.sample && systemSopKeyForPlaybook(t.playbookId ?? "", wb.kb.systemDefaultSops) === "audit" && <AuditRepairLoopStrip />}
         <div className="animate-in fade-in slide-in-from-right-10 duration-300">
           <div id="flow-now" className="mt-6 scroll-mt-4">
             <p className="text-xs text-muted-foreground">现在</p>
@@ -514,6 +721,7 @@ export function TaskConfirm({ id, review = false }: { id: string; review?: boole
       <TaskChatPanel
         taskId={id}
         taskTitle={title}
+        currentStepId="understand"
         progress={progress}
         steps={stepsList}
         openCard={openCard}
@@ -569,7 +777,7 @@ function EditableList({ label, items, locked, edited = false, onSave, refs, rend
           <div className="mt-2 flex gap-2"><Button size="sm" onClick={() => { onSave(draft.split("\n").map((x) => x.trim()).filter(Boolean)); setEditing(false); }}>保存</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>取消</Button></div>
         </div>
       ) : items.length ? (
-        <ul className="space-y-1.5">{items.map((it, i) => <li key={`${i}-${it}`} className="flex gap-3"><span className="w-5 shrink-0 text-muted-foreground">·</span><span>{it}{refs?.[it] && <SourceBadge basis={refs[it]} />}{renderBadge?.(it, i)}</span></li>)}</ul>
+        <ul className="space-y-1.5">{items.map((it, i) => <li key={`${i}-${it}`} className="flex min-w-0 gap-3"><span className="w-5 shrink-0 text-muted-foreground">·</span><span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{it}{refs?.[it] && <SourceBadge basis={refs[it]} />}{renderBadge?.(it, i)}</span></li>)}</ul>
       ) : <p className="text-sm text-muted-foreground">暂无。</p>}
     </section>
   );
@@ -627,6 +835,7 @@ function SopCard({ t, id, locked }: { t: TaskState; id: string; locked: boolean 
       setPromoteToSop(false);
       if (saveSkills.length) {
         void qc.invalidateQueries({ queryKey: ["saved-skills"] });
+        notifySkillPeers();
         if (o.mode === "save_skills") toast.success(`已保存并挂载 ${saveSkills.length} 个通用 Skill`);
       }
     }
@@ -854,31 +1063,34 @@ function SmartSopPicker({ taskInput, currentId, disabled, onPick, onClose }: { t
   );
 }
 
-// 一步一张卡：用什么资料、开始前要你补什么、AI 做什么、交出什么、存到哪。每一处都能直接改。
-function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill = false, onJumpRight }: { t: TaskState; index: number; stepId: string; id: string; highlighted?: boolean; hasRightPrefill?: boolean; onJumpRight?: () => void }) {
+// 一步一张卡：默认折叠只展示步骤号、标题、摘要与「微调步骤」按钮；已编辑或有未解决提醒/缺目录时自动展开，展开后完整保留所有工程控制项。
+function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill = false, wide = false, onJumpRight }: { t: TaskState; index: number; stepId: string; id: string; highlighted?: boolean; hasRightPrefill?: boolean; wide?: boolean; onJumpRight?: () => void }) {
   const wb = useWorkbench();
-  const { data: savedSkills } = useSavedSkills();
   const s = t.steps.find((x) => x.id === stepId);
   const [editing, setEditing] = useState(false);
   const [d, setD] = useState({ title: "", detail: "", ask: "", outputName: "" });
+  const risky = !!s && s.kind !== "work";
+  const isEdited = !!s && t.edited.includes(`step:${s.id}`);
+  const missing = !!s && !!s.outputPath && !wb.kbPaths.includes(s.outputPath);
+  const askCheck = s ? t.satisfiedAsks?.[s.id] : undefined;
+  const hasUnresolvedAsk = !!s && !risky && !!s.ask.trim() && askCheck?.mode !== "skip";
+  const hasWarning = !!s && !risky && (missing || !s.outputPath || hasUnresolvedAsk);
+  const [detailsOpen, setDetailsOpen] = useState<boolean>(() => isEdited || hasWarning || highlighted);
+
+  useEffect(() => {
+    if (highlighted || isEdited || missing) setDetailsOpen(true);
+  }, [highlighted, isEdited, missing]);
+
   if (!s) return null;
-  const risky = s.kind !== "work";
   const picked = t.stepMaterials[s.id] ?? [];
   const boundSkills = stepSkillsOf(s);
-  const missing = !!s.outputPath && !wb.kbPaths.includes(s.outputPath);
   const patch = (p: { title?: string; detail?: string; ask?: string; skill?: SkillRef | null; skills?: SkillRef[]; requiresConfirmation?: boolean; pauseOnQuestion?: boolean; outputName?: string; outputPath?: string }) => wb.act({ type: "step", stepId: s.id, patch: p });
   const canEditSkills = t.status === "confirming" && !t.sample && !wb.demoMode && !risky;
-  const addStepSkill = (skillId: string) => {
-    const sk = (savedSkills ?? []).find((x) => x.id === skillId);
-    if (!sk) return;
-    const next = stepSkillsOf({ skills: [...boundSkills, { id: sk.id, name: sk.name }] }).slice(0, 6);
-    void patch({ skill: next[0] ?? null, skills: next });
-  };
-  const removeStepSkill = (key: string) => {
-    const next = boundSkills.filter((r) => skillRefKey(r) !== key);
-    void patch({ skill: next[0] ?? null, skills: next });
-  };
   const goBuild = () => wb.setReturnTo({ taskId: id, label: `${wb.tasks.find((x) => x.id === id)?.title ?? "这件事"} · 第 ${index + 1} 步`, confirm: true });
+  const startEdit = () => {
+    setD({ title: s.title, detail: s.detail, ask: s.ask, outputName: s.outputName });
+    setEditing(true);
+  };
   return (
     <li id={`confirm-step-${index + 1}`} className={`rounded-2xl border bg-card p-4 text-sm transition-all ${highlighted ? "border-primary ring-2 ring-primary/35" : "border-border"}`} data-testid={`step-${index + 1}`}>
       <div className="flex items-start gap-3">
@@ -895,170 +1107,192 @@ function StepCard({ t, index, stepId, id, highlighted = false, hasRightPrefill =
           ) : (
             <>
               <div className="flex items-start justify-between gap-2">
-                <p className="font-medium">{s.title} {t.edited.includes(`step:${s.id}`) && <Mine />}</p>
-                <button type="button" onClick={() => { setD({ title: s.title, detail: s.detail, ask: s.ask, outputName: s.outputName }); setEditing(true); }} className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-primary"><Pencil className="size-3" />微调</button>
-              </div>
-              {risky && <p className="mt-0.5 flex items-center gap-1.5 text-xs text-attention-foreground"><ShieldAlert className="size-3.5" />{RISK[s.kind] ?? s.kind}，只能你本人确认</p>}
-              {s.detail && <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{s.detail}</p>}
-            </>
-          )}
-          {!editing && !risky && (
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
-              <div className="rounded-xl bg-muted p-3">
-                <p className="mb-1.5 text-xs text-muted-foreground">用到的资料{s.needs.length > 0 && `（这类步骤需要：${s.needs.map((n) => NEED[n] ?? n).join("、")}）`}</p>
-                <MaterialPicker label={picked.length ? "换一换" : "选知识库里的文件"} upload={false} selected={picked} disabled={wb.busy} onAdd={(ids) => wb.act({ type: "stepMaterials", stepId: s.id, ids: [...new Set([...picked, ...ids])] })} onRemove={(mid) => wb.act({ type: "stepMaterials", stepId: s.id, ids: picked.filter((x) => x !== mid) })} />
-                {s.ask.trim() && (() => {
-                  const askCheck = t.satisfiedAsks?.[s.id];
-                  const canToggleAsk = t.status === "confirming" && !t.sample && !wb.demoMode;
-                  if (askCheck?.mode === "skip") {
-                    return (
-                      <div className="mt-2 rounded-md border border-success/35 bg-success/10 p-2 text-xs text-foreground" data-testid={`step-ask-skip-${index + 1}`}>
-                        <p className="flex gap-1.5">
-                          <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
-                          <span>开始前补充：前面已给齐（依据：{askCheck.basis}），开始后直接执行</span>
-                        </p>
-                        {canToggleAsk && (
-                          <div className="mt-1.5 pl-5">
-                            <button
-                              type="button"
-                              disabled={wb.busy}
-                              data-testid={`step-ask-restore-${index + 1}`}
-                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
-                              className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                            >
-                              改为执行前停下等我补充
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }
-                  if (askCheck?.mode === "partial" && askCheck.missing) {
-                    return (
-                      <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground" data-testid={`step-ask-partial-${index + 1}`}>
-                        <p className="flex gap-1.5">
-                          <Hand className="mt-0.5 size-3.5 shrink-0" />
-                          <span>已收到：{askCheck.basis}；还差补充：{askCheck.missing}</span>
-                        </p>
-                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
-                          {canToggleAsk && (
-                            <button
-                              type="button"
-                              disabled={wb.busy}
-                              data-testid={`step-ask-restore-${index + 1}`}
-                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
-                              className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                            >
-                              改为按完整要求停下问
-                            </button>
-                          )}
-                          {onJumpRight && (
-                            <button
-                              type="button"
-                              data-testid={`step-ask-jump-${index + 1}`}
-                              onClick={onJumpRight}
-                              className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
-                            >
-                              {index === 0 ? "去右侧补充 →" : "看右侧说明 →"}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-                  return (
-                    <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
-                      <p className="flex gap-1.5">
-                        <Hand className="mt-0.5 size-3.5 shrink-0" />
-                        <span>开始前你要补充：{s.ask}</span>
-                      </p>
-                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
-                        <span className={index === 0 && hasRightPrefill ? "font-medium text-success" : "text-attention-foreground"}>
-                          {index === 0 ? (hasRightPrefill ? "右侧已填写，点开始即可带入" : "待在右侧决定区补充") : `将在执行第 ${index + 1} 步时于右侧补充`}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {canToggleAsk && (
-                            <button
-                              type="button"
-                              disabled={wb.busy}
-                              data-testid={`step-ask-skip-btn-${index + 1}`}
-                              onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: true })}
-                              className="underline-offset-4 hover:underline"
-                            >
-                              前面信息已够，开始后直接跑
-                            </button>
-                          )}
-                          {onJumpRight && (
-                            <button
-                              type="button"
-                              data-testid={`step-ask-jump-${index + 1}`}
-                              onClick={onJumpRight}
-                              className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
-                            >
-                              {index === 0 ? (hasRightPrefill ? "去右侧看 / 改 →" : "去右侧补充 →") : "看右侧说明 →"}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-              <div className="rounded-xl bg-muted p-3">
-                <p className="mb-1.5 text-xs text-muted-foreground">交出什么、存到哪</p>
-                <p className="mb-1.5 flex items-center gap-1.5"><FileOutput className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{s.outputName || <span className="text-attention-foreground">还没起名字，点“微调”填一个</span>}</span><span className="shrink-0 text-xs text-muted-foreground">· {s.output}</span></p>
-                <CategoryPicker value={s.outputPath} disabled={wb.busy} onPick={(path) => patch({ outputPath: path })} />
-                {missing && (
-                  <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
-                    <p>知识库里还没有「{s.outputPath}」这个位置。</p>
-                    <div className="mt-1.5 flex flex-wrap gap-2">
-                      <button type="button" disabled={wb.busy} onClick={() => void wb.addFolder(s.outputPath)} className="inline-flex items-center gap-1 rounded-full bg-card px-2 py-1 font-medium text-foreground hover:text-primary"><FolderPlus className="size-3" />就建在这里</button>
-                      <Link to="/materials" onClick={goBuild} className="inline-flex items-center gap-1 rounded-full bg-card px-2 py-1 font-medium text-foreground hover:text-primary">去知识库让 AI 来建</Link>
-                    </div>
+                <p className="font-medium">{s.title} {isEdited && <Mine />}</p>
+                {risky ? (
+                  <button type="button" onClick={startEdit} className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-primary"><Pencil className="size-3" />微调</button>
+                ) : (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {detailsOpen && (
+                      <button type="button" onClick={startEdit} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary"><Pencil className="size-3" />编辑说明</button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid={`step-toggle-${index + 1}`}
+                      aria-expanded={detailsOpen}
+                      onClick={() => setDetailsOpen((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors ${detailsOpen ? "border-primary/35 bg-primary-soft font-medium text-primary" : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"}`}
+                    >
+                      <SlidersHorizontal className="size-3" />
+                      <span>{detailsOpen ? "收起微调" : "微调步骤"}</span>
+                      <ChevronDown className={`size-3 transition-transform ${detailsOpen ? "rotate-180" : ""}`} />
+                    </button>
                   </div>
                 )}
-                {!s.outputPath && <p className="mt-2 text-xs text-attention-foreground">还没定存到哪，选一个位置。</p>}
               </div>
-            </div>
-          )}
-          {!editing && !risky && (boundSkills.length > 0 || (canEditSkills && (savedSkills?.length ?? 0) > 0)) && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs" data-testid={`step-skills-${index + 1}`}>
-              <span className="text-muted-foreground">Skill：</span>
-              {boundSkills.map((ref) => {
-                const k = skillRefKey(ref);
-                return (
-                  <span key={k} className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] text-foreground">
-                    <span>{ref.name}</span>
-                    {canEditSkills && (
-                      <button type="button" disabled={wb.busy} onClick={() => removeStepSkill(k)} aria-label={`移除 Skill ${ref.name}`} className="text-muted-foreground hover:text-destructive">
-                        <X className="size-3" />
-                      </button>
-                    )}
+              {risky && <p className="mt-0.5 flex items-center gap-1.5 text-xs text-attention-foreground"><ShieldAlert className="size-3.5" />{RISK[s.kind] ?? s.kind}，只能你本人确认</p>}
+              {s.detail && <p className={`mt-1 text-xs leading-relaxed text-muted-foreground ${!risky && !detailsOpen ? "line-clamp-2" : ""}`}>{s.detail}</p>}
+              {!risky && !detailsOpen && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid={`step-summary-${index + 1}`}>
+                  <span className="inline-flex items-center gap-1">
+                    <FileOutput className="size-3 shrink-0" />
+                    <span>{s.outputName ? `${s.outputName} · ${s.output}` : s.output}</span>
+                    {s.outputPath && <span className="text-foreground/75">→ {s.outputPath}</span>}
                   </span>
-                );
-              })}
-              {canEditSkills && boundSkills.length < 6 && (savedSkills ?? []).some((sk) => !boundSkills.some((b) => skillRefKey(b) === `saved::${sk.id}`)) && (
-                <select
-                  aria-label={`第 ${index + 1} 步挂载 Skill`}
-                  value=""
-                  disabled={wb.busy}
-                  onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
-                  className="h-6 rounded-full border border-input bg-card px-2 text-[11px] text-muted-foreground hover:border-primary"
-                >
-                  <option value="">+ 挂载 Skill</option>
-                  {(savedSkills ?? [])
-                    .filter((sk) => !boundSkills.some((b) => skillRefKey(b) === `saved::${sk.id}`))
-                    .map((sk) => <option key={sk.id} value={sk.id}>{sk.name}</option>)}
-                </select>
+                  {picked.length > 0 && <span>已选 {picked.length} 份资料</span>}
+                  {boundSkills.length > 0 && <span>Skill：{boundSkills.map((k) => k.name).join(" + ")}</span>}
+                  {s.ask.trim() && askCheck?.mode === "skip" && <span className="text-success">补充已给齐</span>}
+                  {s.requiresConfirmation ? <span>做完停下确认</span> : s.pauseOnQuestion ? <span>有疑问当场停</span> : null}
+                </div>
               )}
-            </div>
+            </>
           )}
-          {!editing && !risky && (
-            <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
-              <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.requiresConfirmation} disabled={wb.busy} onChange={(e) => void patch({ requiresConfirmation: e.target.checked })} className="size-3.5 accent-primary" /><UserCheck className="size-3.5" />做完停下来，等我确认或微调后再往下</label>
-              {!s.requiresConfirmation && (
-                <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.pauseOnQuestion} disabled={wb.busy} onChange={(e) => void patch({ pauseOnQuestion: e.target.checked })} className="size-3.5 accent-primary" /><HelpCircle className="size-3.5" />这一步有疑问必须当场停</label>
+          {!editing && !risky && detailsOpen && (
+            <div className="animate-in fade-in duration-150" data-testid={`step-details-${index + 1}`}>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                <div className="rounded-xl bg-muted p-3">
+                  <p className="mb-1.5 text-xs text-muted-foreground">用到的资料{s.needs.length > 0 && `（这类步骤需要：${s.needs.map((n) => NEED[n] ?? n).join("、")}）`}</p>
+                  <MaterialPicker label={picked.length ? "换一换" : "选知识库里的文件"} upload={false} selected={picked} disabled={wb.busy} onAdd={(ids) => wb.act({ type: "stepMaterials", stepId: s.id, ids: [...new Set([...picked, ...ids])] })} onRemove={(mid) => wb.act({ type: "stepMaterials", stepId: s.id, ids: picked.filter((x) => x !== mid) })} />
+                  {s.ask.trim() && (() => {
+                    const canToggleAsk = t.status === "confirming" && !t.sample && !wb.demoMode;
+                    if (askCheck?.mode === "skip") {
+                      return (
+                        <div className="mt-2 rounded-md border border-success/35 bg-success/10 p-2 text-xs text-foreground" data-testid={`step-ask-skip-${index + 1}`}>
+                          <p className="flex gap-1.5">
+                            <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
+                            <span>开始前补充：前面已给齐（依据：{askCheck.basis}），开始后直接执行</span>
+                          </p>
+                          {canToggleAsk && (
+                            <div className="mt-1.5 pl-5">
+                              <button
+                                type="button"
+                                disabled={wb.busy}
+                                data-testid={`step-ask-restore-${index + 1}`}
+                                onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
+                                className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                              >
+                                改为执行前停下等我补充
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (askCheck?.mode === "partial" && askCheck.missing) {
+                      return (
+                        <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground" data-testid={`step-ask-partial-${index + 1}`}>
+                          <p className="flex gap-1.5">
+                            <Hand className="mt-0.5 size-3.5 shrink-0" />
+                            <span>已收到：{askCheck.basis}；还差补充：{askCheck.missing}</span>
+                          </p>
+                          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
+                            {canToggleAsk && (
+                              <button
+                                type="button"
+                                disabled={wb.busy}
+                                data-testid={`step-ask-restore-${index + 1}`}
+                                onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: false })}
+                                className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                              >
+                                改为按完整要求停下问
+                              </button>
+                            )}
+                            {onJumpRight && (
+                              <button
+                                type="button"
+                                data-testid={`step-ask-jump-${index + 1}`}
+                                onClick={onJumpRight}
+                                className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
+                              >
+                                {index === 0 ? (wide ? "去右侧补充 →" : "去补充 →") : (wide ? "看右侧说明 →" : "看说明 →")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
+                        <p className="flex gap-1.5">
+                          <Hand className="mt-0.5 size-3.5 shrink-0" />
+                          <span>开始前你要补充：{s.ask}</span>
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-attention/25 pt-1.5 pl-5">
+                          <span className={index === 0 && hasRightPrefill ? "font-medium text-success" : "text-attention-foreground"}>
+                            {index === 0
+                              ? (hasRightPrefill
+                                ? (wide ? "右侧已填写，点开始即可带入" : "下方已填写，点开始即可带入")
+                                : (wide ? "待在右侧决定区补充" : "待在下方决定区补充"))
+                              : (wide ? `将在执行第 ${index + 1} 步时于右侧补充` : `将在执行第 ${index + 1} 步时补充`)}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canToggleAsk && (
+                              <button
+                                type="button"
+                                disabled={wb.busy}
+                                data-testid={`step-ask-skip-btn-${index + 1}`}
+                                onClick={() => void wb.act({ type: "askMode", stepId: s.id, skip: true })}
+                                className="underline-offset-4 hover:underline"
+                              >
+                                前面信息已够，开始后直接跑
+                              </button>
+                            )}
+                            {onJumpRight && (
+                              <button
+                                type="button"
+                                data-testid={`step-ask-jump-${index + 1}`}
+                                onClick={onJumpRight}
+                                className="rounded-full bg-card px-2 py-0.5 font-medium text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground"
+                              >
+                                {index === 0
+                                  ? (hasRightPrefill ? (wide ? "去右侧看 / 改 →" : "去查看 / 修改 →") : (wide ? "去右侧补充 →" : "去补充 →"))
+                                  : (wide ? "看右侧说明 →" : "看说明 →")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+                <div className="rounded-xl bg-muted p-3">
+                  <p className="mb-1.5 text-xs text-muted-foreground">交出什么、存到哪</p>
+                  <p className="mb-1.5 flex items-center gap-1.5"><FileOutput className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{s.outputName || <span className="text-attention-foreground">还没起名字，点“编辑说明”填一个</span>}</span><span className="shrink-0 text-xs text-muted-foreground">· {s.output}</span></p>
+                  <CategoryPicker value={s.outputPath} disabled={wb.busy} onPick={(path) => patch({ outputPath: path })} />
+                  {missing && (
+                    <div className="mt-2 rounded-md bg-attention-soft p-2 text-xs text-attention-foreground">
+                      <p>知识库里还没有「{s.outputPath}」这个位置。</p>
+                      <div className="mt-1.5 flex flex-wrap gap-2">
+                        <button type="button" disabled={wb.busy} onClick={() => void wb.addFolder(s.outputPath)} className="inline-flex items-center gap-1 rounded-full bg-card px-2 py-1 font-medium text-foreground hover:text-primary"><FolderPlus className="size-3" />就建在这里</button>
+                        <Link to="/materials" onClick={goBuild} className="inline-flex items-center gap-1 rounded-full bg-card px-2 py-1 font-medium text-foreground hover:text-primary">去知识库让 AI 来建</Link>
+                      </div>
+                    </div>
+                  )}
+                  {!s.outputPath && <p className="mt-2 text-xs text-attention-foreground">还没定存到哪，选一个位置。</p>}
+                </div>
+              </div>
+              {(boundSkills.length > 0 || canEditSkills) && (
+                <div className="mt-2.5" data-testid={`step-skills-${index + 1}`}>
+                  <StepSkillsField
+                    compact
+                    readOnly={!canEditSkills}
+                    disabled={wb.busy}
+                    label="Skill："
+                    ariaLabel={`第 ${index + 1} 步挂载 Skill`}
+                    selectPlaceholder="+ 挂载 Skill"
+                    value={boundSkills.map(skillRefKey)}
+                    selectedRefs={boundSkills}
+                    onChange={() => undefined}
+                    onRefsChange={(refs) => void patch({ skill: refs[0] ?? null, skills: refs })}
+                    onCloudSyncNeeded={() => notifySkillPeers()}
+                  />
+                </div>
               )}
+              <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
+                <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.requiresConfirmation} disabled={wb.busy} onChange={(e) => void patch({ requiresConfirmation: e.target.checked })} className="size-3.5 accent-primary" /><UserCheck className="size-3.5" />做完停下来，等我确认或微调后再往下</label>
+                {!s.requiresConfirmation && (
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={s.pauseOnQuestion} disabled={wb.busy} onChange={(e) => void patch({ pauseOnQuestion: e.target.checked })} className="size-3.5 accent-primary" /><HelpCircle className="size-3.5" />这一步有疑问必须当场停</label>
+                )}
+              </div>
             </div>
           )}
         </div>

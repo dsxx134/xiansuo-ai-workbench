@@ -7,7 +7,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { ActiveMemoryCard, DismissedRow, PendingSuggestionCard } from "./MemoryCard";
 import { PairLearner } from "./PairLearner";
 import { aiStream } from "@/lib/ai-stream";
+import { primaryEngineBadgeLabel } from "@/lib/device-bridge";
 import { MEMORY_CATEGORIES, type MemoryCategory } from "@/lib/memory-preferences";
+import { memoriesForVault, tuneTarget } from "@/lib/tuning";
 import { PREVIEW_EXTRA_SUGGESTION, PREVIEW_MEMORIES, PREVIEW_SOPS, PREVIEW_WEEKLY_SUMMARY } from "@/lib/mock/memory-preview";
 import { useWorkbench, type MemoryItem } from "@/lib/workbench-store";
 
@@ -61,7 +63,11 @@ export function MemoryVault({ initialSopId = "", onPendingChange, conflicts = 0,
   }, [initialSopId]);
 
   const sops = previewMode ? PREVIEW_SOPS : wb.playbooks;
-  const items = previewMode ? previewItems : wb.memories;
+  const sourceMemories = previewMode ? previewItems : wb.memories;
+  const items = useMemo(
+    () => memoriesForVault(sourceMemories),
+    [sourceMemories],
+  );
 
   const scoped = useMemo(() => {
     if (scopeSop === "all") return items;
@@ -69,11 +75,23 @@ export function MemoryVault({ initialSopId = "", onPendingChange, conflicts = 0,
     return items.filter((m) => m.playbook_id === scopeSop);
   }, [items, scopeSop]);
 
+  const scopedAdoptedToSopCount = useMemo(() => {
+    const scopedAll =
+      scopeSop === "all"
+        ? sourceMemories
+        : scopeSop === "global"
+          ? sourceMemories.filter((m) => m.playbook_id === null)
+          : sourceMemories.filter((m) => m.playbook_id === scopeSop);
+    return scopedAll.filter(
+      (m) => m.status === "adopted" && (tuneTarget(m.target) === "sop" || tuneTarget(m.target) === "preference"),
+    ).length;
+  }, [sourceMemories, scopeSop]);
+
   const pending = useMemo(() => scoped.filter((m) => m.status === "pending"), [scoped]);
   const activeAll = useMemo(() => scoped.filter((m) => m.status === "confirmed" || m.status === "adopted"), [scoped]);
   const dismissed = useMemo(() => scoped.filter((m) => m.status === "dismissed"), [scoped]);
   const enabledCount = activeAll.filter((m) => m.enabled).length;
-  const adoptedCount = activeAll.filter((m) => m.status === "adopted").length;
+  const adoptedCount = scopedAdoptedToSopCount;
   const totalPending = items.filter((m) => m.status === "pending").length;
   useEffect(() => { onPendingChange?.(totalPending); }, [totalPending, onPendingChange]);
 
@@ -114,7 +132,7 @@ export function MemoryVault({ initialSopId = "", onPendingChange, conflicts = 0,
       }
       return;
     }
-    setSummarizing("正在连接内置 DeepSeek 汇总本周偏好…");
+    setSummarizing("正在汇总近期改稿偏好…");
     try {
       const targetId = scopeSop !== "all" && scopeSop !== "global" ? scopeSop : null;
       const res = (await aiStream("/api/summarize-preferences", { playbookId: targetId, windowDays }, { status: setSummarizing })) as {
@@ -234,7 +252,9 @@ export function MemoryVault({ initialSopId = "", onPendingChange, conflicts = 0,
             <div className="flex items-center gap-2">
               <span className="flex size-8 items-center justify-center rounded-xl bg-primary-soft text-primary"><Brain className="size-4" /></span>
               <h2 className="text-lg font-semibold tracking-tight">我的偏好记忆</h2>
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">内置 DeepSeek</span>
+              <span className="rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {primaryEngineBadgeLabel(wb.kb.bridge.primaryEngine)}
+              </span>
             </div>
             <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">把每周成果卡改稿与改稿台账里的重复习惯沉淀成稳定记忆；AI 只提建议，经你确认才生效，也绝不擅自改写 SOP。</p>
           </div>

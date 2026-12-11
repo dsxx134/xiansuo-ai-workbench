@@ -3,6 +3,7 @@ import { INITIAL_STEPS, QUESTION, SAMPLE_STEP_OUTPUTS, SAMPLE_TITLE, UNDERSTANDI
 import type { Decision, TaskStatus } from './mock/types';
 import { callSchema, skillRefSchema, type ExternalCall } from './skills';
 import { stepExecutorSchema } from './device-bridge';
+import { REUSE_MIN, similarity } from './question-gate';
 import { stepSkillsOf } from './sop-skill';
 
 // 底座的纯流转规则：不认识任何一套具体做法，只认识“步骤、产出、待决事项”。
@@ -46,10 +47,19 @@ export const skillProposalSchema = z.object({
 });
 export type SkillProposal = z.infer<typeof skillProposalSchema>;
 
+export const EXECUTION_STYLES = ['goal_loop', 'strict_checklist'] as const;
+export type StepExecutionStyle = (typeof EXECUTION_STYLES)[number];
+
 export const stepSchema = z.object({
   id: z.string().min(1).max(80),
   title: z.string().min(1).max(120),
   detail: z.string().max(2000),
+  // 这一步要达成的终态业务目标（可选，兼容旧版不可变 SOP；为空时由 title + detail 共同表达）。
+  goal: z.string().max(400).optional(),
+  // 交付给机主前由 AI 自检的合格验收标准清单（最多 8 条，可选，兼容旧版）。
+  acceptance: z.array(z.string().min(1).max(200)).max(8).optional(),
+  // 执行风格：默认 goal_loop（参考路径，遇阻自主绕路）；财务/合规核对等场景可设为 strict_checklist。
+  executionStyle: z.enum(EXECUTION_STYLES).optional(),
   // 旧版本里的“示例卖点 / 示例笔记”按普通工作读取。
   kind: z.preprocess((v) => (v === 'selling' || v === 'notes' ? 'work' : v), z.enum(['work', ...RISKY_KINDS])),
   requiresConfirmation: z.boolean(),
@@ -79,6 +89,10 @@ export function normalizeSteps(steps: WorkflowStep[]): WorkflowStep[] {
   if (!steps.length || steps.length > 20 || new Set(steps.map((s) => s.id)).size !== steps.length) throw new Error('SOP 需要 1–20 个不同的步骤');
   return steps.map((s) => {
     const mergedSkills = stepSkillsOf(s).slice(0, 6);
+    const cleanGoal = typeof s.goal === 'string' ? s.goal.trim().slice(0, 400) : '';
+    const cleanAcceptance = Array.isArray(s.acceptance)
+      ? [...new Set(s.acceptance.map((x) => x.trim().slice(0, 200)).filter(Boolean))].slice(0, 8)
+      : [];
     const clean: WorkflowStep = {
       ...s,
       requiresConfirmation: s.requiresConfirmation || isRisky(s.kind),
@@ -87,8 +101,17 @@ export function normalizeSteps(steps: WorkflowStep[]): WorkflowStep[] {
       ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       ...(isRisky(s.kind) ? { executor: null } : {}),
     };
+    if (cleanGoal) clean.goal = cleanGoal;
+    else delete clean.goal;
+    if (cleanAcceptance.length) clean.acceptance = cleanAcceptance;
+    else delete clean.acceptance;
+    if (s.executionStyle === 'strict_checklist' || s.executionStyle === 'goal_loop') clean.executionStyle = s.executionStyle;
+    else delete clean.executionStyle;
     if (!mergedSkills.length) delete clean.skills;
     if (isRisky(s.kind)) {
+      delete clean.goal;
+      delete clean.acceptance;
+      delete clean.executionStyle;
       delete clean.tools;
       delete clean.fanOut;
     } else if (clean.fanOut && !clean.fanOut.enabled) {
@@ -114,16 +137,19 @@ export interface Understanding {
   question: string | null; questionWhy: string; options: string[]; basis: string;
   // more：除了最关键的那个问题，AI 还想一起问的（不带选项，逐条可答，不答也能开始）。旧任务没有这一项。
   more?: string[];
+  engineLabel?: string;
 }
 // 一份成果里的一个对象（一篇笔记、一条文案、一天的计划）：各自一张卡，可以单独改、单独确认。
 // original：人第一次改动之前 AI 写的原文，留着给后面的步骤对比“改了哪里”；没改过就没有。
+// prevBody / prevTitle：紧邻上一次修改前的正文与标题，供卡片“对比上一版 / 恢复上一版”使用，不覆盖 original。
+// engineLabel：最近产出或改写该卡的引擎铭牌（如 Antigravity · Gemini 4 Neon / 内置 DeepSeek）。
 // images：老板给这一条配的图（比如朋友圈配图），只跟着这一条走，不算改稿，也不会发给 AI。
 // imagesAsk：配图之后正文又改过（手改、让 AI 改或整步重做），图先留着，等老板说一声还用不用。
 // refs：这一条引用了哪些资料；空数组 = 没有引用任何资料；没有这个字段 = 以前做的，没记。
-export interface OutputItem { id: string; title: string; body: string; edited: boolean; ok: boolean; original?: string; refs?: SourceRef[]; images?: ImageRef[]; imagesAsk?: boolean }
+export interface OutputItem { id: string; title: string; body: string; edited: boolean; ok: boolean; original?: string; prevBody?: string; prevTitle?: string; engineLabel?: string; refs?: SourceRef[]; images?: ImageRef[]; imagesAsk?: boolean }
 // held：不用人确认的一步里有资料不足的地方，先用【待补充】占位做完，问题留到下一次停下来一起问；
 // 到你确认之前，这份成果还能改，也不算成果、不存进知识库。asked：这些问题已经在某次停下来时列给你看过。
-export interface StepOutput { stepId: string; title: string; summary: string; content: string; questions: string[]; edited: boolean; items: OutputItem[]; held?: boolean; asked?: boolean; calls?: ExternalCall[]; settled?: Record<string, Settled> }
+export interface StepOutput { stepId: string; title: string; summary: string; content: string; questions: string[]; edited: boolean; items: OutputItem[]; held?: boolean; asked?: boolean; calls?: ExternalCall[]; settled?: Record<string, Settled>; engineLabel?: string }
 export const imageRefSchema = z.object({
   name: z.string().min(1).max(160),
   dataUrl: z.string().regex(/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/).max(400_000),
@@ -134,7 +160,7 @@ const imagesOpt = z.array(imageRefSchema).max(3).optional();
 // 一条成果最多配几张图（朋友圈九宫格），以及每张压缩后的大小上限：图存在任务数据里，压小一点才不拖慢这件事。
 export const ITEM_IMAGE_LIMIT = 9;
 export const ITEM_IMAGE_MAX_URL = 110_000;
-const itemImageSchema = imageRefSchema.extend({ dataUrl: imageRefSchema.shape.dataUrl.max(ITEM_IMAGE_MAX_URL) });
+export const itemImageSchema = imageRefSchema.extend({ dataUrl: imageRefSchema.shape.dataUrl.max(ITEM_IMAGE_MAX_URL) });
 
 export const PLACEHOLDER = '【待补充';
 export const placeholders = (text: string) => text.split(PLACEHOLDER).length - 1;
@@ -144,7 +170,7 @@ export interface TaskState {
   understanding: Understanding; materialIds: string[]; images: ImageRef[];
   steps: RunStep[]; outputs: StepOutput[]; decisions: Decision[];
   activity: { id: string; text: string }[]; seq: number;
-  paused: boolean; working: string | null; error: string | null;
+  paused: boolean; working: string | null; workingSince?: string | null; error: string | null;
   playbookId: string | null; playbookVersion: number; playbookTitle: string; sample: boolean;
   // 这件事的步骤从哪来：own=引用你自己的 SOP，skill=单点任务按 Skill 直跑（不造假 SOP），reference=未审定的参考草稿，new=AI 新拟的。
   sopSource: SopSource; sopWhy: string;
@@ -158,8 +184,19 @@ export interface TaskState {
   satisfiedAsks?: Record<string, AskCheck>;
   // 理解阶段按需提议的通用可复用 Skill 草案（0 / 1 / 多个，经机主勾选才入库）。
   skillProposals?: SkillProposal[];
+  // 任务级「到点自动激活」开关配置（旧数据默认关闭，仅用于只读采集/起草步骤）。
+  autoActivate?: TaskAutoActivate;
+  // 按步骤记住历史上已经问过老板的问题（含 redo 重做前问过的），防止重做删掉旧产出后又把同一批问题再问一遍。
+  askedByStep?: Record<string, string[]>;
 }
 export type SopSource = 'own' | 'skill' | 'reference' | 'new';
+
+export const taskAutoActivateSchema = z.object({
+  enabled: z.boolean().default(false),
+  missedPolicy: z.enum(['run_within_30m', 'skip']).default('run_within_30m'),
+  deviceId: z.string().max(80).default(''),
+});
+export type TaskAutoActivate = z.infer<typeof taskAutoActivateSchema>;
 
 export const askCheckSchema = z.object({
   mode: z.enum(['skip', 'partial']),
@@ -191,6 +228,8 @@ export function upgradeState(raw: unknown): TaskState {
   const steps = z.array(stepSchema.extend({ status: z.enum(['todo', 'doing', 'done']).default('todo') })).safeParse(r.steps ?? []);
   const parsedAsks = z.record(z.string().max(80), askCheckSchema).safeParse(r.satisfiedAsks);
   const parsedSkillProposals = z.array(skillProposalSchema).max(6).safeParse(r.skillProposals);
+  const parsedAutoActivate = r.autoActivate ? taskAutoActivateSchema.safeParse(r.autoActivate) : null;
+  const parsedAskedByStep = z.record(z.string().max(80), z.array(z.string().max(500)).max(20)).safeParse(r.askedByStep);
   const upgraded: TaskState = {
     ...base, ...r,
     understanding: { ...emptyUnderstanding, ...u, ready: legacy ? typeof u.goal === 'string' && u.goal !== '' : !!u.ready },
@@ -203,6 +242,7 @@ export function upgradeState(raw: unknown): TaskState {
     activity: Array.isArray(r.activity) ? r.activity : [],
     seq: typeof r.seq === 'number' ? r.seq : Array.isArray(r.activity) ? r.activity.length : 0,
     working: typeof r.working === 'string' ? r.working : null,
+    ...(typeof r.workingSince === 'string' && r.workingSince ? { workingSince: r.workingSince } : {}),
     error: typeof r.error === 'string' ? r.error : null,
     sample: legacy ? true : !!r.sample,
     status: (r.status as TaskStatus) ?? 'confirming',
@@ -215,6 +255,10 @@ export function upgradeState(raw: unknown): TaskState {
   else delete upgraded.satisfiedAsks;
   if (parsedSkillProposals.success && parsedSkillProposals.data.length) upgraded.skillProposals = parsedSkillProposals.data;
   else delete upgraded.skillProposals;
+  if (parsedAutoActivate?.success && parsedAutoActivate.data.enabled) upgraded.autoActivate = parsedAutoActivate.data;
+  else delete upgraded.autoActivate;
+  if (parsedAskedByStep.success && Object.keys(parsedAskedByStep.data).length) upgraded.askedByStep = parsedAskedByStep.data;
+  else delete upgraded.askedByStep;
   return upgraded;
 }
 
@@ -230,12 +274,22 @@ const understoodSchema = z.object({
   sopSource: z.enum(['own', 'skill', 'reference', 'new']).optional(), sopWhy: z.string().max(500).optional(), sopDirty: z.boolean().optional(),
   satisfiedAsks: z.record(z.string().max(80), askCheckSchema).optional(),
   skillProposals: z.array(skillProposalSchema).max(6).optional(),
+  engineLabel: z.string().max(80).optional(),
 });
 export type UnderstoodPayload = z.infer<typeof understoodSchema>;
-// settled：提问关卡的结论——第几个问题资料里已有答案、或机主以前答过；只用来在卡片上预填回答，不替机主作数。
-const settledSchema = z.object({ answer: z.string().max(300), from: z.enum(['material', 'said']), quote: z.string().max(300), materialId: z.string().optional(), title: z.string().max(200).optional(), remarkId: z.string().optional() });
+// settled：提问关卡的结论——第几个问题资料里已有答案（material）、机主以前答过（said）或基于全库生成的推荐建议（suggested）；只用来在卡片上预填回答与引用文档，不替机主作数。
+const settledSchema = z.object({
+  answer: z.string().max(300),
+  from: z.enum(['material', 'said', 'suggested']),
+  quote: z.string().max(300),
+  materialId: z.string().optional(),
+  title: z.string().optional(),
+  remarkId: z.string().optional(),
+  recommendedMaterialIds: z.array(z.string().max(80)).max(5).optional(),
+  recommendedTitles: z.array(z.string().max(200)).max(5).optional(),
+});
 export type Settled = z.infer<typeof settledSchema>;
-const outputSchema = z.object({ stepId: z.string(), title: z.string().min(1).max(300), summary: z.string().max(1000), content: z.string().max(60000).default(''), items: z.array(z.object({ title: z.string().max(300), body: z.string().max(60000), refs: z.array(refSchema).max(20).optional() })).max(40).default([]), questions: z.array(z.string().max(500)).max(20), calls: z.array(callSchema).max(10).optional(), settled: z.record(z.string(), settledSchema).optional() });
+const outputSchema = z.object({ stepId: z.string(), title: z.string().min(1).max(300), summary: z.string().max(1000), content: z.string().max(60000).default(''), items: z.array(z.object({ title: z.string().max(300), body: z.string().max(60000), refs: z.array(refSchema).max(20).optional(), images: z.array(itemImageSchema).max(ITEM_IMAGE_LIMIT).optional() })).max(40).default([]), questions: z.array(z.string().max(500)).max(20), calls: z.array(callSchema).max(10).optional(), settled: z.record(z.string(), settledSchema).optional(), engineLabel: z.string().max(80).optional() });
 
 // 用户能做的动作。
 export const userActionSchema = z.discriminatedUnion('type', [
@@ -243,7 +297,7 @@ export const userActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('understanding'), patch: z.object({ goal: z.string().max(5000).optional(), materials: z.array(z.string().max(500)).max(30).optional(), deliverables: z.array(z.string().max(500)).max(30).optional() }) }),
   z.object({ type: z.literal('materials'), ids: z.array(z.string().uuid()).max(100) }),
   // 确认页里微调某一步；若当前绑定了 SOP，改过之后要先存回 SOP 才能开始；单点 Skill 直跑可直接微调。
-  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), skills: z.array(skillRefSchema).max(6).optional(), executor: stepExecutorSchema.nullable().optional(), tools: z.array(stepToolBindingSchema).max(6).optional(), fanOut: stepFanOutSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
+  z.object({ type: z.literal('step'), stepId: z.string(), patch: z.object({ title: z.string().min(1).max(120).optional(), detail: z.string().max(2000).optional(), goal: z.string().max(400).optional(), acceptance: z.array(z.string().min(1).max(200)).max(8).optional(), executionStyle: z.enum(EXECUTION_STYLES).optional(), ask: z.string().max(500).optional(), skill: skillRefSchema.nullable().optional(), skills: z.array(skillRefSchema).max(6).optional(), executor: stepExecutorSchema.nullable().optional(), tools: z.array(stepToolBindingSchema).max(6).optional(), fanOut: stepFanOutSchema.nullable().optional(), requiresConfirmation: z.boolean().optional(), pauseOnQuestion: z.boolean().optional(), outputName: z.string().max(120).optional(), outputPath: z.string().max(130).optional() }) }),
   // 给某一步专门选资料：只影响这件事，不改 SOP。
   z.object({ type: z.literal('stepMaterials'), stepId: z.string(), ids: z.array(z.string().uuid()).max(30) }),
   // 切换某一步开始前是否跳过补充提问（人可随时改回仍停下问）。
@@ -255,8 +309,9 @@ export const userActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('start'), note: z.string().max(2000).optional(), materialIds: materialIdsOpt, images: imagesOpt }), z.object({ type: z.literal('tick') }), z.object({ type: z.literal('pause') }), z.object({ type: z.literal('resume') }),
   z.object({ type: z.literal('resolve'), id: z.string(), option: z.string(), note: z.string().max(2000).optional(), materialIds: materialIdsOpt, images: imagesOpt }),
   z.object({ type: z.literal('edit'), stepId: z.string(), content: z.string().max(60000) }),
-  // 只改成果里的某一个对象，或单独标记它看过了。
-  z.object({ type: z.literal('editItem'), stepId: z.string(), itemId: z.string(), title: z.string().min(1).max(300).optional(), body: z.string().max(60000) }),
+  // 只改成果里的某一个对象，或单独标记它看过了，或一键恢复紧邻上一版。
+  z.object({ type: z.literal('editItem'), stepId: z.string(), itemId: z.string(), title: z.string().min(1).max(300).optional(), body: z.string().max(60000), engineLabel: z.string().max(80).optional(), images: z.array(itemImageSchema).max(ITEM_IMAGE_LIMIT).optional() }),
+  z.object({ type: z.literal('restoreItemPrev'), stepId: z.string(), itemId: z.string() }),
   z.object({ type: z.literal('checkItem'), stepId: z.string(), itemId: z.string(), ok: z.boolean() }),
   // 给成果里的某一条配图（整组替换，空数组表示去掉）；已确认的成果也可以配，不改正文。
   z.object({ type: z.literal('itemImages'), stepId: z.string(), itemId: z.string(), images: z.array(itemImageSchema).max(ITEM_IMAGE_LIMIT) }),
@@ -291,6 +346,13 @@ export function pendingWork(s: TaskState): RunStep | null {
   if (s.status !== 'running' || s.paused || s.working !== null || pending(s)) return null;
   const step = s.steps.find((x) => x.status !== 'done');
   return step && step.status === 'doing' && !isRisky(step.kind) && !s.outputs.some((o) => o.stepId === step.id) ? step : null;
+}
+export const TASK_LEASE_TTL_MS = 12 * 60_000;
+export function isTaskLeaseStale(s: Pick<TaskState, 'working' | 'workingSince'>, nowMs = Date.now(), ttlMs = TASK_LEASE_TTL_MS): boolean {
+  if (!s.working || !s.workingSince) return false;
+  const ts = Date.parse(s.workingSince);
+  if (!Number.isFinite(ts)) return false;
+  return nowMs - ts >= ttlMs;
 }
 // 重新打开时先停住等你点“继续”；步骤已经全部做完的不用停，只差收尾，不会再调用 AI。
 export function restoreTask(s: TaskState): TaskState { return s.status === 'running' && s.steps.some((x) => x.status !== 'done') ? { ...s, paused: true } : s; }
@@ -340,13 +402,13 @@ function applyUnderstood(s: TaskState, p: UnderstoodPayload): TaskState {
     }
   }
   const nextState: TaskState = {
-    ...s, working: null, error: null, steps, materialIds: p.materialIds,
+    ...s, working: null, workingSince: null, error: null, steps, materialIds: p.materialIds,
     playbookId: s.steps.length ? s.playbookId : p.playbookId ?? null,
     playbookVersion: s.steps.length ? s.playbookVersion : p.playbookVersion ?? 1,
     playbookTitle: s.steps.length ? s.playbookTitle : p.playbookTitle ?? '',
     sopSource: s.steps.length ? s.sopSource : p.sopSource ?? (p.playbookId ? 'own' : p.playbookTitle ? 'reference' : 'new'),
     sopWhy: s.steps.length ? s.sopWhy : p.sopWhy ?? '', sopDirty: s.steps.length ? s.sopDirty : !!p.sopDirty,
-    understanding: { ...(p.refs ? { refs: p.refs } : {}), ready: true, goal: p.goal, materials: p.materials, deliverables: p.deliverables, plan: steps.map((x) => x.title), question: s.answer ? null : p.question, questionWhy: p.questionWhy, options: p.options, basis: p.basis, ...(!s.answer && p.question && p.more?.length ? { more: p.more } : {}) },
+    understanding: { ...(p.refs ? { refs: p.refs } : {}), ...(p.engineLabel ? { engineLabel: p.engineLabel } : {}), ready: true, goal: p.goal, materials: p.materials, deliverables: p.deliverables, plan: steps.map((x) => x.title), question: s.answer ? null : p.question, questionWhy: p.questionWhy, options: p.options, basis: p.basis, ...(!s.answer && p.question && p.more?.length ? { more: p.more } : {}) },
   };
   if (Object.keys(nextAsks).length) nextState.satisfiedAsks = nextAsks;
   else delete nextState.satisfiedAsks;
@@ -356,25 +418,42 @@ function applyUnderstood(s: TaskState, p: UnderstoodPayload): TaskState {
 }
 
 // 前面几步先占位、还没问过你的问题，按步骤分组列出来。
-function carriedQuestions(s: TaskState): { count: number; text: string } {
+function carriedQuestions(s: TaskState): { count: number; text: string; stepIds: string[] } {
   const groups = s.outputs.filter((o) => o.held && !o.asked && o.questions.length);
   const count = groups.reduce((n, o) => n + o.questions.length, 0);
   const text = groups.map((o) => `前面「${s.steps.find((x) => x.id === o.stepId)?.title ?? o.title}」先用【待补充】占位的：\n${o.questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`).join('\n\n');
-  return { count, text };
+  return { count, text, stepIds: groups.map((o) => o.stepId) };
 }
 function markAsked(s: TaskState) { for (const o of s.outputs) if (o.held) o.asked = true; }
 // 还没经你看过的占位成果（步骤已经走过去了）。
 export const heldOutputs = (s: Pick<TaskState, 'outputs'>) => s.outputs.filter((o) => o.held);
+// 哪几份前序占位成果的遗留问题应该挂在当前这张决定卡上：
+// 1. 新引擎生成的决定卡严格以 carriedStepIds 为准（问过一次后重做即为 []，绝不重复追问）；
+// 2. 兼容旧任务没写 carriedStepIds 的决定卡：只挂 d.context 里明确提到对应问题的占位成果；
+// 3. 只要前序占位成果已不再 held 或问题已被清空，都不再出现。
+export function carriedOutputsForDecision(
+  s: Pick<TaskState, 'outputs'>,
+  d: Pick<Decision, 'context' | 'carriedStepIds'>,
+  currentStepId?: string,
+): StepOutput[] {
+  if (d.carriedStepIds !== undefined) {
+    const allow = new Set(d.carriedStepIds);
+    return s.outputs.filter((o) => o.held && o.stepId !== currentStepId && allow.has(o.stepId) && o.questions.length > 0);
+  }
+  return s.outputs.filter(
+    (o) => o.held && o.stepId !== currentStepId && o.questions.length > 0 && o.questions.some((q) => d.context.includes(q)),
+  );
+}
 
 function applyOutput(s: TaskState, p: z.infer<typeof outputSchema>): TaskState {
   const step = s.steps.find((x) => x.id === p.stepId);
   if (!step || step.status !== 'doing' || s.outputs.some((o) => o.stepId === p.stepId)) throw new Error('这一步现在不能写入成果');
-  s.working = null; s.error = null;
+  s.working = null; s.workingSince = null; s.error = null;
   const kept = s.keptImages?.[p.stepId] ?? [];
   if (s.keptImages) { const { [p.stepId]: _used, ...rest } = s.keptImages; if (Object.keys(rest).length) s.keptImages = rest; else delete s.keptImages; }
-  const items: OutputItem[] = (p.items ?? []).filter((it) => it.body.trim()).map((it, i) => ({ id: `${p.stepId}-${i + 1}`, title: it.title.trim() || `第 ${i + 1} 项`, body: it.body, edited: false, ok: false, ...(it.refs ? { refs: it.refs } : {}), ...(kept[i]?.length ? { images: kept[i], imagesAsk: true } : {}) }));
+  const items: OutputItem[] = (p.items ?? []).filter((it) => it.body.trim()).map((it, i) => ({ id: `${p.stepId}-${i + 1}`, title: it.title.trim() || `第 ${i + 1} 项`, body: it.body, edited: false, ok: false, ...(p.engineLabel ? { engineLabel: p.engineLabel } : {}), ...(it.refs ? { refs: it.refs } : {}), ...(it.images?.length ? { images: it.images } : kept[i]?.length ? { images: kept[i], imagesAsk: true } : {}) }));
   const content = items.length ? joinItems(items).slice(0, 60000) : p.content ?? '';
-  const out: StepOutput = { stepId: p.stepId, title: p.title, summary: p.summary, questions: p.questions, content, items, edited: false, ...(p.calls?.length ? { calls: p.calls } : {}), ...(p.settled && Object.keys(p.settled).length ? { settled: p.settled } : {}) };
+  const out: StepOutput = { stepId: p.stepId, title: p.title, summary: p.summary, questions: p.questions, content, items, edited: false, ...(p.engineLabel ? { engineLabel: p.engineLabel } : {}), ...(p.calls?.length ? { calls: p.calls } : {}), ...(p.settled && Object.keys(p.settled).length ? { settled: p.settled } : {}) };
   // 不用人确认、且未开启“有疑问必须当场停”的一步有疑问：只要交得出东西，就先占位往下走，问题留到下一次停下来一起问。一点都交不出来或开启当场停开关时当场停。
   if (!step.requiresConfirmation && !step.pauseOnQuestion && p.questions.length && content.trim()) {
     s.outputs.push({ ...out, held: true });
@@ -395,6 +474,7 @@ function applyOutput(s: TaskState, p: z.infer<typeof outputSchema>): TaskState {
         count ? '在下面一次答完，AI 可以按你的回答重做这一步；前面带【待补充】的卡片可以直接改，或点“补上”。' : '看一下这一步的成果。没问题就确认；想调整可以直接修改，或补充要求后重做。',
       ].filter(Boolean).join('\n\n'),
       options: [{ id: 'confirm', label: '确认这一步' }],
+      carriedStepIds: carried.stepIds,
     });
     markAsked(s);
     return record(s, `做完了「${step.title}」，停下来等你确认`);
@@ -422,6 +502,16 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       const patch = Object.fromEntries(Object.entries(action.patch).filter(([, v]) => v !== undefined));
       if (!Object.keys(patch).length) return source;
       Object.assign(step, patch);
+      if (action.patch.goal !== undefined) {
+        const cleanGoal = action.patch.goal.trim().slice(0, 400);
+        if (cleanGoal) step.goal = cleanGoal;
+        else delete step.goal;
+      }
+      if (action.patch.acceptance !== undefined) {
+        const cleanAcceptance = [...new Set(action.patch.acceptance.map((x) => x.trim().slice(0, 200)).filter(Boolean))].slice(0, 8);
+        if (cleanAcceptance.length) step.acceptance = cleanAcceptance;
+        else delete step.acceptance;
+      }
       if (action.patch.skills !== undefined || action.patch.skill !== undefined) {
         const merged = stepSkillsOf({
           skill: action.patch.skill !== undefined ? action.patch.skill : (action.patch.skills !== undefined ? null : step.skill),
@@ -431,7 +521,7 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
         if (merged.length) step.skills = merged;
         else delete step.skills;
       }
-      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; delete step.tools; delete step.fanOut; }
+      if (isRisky(step.kind)) { step.requiresConfirmation = true; step.executor = null; delete step.tools; delete step.fanOut; delete step.goal; delete step.acceptance; delete step.executionStyle; }
       if (action.patch.ask !== undefined && s.satisfiedAsks?.[step.id]) {
         const nextAsks = { ...s.satisfiedAsks };
         delete nextAsks[step.id];
@@ -542,20 +632,20 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
     }
     case 'reunderstand': {
       if (s.status !== 'confirming') throw new Error('理解已确认');
-      const nextState: TaskState = { ...s, working: null, error: null, understanding: { ...s.understanding, ready: false } };
+      const nextState: TaskState = { ...s, working: null, workingSince: null, error: null, understanding: { ...s.understanding, ready: false } };
       delete nextState.satisfiedAsks;
       return record(nextState, '你让 AI 重新理解');
     }
     case 'claim':
       if (s.working !== null) throw new Error('AI 已经在处理，请不要重复提交');
       if (action.target === 'understand' ? !needsUnderstanding(s) : pendingWork(s)?.id !== action.target) throw new Error('现在没有需要 AI 处理的内容');
-      return { ...s, working: action.target, error: null };
+      return { ...s, working: action.target, workingSince: new Date().toISOString(), error: null };
     case 'understood':
       return applyUnderstood(s, action.payload);
     case 'fail':
       // 只有 AI 正在处理的那一次才会失败；没有在处理时不接受，免得给已完成或没开始的事记上错误。
       if (s.working === null) throw new Error('现在没有正在处理的内容');
-      return record({ ...s, working: null, error: action.message, paused: s.status === 'running' ? true : s.paused }, `没有完成：${action.message}`);
+      return record({ ...s, working: null, workingSince: null, error: action.message, paused: s.status === 'running' ? true : s.paused }, `没有完成：${action.message}`);
     case 'start': {
       if (s.status !== 'confirming' || !s.understanding.ready || !s.steps.length || (s.understanding.question && !s.answer)) throw new Error('请先回答问题并确认理解');
       // 先定 SOP 或确认单点 Skill 直跑，再产出：多步业务必须引用自有 SOP 且无未存改动；单点活可走 Skill 直跑不造假 SOP。
@@ -612,27 +702,58 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
     case 'pause':
     case 'resume':
       if (s.status !== 'running') throw new Error('当前不能继续执行');
-      return record({ ...s, paused: action.type === 'pause', ...(action.type === 'resume' ? { working: null, error: null } : {}) }, action.type === 'pause' ? '你暂停了任务' : '你点击了继续');
+      return record({ ...s, paused: action.type === 'pause', ...(action.type === 'resume' ? { working: null, workingSince: null, error: null } : {}) }, action.type === 'pause' ? '你暂停了任务' : '你点击了继续');
     case 'output':
       if (s.working !== action.payload.stepId) throw new Error('这一步没有在处理中');
       return applyOutput(s, action.payload);
     case 'edit': {
       const step = s.steps.find((x) => x.id === action.stepId); const out = s.outputs.find((o) => o.stepId === action.stepId);
       if (!step || !out || (step.status === 'done' && !out.held)) throw new Error('这份成果已确认，请到任务清单里打开它修改');
+      const hadGaps = placeholders(out.content) > 0;
       out.content = action.content; out.edited = true;
+      if (out.held && hadGaps && placeholders(out.content) === 0) { out.questions = []; delete out.settled; }
       return record(s, `你修改了「${step.title}」的成果`);
     }
     case 'editItem':
+    case 'restoreItemPrev':
     case 'checkItem': {
       const step = s.steps.find((x) => x.id === action.stepId); const out = s.outputs.find((o) => o.stepId === action.stepId);
       const item = out?.items.find((it) => it.id === action.itemId);
       if (!step || !out || !item || (step.status === 'done' && !out.held)) throw new Error('这份成果已确认，请到任务清单里打开它修改');
       if (action.type === 'checkItem') { item.ok = action.ok; return record(s, action.ok ? `你确认了「${item.title}」` : `你取消了对「${item.title}」的确认`); }
-      if (action.title) item.title = action.title;
-      if (item.original === undefined && item.body !== action.body) item.original = item.body;
-      if (item.images?.length && item.body !== action.body) item.imagesAsk = true;
+      if (action.type === 'restoreItemPrev') {
+        if (item.prevBody === undefined) throw new Error('没有可恢复的上一版内容');
+        const nextBody = item.prevBody;
+        const nextTitle = item.prevTitle ?? item.title;
+        if (item.images?.length && item.body !== nextBody) item.imagesAsk = true;
+        item.body = nextBody;
+        item.title = nextTitle;
+        delete item.prevBody;
+        delete item.prevTitle;
+        item.edited = true; item.ok = false;
+        out.content = joinItems(out.items).slice(0, 60000); out.edited = true;
+        return record(s, `你恢复了「${item.title}」的上一版内容`);
+      }
+      const hadGaps = placeholders(out.content) > 0;
+      if (action.title && action.title !== item.title) {
+        item.prevTitle = item.title;
+        item.title = action.title;
+      }
+      if (action.images !== undefined) {
+        delete item.imagesAsk;
+        if (action.images.length) item.images = action.images;
+        else delete item.images;
+      } else if (item.body !== action.body && item.images?.length) {
+        item.imagesAsk = true;
+      }
+      if (item.body !== action.body) {
+        if (item.original === undefined) item.original = item.body;
+        item.prevBody = item.body;
+      }
+      if (action.engineLabel) item.engineLabel = action.engineLabel;
       item.body = action.body; item.edited = true; item.ok = false;
       out.content = joinItems(out.items).slice(0, 60000); out.edited = true;
+      if (out.held && hadGaps && placeholders(out.content) === 0) { out.questions = []; delete out.settled; }
       return record(s, `你修改了「${item.title}」`);
     }
     case 'itemImages': {
@@ -655,8 +776,24 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (action.materialIds?.length) s.stepMaterials = { ...s.stepMaterials, [step.id]: [...new Set([...(s.stepMaterials[step.id] ?? []), ...action.materialIds])].slice(0, 30) };
       const imgs = (action.images ?? []).filter((im) => !s.images.some((x) => x.dataUrl === im.dataUrl));
       if (imgs.length) s.images = [...s.images, ...imgs].slice(-6);
-      const pics = (s.outputs.find((o) => o.stepId === step.id)?.items ?? []).map((it) => it.images ?? []);
+      const prevOut = s.outputs.find((o) => o.stepId === step.id);
+      const pics = (prevOut?.items ?? []).map((it) => it.images ?? []);
       if (pics.some((x) => x.length)) s.keptImages = { ...s.keptImages, [step.id]: pics };
+      const pendingConfirm = s.decisions.find((d) => d.id === `confirm-${step.id}` && !d.resolved);
+      const nextAskedByStep: Record<string, string[]> = { ...(s.askedByStep ?? {}) };
+      const rememberStepQs = (sid: string, qs: readonly string[]) => {
+        const clean = qs.map((q) => q.trim().slice(0, 500)).filter(Boolean);
+        if (!clean.length) return;
+        const merged = [...(nextAskedByStep[sid] ?? [])];
+        for (const q of clean) if (!merged.includes(q)) merged.push(q);
+        nextAskedByStep[sid] = merged.slice(-20);
+      };
+      if (prevOut?.questions.length) rememberStepQs(step.id, prevOut.questions);
+      for (const carriedId of pendingConfirm?.carriedStepIds ?? []) {
+        const carriedOut = s.outputs.find((o) => o.stepId === carriedId);
+        if (carriedOut?.questions.length) rememberStepQs(carriedId, carriedOut.questions);
+      }
+      if (Object.keys(nextAskedByStep).length) s.askedByStep = nextAskedByStep;
       s.outputs = s.outputs.filter((o) => o.stepId !== step.id);
       s.decisions = s.decisions.filter((d) => d.id !== `confirm-${step.id}` || d.resolved);
       const parts = [action.note.trim(), action.materialIds?.length ? `已引用 ${action.materialIds.length} 份资料` : '', imgs.length ? `已附 ${imgs.length} 张图片（${imgs.map((x) => x.name).join('、')}）` : ''].filter(Boolean);
@@ -676,7 +813,7 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       // 没处理的决定都属于被作废的这一步；上一步以前那次确认也拿掉，换一张新的。
       s.decisions = s.decisions.filter((d) => d.resolved && d.id !== `confirm-${prev.id}`);
       prev.status = 'doing'; delete out.held; delete out.asked;
-      s.decisions.push({ id: `confirm-${prev.id}`, kind: 'judgement', title: `请确认：${prev.title}`, context: '你回到了这一步。可以直接修改，或补充要求后重做；再确认之后，后面的步骤会按新的重新做。', options: [{ id: 'confirm', label: '确认这一步' }] });
+      s.decisions.push({ id: `confirm-${prev.id}`, kind: 'judgement', title: `请确认：${prev.title}`, context: '你回到了这一步。可以直接修改，或补充要求后重做；再确认之后，后面的步骤会按新的重新做。', options: [{ id: 'confirm', label: '确认这一步' }], carriedStepIds: [] });
       s.status = 'waiting'; s.paused = false; s.error = null;
       return record(s, cur ? `你回到了上一步「${prev.title}」，「${cur.title}」之后会重新做` : `你回到了上一步「${prev.title}」`);
     }
@@ -720,8 +857,9 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (!step && heldOutputs(s).length) {
         // 后面没有要你确认的步骤了：结束前停一次，不带着没问的问题悄悄做完。
         const carried = carriedQuestions(s); const n = heldOutputs(s).length;
+        const remainingGaps = heldOutputs(s).reduce((sum, o) => sum + placeholders(o.content), 0);
         s.status = 'waiting';
-        s.decisions.push({ id: WRAPUP, kind: 'judgement', title: `结束前，还有 ${n} 份成果里有【待补充】`, context: [carried.text, '这些地方 AI 没有猜，先占了位。带【待补充】的卡片可以直接改，或点“补上”；看过之后再收尾，它们才算成果、存进知识库。'].filter(Boolean).join('\n\n'), options: [{ id: 'confirm', label: '都看过了，收尾' }] });
+        s.decisions.push({ id: WRAPUP, kind: 'judgement', title: remainingGaps > 0 ? `结束前，还有 ${n} 份成果里有【待补充】` : `结束前，还有 ${n} 份先占位做的成果等你确认`, context: [carried.text, '这些地方 AI 没有猜，先占了位。带【待补充】的卡片可以直接改，或点“补上”；看过之后再收尾，它们才算成果、存进知识库。'].filter(Boolean).join('\n\n'), options: [{ id: 'confirm', label: '都看过了，收尾' }], carriedStepIds: carried.stepIds });
         markAsked(s);
         return record(s, '全部做完了，结束前停下来等你看先占位的地方');
       }
@@ -738,7 +876,7 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
             ? `已收到：${check.basis}\n\n还差这一点补充：${check.missing.trim()}`
             : step.ask.trim();
           s.status = 'waiting';
-          s.decisions.push({ id: `input-${step.id}`, kind: 'input', title: `开始「${step.title}」前，需要你补充`, context: [askBody, carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'provided', label: '补充好了，开始做' }] });
+          s.decisions.push({ id: `input-${step.id}`, kind: 'input', title: `开始「${step.title}」前，需要你补充`, context: [askBody, carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'provided', label: '补充好了，开始做' }], carriedStepIds: carried.stepIds });
           markAsked(s);
           return record(s, `「${step.title}」开始前停下来，等你补充`);
         }
@@ -747,7 +885,7 @@ export function applyAction(source: TaskState, action: TaskAction): TaskState {
       if (isRisky(step.kind)) {
         s.status = 'waiting';
         const carried = carriedQuestions(s);
-        s.decisions.push({ id: `confirm-${step.id}`, kind: 'publish', title: `轮到你了：${step.title}`, context: ['这一步由你本人去做，工作台不会替你发布、联系客户或花钱，只等你回来说一声做完了。任何做法版本都不能关闭这一步确认。', carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'confirm', label: RISKY_DONE_LABEL[step.kind as (typeof RISKY_KINDS)[number]] ?? '确认这一步' }] });
+        s.decisions.push({ id: `confirm-${step.id}`, kind: 'publish', title: `轮到你了：${step.title}`, context: ['这一步由你本人去做，工作台不会替你发布、联系客户或花钱，只等你回来说一声做完了。任何做法版本都不能关闭这一步确认。', carried.text].filter(Boolean).join('\n\n'), options: [{ id: 'confirm', label: RISKY_DONE_LABEL[step.kind as (typeof RISKY_KINDS)[number]] ?? '确认这一步' }], carriedStepIds: carried.stepIds });
         markAsked(s);
         return record(s, '停下来等待你确认');
       }
@@ -782,17 +920,59 @@ export function dropResultItem(source: TaskState, title: string): TaskState {
   return s;
 }
 
-// 同一件事里已经问过的问题不再问第二遍（问法略有出入也算同一个），免得每一步都为同一件事停下来。
+// 同一件事里已经问过的问题不再问第二遍（问法略有出入或重做前刚问过的也算同一个），免得每一步都为同一件事停下来。
 const bare = (q: string) => q.replace(/[\s，。？！、：；“”"'（）()?!,.:;【】「」]/g, '');
 export function freshQuestions(asked: string[], now: string[]): string[] {
   const seen = asked.map(bare).filter((x) => x.length >= 4);
   const out: string[] = [];
   for (const q of now) {
     const b = bare(q); if (!b) continue;
-    if (seen.some((x) => x === b || (Math.min(x.length, b.length) >= 8 && (x.includes(b) || b.includes(x))))) continue;
+    if (seen.some((x) => x === b || (Math.min(x.length, b.length) >= 8 && (x.includes(b) || b.includes(x) || similarity(x, b) >= REUSE_MIN)))) continue;
     seen.push(b); out.push(q);
   }
   return out;
+}
+
+// 汇总本任务历史上已经问过老板的全部问题：包含其他步骤产出里问过的 + 本步及前序步在 redo 重做前问过的，
+// 防止重做删掉旧 output 后把老板刚答完的问题又原样或换词再问一遍。
+export function previouslyAskedQuestions(
+  state: Pick<TaskState, 'outputs' | 'askedByStep'>,
+  currentStepId?: string,
+): string[] {
+  const out: string[] = [];
+  const push = (q: string) => {
+    const clean = q.trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  for (const o of state.outputs) {
+    if (o.stepId === currentStepId) continue;
+    if (o.held && !o.asked) continue;
+    for (const q of o.questions) push(q);
+  }
+  for (const qs of Object.values(state.askedByStep ?? {})) {
+    for (const q of qs) push(q);
+  }
+  return out;
+}
+
+// 区分「本步正文里的【待补充】」与「前面暂存 held 步骤留下的旧【待补充】」：
+// 避免前序 held 步骤的旧占位绑架当前步骤的“按回答重做”主按钮（重做本步永远改不到前序卡片）。
+export function stepDecisionGaps(
+  state: Pick<TaskState, 'outputs'>,
+  stepId?: string | null,
+): { currentStepGaps: number; carriedHeldGaps: number; currentHasQuestions: boolean; currentNeedsRedo: boolean } {
+  const out = stepId ? state.outputs.find((o) => o.stepId === stepId) : undefined;
+  const currentStepGaps = out ? placeholders(out.content) : 0;
+  const carriedHeldGaps = state.outputs
+    .filter((o) => o.held && o.stepId !== stepId)
+    .reduce((n, o) => n + placeholders(o.content), 0);
+  const currentHasQuestions = Boolean(out && out.questions.length > 0);
+  return {
+    currentStepGaps,
+    carriedHeldGaps,
+    currentHasQuestions,
+    currentNeedsRedo: currentStepGaps > 0 || currentHasQuestions,
+  };
 }
 
 export const MAX_STEP_QUESTIONS = 3;
@@ -852,4 +1032,35 @@ export function similarSops<T extends { title: string; steps: { title: string }[
     const union = new Set([...mine, ...theirs]).size;
     return union > 0 && both / union >= 0.6;
   });
+}
+
+export type BatchStartRejectionCode =
+  | 'not_confirming'
+  | 'not_ready'
+  | 'unanswered_question'
+  | 'risky_first_step'
+  | 'missing_sop';
+
+export function canBatchStartTask(
+  state: TaskState,
+): { ok: true } | { ok: false; reason: string; code: BatchStartRejectionCode } {
+  if (state.status !== 'confirming') {
+    return { ok: false, code: 'not_confirming', reason: '已不在等确认状态' };
+  }
+  if (!state.understanding.ready) {
+    return { ok: false, code: 'not_ready', reason: 'AI 还没完成理解，请先点进确认' };
+  }
+  if (state.understanding.question && !state.answer) {
+    return { ok: false, code: 'unanswered_question', reason: '有待回答的问题，请单条补充' };
+  }
+  const first = state.steps[0];
+  if (first && isRisky(first.kind)) {
+    return { ok: false, code: 'risky_first_step', reason: '第一步涉及发布/联系/花钱，需单独确认' };
+  }
+  const readyViaSop = !!state.playbookId && !state.sopDirty;
+  const readyViaSkill = state.sopSource === 'skill' && !state.sopDirty && state.steps.length > 0;
+  if (!state.steps.length || (!state.sample && !readyViaSop && !readyViaSkill)) {
+    return { ok: false, code: 'missing_sop', reason: '先把这几步定成你的 SOP，或确认按 Skill 直接执行，再开始做' };
+  }
+  return { ok: true };
 }

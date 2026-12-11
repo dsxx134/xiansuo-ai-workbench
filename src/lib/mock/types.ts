@@ -16,6 +16,8 @@ export interface Decision {
   options: { id: string; label: string }[];
   kind: "judgement" | "publish" | "input";
   resolved?: string;
+  /** 本次决定卡显式顺带挂载的前序占位步骤 id；[] 表示不带前序老问题，缺省走旧任务兼容匹配。 */
+  carriedStepIds?: string[];
 }
 
 export interface Note {

@@ -15,6 +15,7 @@ import { useWorkbench } from "@/lib/workbench-store";
 import { useSavedSkills } from "./SkillsBoard";
 import type { PlaybookItem } from "./SopGallery";
 import { SopStepStage } from "./SopStepStage";
+import { notifySkillPeers } from "./StepSkillsField";
 
 const RISKY = ["publish", "contact", "spend"];
 
@@ -137,6 +138,7 @@ export function SopEditor({
       });
       await wb.refresh();
       void qc.invalidateQueries({ queryKey: ["saved-skills"] });
+      notifySkillPeers();
       setConvertOpen(false);
       toast.success(r.removedSop ? `已转为 Skill「${r.skillName}」并移除原 SOP` : `已保存为通用 Skill「${r.skillName}」（原 SOP 已保留）`);
       if (r.removedSop) onClose();
@@ -148,9 +150,9 @@ export function SopEditor({
   };
 
   return (
-    <section className="flex flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xs" data-testid="sop-editor-panel">
-      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-border bg-card/95 px-3 py-2.5 backdrop-blur-xs md:px-4">
-        <div className="flex min-w-[180px] flex-1 items-center gap-2">
+    <section className="flex w-full flex-1 flex-col bg-card" data-testid="sop-editor-panel">
+      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-card/95 px-4 py-2.5 backdrop-blur-xs md:px-6">
+        <div className="flex min-w-[260px] flex-1 items-center gap-2">
           <Button type="button" size="sm" variant="ghost" className="h-8 shrink-0 px-2 text-muted-foreground" onClick={onClose}>
             <ArrowLeft className="size-4" /><span className="hidden sm:inline">返回</span>
           </Button>
@@ -165,13 +167,11 @@ export function SopEditor({
               )}
             </div>
           ) : (
-            <h2 className="min-w-0 truncate text-base font-semibold text-foreground">{title}</h2>
+            <h2 className="min-w-0 truncate text-base font-semibold text-foreground" title={title}>{title}</h2>
           )}
           {activePlaybook ? (
-            <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <span className={`rounded-full px-2 py-0.5 text-[11px] ${fixed ? "bg-success-soft text-success" : "bg-attention-soft text-attention-foreground"}`}>{fixed ? "已固化" : "试跑中"}</span>
-              <span className="hidden xl:inline">第 {activePlaybook.current_version} 版 · 已跑 {activeRuns} 件</span>
-              <span className="xl:hidden">v{activePlaybook.current_version}</span>
             </span>
           ) : (
             <span className="hidden shrink-0 text-xs text-muted-foreground xl:inline">逐步审定草稿 · 共 {steps.length} 步</span>
@@ -221,8 +221,8 @@ export function SopEditor({
         </div>
       )}
 
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[216px_minmax(0,1fr)] xl:grid-cols-[228px_minmax(0,1fr)]">
-        <aside className="flex flex-col border-b border-border bg-muted/25 lg:border-b-0 lg:border-r">
+      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)]">
+        <aside className="flex flex-col border-b border-border bg-muted/20 lg:border-b-0 lg:border-r">
           <div className="hidden items-center justify-between px-3.5 pt-3 pb-1 text-xs text-muted-foreground lg:flex">
             <span className="font-medium">步骤目录（{steps.length} 步）</span>
             {activePlaybook && <span className="text-[11px]">第 {activePlaybook.current_version} 版 · 已跑 {activeRuns} 件</span>}

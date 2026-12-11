@@ -5,12 +5,14 @@ import { KnowledgeToolbar, KnowledgeTrash } from './KnowledgeActions';
 import { KnowledgeConflicts } from './KnowledgeConflicts';
 import { LargeFileSplitDialog, type SplitInitialFile } from './LargeFileSplitDialog';
 import { AiRenameDialog } from './AiRenameDialog';
+import { detectAmbiguousTitleReason, isTaskOutputMaterial } from '@/lib/kb-naming';
 import { PROTECTED_ROOT_FOLDERS } from '@/lib/kb-rename';
 import { renameKnowledgeFileFn, renameKnowledgeFolderFn } from '@/lib/kb-rename.functions';
+import { cleanEmptyFoldersFn } from '@/lib/workbench-audit.functions';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { getMaterialText, saveMaterialText } from '@/lib/workbench.functions';
 import { isConflictError } from '@/lib/workspace-sync';
-import { useNavigate } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
 import { useQuery } from '@tanstack/react-query';
 import { askDuplicates } from '@/lib/duplicate-ask';
@@ -20,15 +22,15 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ImportButton } from '@/components/workbench/ImportButton';
-import { INDEX_DIR, INDEX_NAME, KNOWLEDGE_ACCEPT, MAX_FILES, UNSORTED, buildTree, isImageFileName, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
+import { INDEX_DIR, INDEX_NAME, KNOWLEDGE_ACCEPT, MAX_FILES, PRESET_CATEGORIES, UNSORTED, buildTree, isImageFileName, relateFolder, withFolders, withPresets, type TreeNode } from '@/lib/knowledge';
 import { canUseDirectoryPicker, canWriteIndex, isEmbeddedFrame, openFromFiles, openFromInput, openFromZip, openWorkspace, writeIndex, type OpenedWorkspace, type ZipReport } from '@/lib/local-workspace';
 import { ZIP_LIMITS_TEXT } from '@/lib/zip-import';
 import { getMaterialRaw, moveKnowledge, settleKnowledge, setWorkspaceName, syncKnowledge } from '@/lib/workbench.functions';
 import { getBackupStatusFn, restoreFromMirrorFn } from '@/lib/kb-backup.functions';
 import { useAuth } from '@/lib/auth-context';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
-import { externalSourceLabel, parseExternalSource } from '@/lib/connectors/connector';
-import { resyncExternalSourceFn } from '@/lib/connectors/external-sync.functions';
+import { useKnowledgeIntake } from '@/hooks/use-knowledge-intake';
+import { connectorBySource, externalSourceLabel } from '@/lib/connectors/connector';
 
 const BUSINESS = '我的业务'; const CLIENTS = '客户资料';
 type IndexRow = { path: string; title: string; category: string };
@@ -42,6 +44,7 @@ const indexRows = (files: Material[], useProposal: boolean): IndexRow[] => files
 // 本地工作区（放在知识库页）：选一个本地文件夹，里面的文字文件按原路径一一对应进知识库。
 export function WorkspaceCard() {
   const wb = useWorkbench();
+  const intake = useKnowledgeIntake();
   const sync = useServerFn(syncKnowledge); const rename = useServerFn(setWorkspaceName);
   const [working, setWorking] = useState('');
   const [opened, setOpened] = useState<{ skipped: number; hadIndex: boolean; writable: boolean; count: number; capped?: string; overCapPaths?: string[] } | null>(null);
@@ -77,7 +80,7 @@ export function WorkspaceCard() {
     for (const f of ws.files) { if (batch.length >= 100 || size + f.content.length > 350_000) await flush(); batch.push(f); size += f.content.length; }
     await flush();
     if (rel.kind !== 'parent') await rename({ data: { workspace: ws.name } });
-    await wb.refresh();
+    await intake.commitIntake();
     setOpened({ skipped: ws.skipped, hadIndex: ws.hadIndex, writable: ws.writable, count: ws.files.length, ...(ws.capped ? { capped: ws.capped } : {}), ...(ws.overCapPaths?.length ? { overCapPaths: ws.overCapPaths } : {}) });
     toast.success(`已对应 ${ws.files.length} 份文件：新增 ${added}，更新 ${updated}`);
   };
@@ -186,6 +189,7 @@ const subtreeFiles = (n: TreeNode<Material>): Material[] => [...n.items.filter((
 
 export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void; onAdd: (kind: 'business' | 'client') => void }) {
   const wb = useWorkbench();
+  const intake = useKnowledgeIntake();
   const { mode } = useAuth();
   const move = useServerFn(moveKnowledge); const settle = useServerFn(settleKnowledge);
   const fetchBackupStatus = useServerFn(getBackupStatusFn); const restoreMirror = useServerFn(restoreFromMirrorFn);
@@ -211,12 +215,12 @@ export function KnowledgeTree({ onEdit, onAdd }: { onEdit: (m: Material) => void
   const run = async (label: string, work: () => Promise<void>) => { if (busy) return; setWorking(label); try { await work(); } catch (e) { toast.error(e instanceof Error ? e.message : '没有完成，请重试'); } finally { setWorking(''); } };
   const restoreFromBackup = () => run('正在从仓外备份找回…', async () => {
     const res = await restoreMirror({ data: { strategy: 'skip_existing' } });
-    await wb.refresh();
+    await intake.commitIntake();
     toast.success(res.added > 0 ? `已从仓外备份找回 ${res.added} 份资料` : '知识库已经是最新的');
   });
-  const accept = () => run('正在固化…', async () => { const rows = indexRows(wb.materials, true); await settle({ data: { accept: true } }); await wb.refresh(); toast.success('分类结构已固化'); await saveIndex(rows).catch(() => { /* 本地写不进去不打扰：分类已存在账号里 */ }); });
-  const discard = () => run('正在放弃…', async () => { await settle({ data: { accept: false } }); await wb.refresh(); });
-  const moveTo = (id: string, category: string) => run('正在调整…', async () => { await move({ data: { id, category, proposal: reviewing } }); await wb.refresh(); });
+  const accept = () => run('正在固化…', async () => { const rows = indexRows(wb.materials, true); await settle({ data: { accept: true } }); await intake.commitIntake(); toast.success('分类结构已固化'); await saveIndex(rows).catch(() => { /* 本地写不进去不打扰：分类已存在账号里 */ }); });
+  const discard = () => run('正在放弃…', async () => { await settle({ data: { accept: false } }); await intake.commitIntake(); });
+  const moveTo = (id: string, category: string) => run('正在调整…', async () => { await move({ data: { id, category, proposal: reviewing } }); await intake.commitIntake(); });
   const actions = (name: string): ReactNode => name === BUSINESS
     ? <Button size="sm" variant="ghost" onClick={() => onAdd('business')}><Plus className="size-3.5" />添加</Button>
     : name === CLIENTS ? <><ImportButton variant="ghost"><FileSpreadsheet className="size-3.5" />导入表格</ImportButton><Button size="sm" variant="ghost" onClick={() => onAdd('client')}><Plus className="size-3.5" />添加</Button></> : null;
@@ -293,17 +297,43 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
   const open = toggled ?? (depth > 0 || node.count > 0 || node.children.length > 0);
   const top = depth === 0;
   const wb = useWorkbench();
+  const intake = useKnowledgeIntake();
   const renameFolderFn = useServerFn(renameKnowledgeFolderFn);
+  const cleanEmptyFn = useServerFn(cleanEmptyFoldersFn);
   const [renamingFolder, setRenamingFolder] = useState(false);
   const [folderDraft, setFolderDraft] = useState(node.path);
   const [savingFolder, setSavingFolder] = useState(false);
+  const [cleaningEmpty, setCleaningEmpty] = useState(false);
   const [folderConflict, setFolderConflict] = useState<{ targetPath: string; existingCount: number } | null>(null);
 
   const inside = subtreeFiles(node);
   const own = (c: string) => c === node.path || c.startsWith(`${node.path}/`);
   const isProtected = PROTECTED_ROOT_FOLDERS.has(node.path) || node.path.startsWith(`${BUSINESS}/`);
-  const deletable = !reviewing && !disabled && !isProtected && (inside.length > 0 || wb.kb.folders.some(own));
+  const isPresetRoot = (PRESET_CATEGORIES as readonly string[]).includes(node.path);
+  const isEmptyRemovableFolder =
+    !reviewing &&
+    !disabled &&
+    !isProtected &&
+    !isPresetRoot &&
+    node.count === 0 &&
+    node.children.length === 0 &&
+    wb.kb.folders.includes(node.path);
+  const deletable = !reviewing && !disabled && !isProtected && !isEmptyRemovableFolder && (inside.length > 0 || wb.kb.folders.some(own));
   const canAddKnowledgeFile = !disabled && !isProtected && node.path !== CLIENTS;
+
+  const removeEmptyFolder = async () => {
+    if (cleaningEmpty) return;
+    setCleaningEmpty(true);
+    try {
+      const res = await cleanEmptyFn({ data: { paths: [node.path] } });
+      await wb.refresh();
+      toast.success(res.removed.length ? `已清理空文件夹「${node.path}」` : '这个目录已经不是空目录，未做改动');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '清理空文件夹失败');
+    } finally {
+      setCleaningEmpty(false);
+    }
+  };
 
   const submitFolderRename = async (allowMerge = false) => {
     const nextPath = folderDraft.trim();
@@ -320,7 +350,7 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
         return;
       }
       if (res.ok) {
-        await wb.refresh();
+        await intake.commitIntake();
         await saveIndex(indexRows(wb.materials, false)).catch(() => undefined);
         toast.success(`文件夹已改名为「${res.newPath}」`);
         setRenamingFolder(false);
@@ -369,9 +399,25 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-sm hover:bg-muted">
             <ChevronRight className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-90' : ''}`} /><Folder className={`size-4 shrink-0 ${node.count ? 'text-primary' : 'text-muted-foreground'}`} />
             <span className={`min-w-0 truncate ${top ? 'font-semibold' : 'font-medium'} ${node.count ? '' : 'text-muted-foreground'}`}>{node.name}</span><span className="rounded-full bg-muted px-1.5 text-xs text-muted-foreground">{node.count}</span>
+            {isEmptyRemovableFolder && (
+              <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200">
+                空目录
+              </span>
+            )}
           </button>
         )}
         {top && actions(node.name)}
+        {isEmptyRemovableFolder && !renamingFolder && (
+          <button
+            type="button"
+            disabled={cleaningEmpty}
+            data-testid={`clean-empty-folder-${node.path}`}
+            onClick={() => void removeEmptyFolder()}
+            className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+          >
+            {cleaningEmpty ? '清理中…' : '清理空目录'}
+          </button>
+        )}
         {!reviewing && !disabled && inside.length > 0 && !isProtected && (
           <button type="button" title={`让 AI 给「${node.path}」里的资料起名`} aria-label={`AI 命名 ${node.path}`} onClick={() => onAiRenameFolder(node.path)} className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-primary"><Sparkles className="size-3.5" /></button>
         )}
@@ -408,6 +454,7 @@ function Branch({ node, depth, reviewing, disabled, actions, onMove, onEdit, onC
 
 function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Material; reviewing: boolean; disabled: boolean; onMove: (id: string, category: string) => void; onSplitFile: (f: SplitInitialFile) => void }) {
   const wb = useWorkbench();
+  const intake = useKnowledgeIntake();
   const pick = useContext(PickFiles);
   const readText = useServerFn(getMaterialText); const writeText = useServerFn(saveMaterialText);
   const renameFileFn = useServerFn(renameKnowledgeFileFn);
@@ -424,7 +471,7 @@ function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Mat
     setSavingTitle(true);
     try {
       await renameFileFn({ data: { id: file.id, title: next } });
-      await wb.refresh();
+      await intake.commitIntake();
       await saveIndex(indexRows(wb.materials, false)).catch(() => undefined);
       toast.success('已改名（不改动电脑原文件）');
       setRenamingFile(false);
@@ -454,7 +501,7 @@ function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Mat
     setDoc({ ...doc, saving: true });
     try {
       await writeText({ data: { id: file.id, title: doc.title.trim(), category: doc.category.trim(), content: doc.draft, expectedUpdatedAt: doc.updatedAt } });
-      await wb.refresh();
+      await intake.commitIntake();
       setDoc(null);
       toast.success('已保存');
     } catch (e) {
@@ -470,19 +517,32 @@ function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Mat
   };
   const [moving, setMoving] = useState(false);
   const [target, setTarget] = useState('');
-  const resync = useServerFn(resyncExternalSourceFn); const [syncing, setSyncing] = useState(false);
-  const extSource = parseExternalSource(file.source);
+  const [syncing, setSyncing] = useState(false);
+  const extDesc = connectorBySource(file.source);
   const extLabel = externalSourceLabel(file.source);
-  const canResync = !!extSource;
+  const canResync = !!extDesc?.supportsIncremental;
   const doResync = async () => {
     setSyncing(true);
     try {
-      const r = await resync({ data: { id: file.id } });
-      if (r.ok) { await wb.refresh(); toast.success(`已更新为${extLabel || '外部来源'}里的最新内容`); } else toast.error(`${r.problem.message}，工作台里这一份没有动`);
-    } catch (e) { toast.error(e instanceof Error ? e.message : '没有同步成功'); } finally { setSyncing(false); }
+      await intake.resyncMaterial(file.id, extLabel);
+    } finally {
+      setSyncing(false);
+    }
   };
   const was = file.category || UNSORTED;
   const moved = reviewing && file.proposed_category !== null && file.proposed_category !== was;
+  const isTaskOutput = isTaskOutputMaterial({ source: file.source, taskId: file.task_id });
+  const originTask = file.task_id ? wb.tasks.find((t) => t.id === file.task_id) : undefined;
+  const ambiguousTitleReason = detectAmbiguousTitleReason({
+    title: file.title,
+    source: file.source,
+    taskId: file.task_id,
+    category: file.category,
+  });
+  const fileDate = (file.updated_at || '').slice(0, 10);
+  const humanSource = file.source.startsWith('task-output:')
+    ? '任务成果'
+    : file.source || '手动新建';
   return (
     <li className={`rounded-lg px-1.5 py-1 text-sm hover:bg-muted ${moved ? 'ring-1 ring-attention/60' : ''}`}>
       <div className="flex items-start gap-1.5">
@@ -535,7 +595,45 @@ function FileRow({ file, reviewing, disabled, onMove, onSplitFile }: { file: Mat
               </div>
             </DialogContent>
           </Dialog>}
-          <p className="truncate text-xs text-muted-foreground">{extLabel ? <><span className="mr-1 rounded bg-primary-soft px-1 text-primary">{extLabel}</span>更新于 {file.updated_at.slice(0, 10)}</> : file.path || file.source}{moved ? ` · 原来在「${was}」` : ''}</p>
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+            {extLabel ? (
+              <span className="truncate">
+                <span className="mr-1 rounded bg-primary-soft px-1 text-primary">{extLabel}</span>
+                更新于 {fileDate}
+              </span>
+            ) : isTaskOutput ? (
+              <>
+                <span className="shrink-0">
+                  {file.source.startsWith('任务成果：') ? file.source : '任务成果'}
+                </span>
+                {fileDate && <span className="shrink-0 tabular-nums">· {fileDate}</span>}
+                {file.task_id && (
+                  <Link
+                    to="/tasks/$id"
+                    params={{ id: file.task_id }}
+                    className="max-w-56 truncate font-medium text-primary hover:underline"
+                    title={originTask ? `打开原任务：${wb.mask(originTask.title)}` : '打开原任务查看上下文'}
+                  >
+                    · 来自「{originTask ? wb.mask(originTask.title) : '原任务'}」
+                  </Link>
+                )}
+              </>
+            ) : (
+              <span className="truncate">{file.path || humanSource}</span>
+            )}
+            {ambiguousTitleReason && !wb.demoMode && (
+              <button
+                type="button"
+                title={`${ambiguousTitleReason}（点击直接改名）`}
+                data-testid="kb-ambiguous-title-badge"
+                onClick={() => { setTitleDraft(file.title); setRenamingFile(true); }}
+                className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
+              >
+                缺日期/场次
+              </button>
+            )}
+            {moved && <span className="shrink-0">· 原来在「{was}」</span>}
+          </div>
         </div>
         {!moving && (
           <span className="flex shrink-0 gap-2 text-xs text-muted-foreground">

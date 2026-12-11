@@ -215,3 +215,32 @@
   padding: 0.05em 0.35em;
   font-weight: 500;
 }
+
+/* 窄屏（<480px）或 Antigravity 侧栏紧凑模式（?density=compact）：隐藏顶部状态徽标次要文字，只保留图标与 tooltip，避免挤扁 saveStatus。 */
+.header-pill-label {
+  display: inline;
+}
+[data-density="compact"] .header-pill-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+@media (max-width: 479px) {
+  .header-pill-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border-width: 0;
+  }
+}

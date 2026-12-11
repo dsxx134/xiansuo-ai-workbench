@@ -6,7 +6,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { DEFAULT_AI_NAMING_FORMAT, type AiRenameProposal } from '@/lib/kb-rename';
+import { AI_NAMING_PRESETS, DEFAULT_AI_NAMING_FORMAT, type AiRenameProposal } from '@/lib/kb-rename';
 import { applyBatchRenameFn, proposeAiRenameFn } from '@/lib/kb-rename.functions';
 import { useWorkbench } from '@/lib/workbench-store';
 
@@ -25,7 +25,7 @@ export function AiRenameDialog({
   const proposeFn = useServerFn(proposeAiRenameFn);
   const applyFn = useServerFn(applyBatchRenameFn);
 
-  const [rule, setRule] = useState(DEFAULT_AI_NAMING_FORMAT);
+  const [rule, setRule] = useState<string>(AI_NAMING_PRESETS[0].rule);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [rows, setRows] = useState<AiRenameProposal[]>([]);
@@ -114,6 +114,30 @@ export function AiRenameDialog({
           </Button>
         </form>
 
+        <div className="flex flex-wrap items-center gap-1.5" aria-label="快捷命名规则预设">
+          {AI_NAMING_PRESETS.map((preset) => {
+            const active = rule.trim() === preset.rule;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={loading || applying}
+                onClick={() => {
+                  setRule(preset.rule);
+                  void generate(preset.rule);
+                }}
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
+                  active
+                    ? 'border-primary bg-primary-soft font-medium text-primary'
+                    : 'border-border bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="min-h-40 flex-1 overflow-y-auto rounded-2xl border border-border bg-muted/20 p-3">
           {loading ? (
             <p className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
@@ -169,7 +193,19 @@ export function AiRenameDialog({
                           }}
                           className="h-8 text-xs font-medium"
                         />
-                        <p className="text-[11px] text-muted-foreground">{r.reason}</p>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                          <span>{r.reason}</span>
+                          {r.taskTitle && (
+                            <span className="rounded bg-primary-soft/60 px-1.5 py-0.5 text-[10px] text-primary">
+                              来自任务：{r.taskTitle}
+                            </span>
+                          )}
+                          {r.filedDate && (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums">
+                              {r.filedDate}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>

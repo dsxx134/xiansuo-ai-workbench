@@ -21,7 +21,7 @@ export interface SupplementDraft {
 // 统一的补充输入区：文字 + 引用知识库文件 + 附文件/图片（支持直接 Ctrl+V 粘贴截图）。
 export function SupplementComposer({
   label, placeholder, value, onChange, materialIds, onMaterialIds, images, onImages,
-  chips, disabled = false, compact = false, maxLength = 2000, roomy = false, inline = false, attach = true, onSubmit, actions,
+  chips, disabled = false, compact = false, maxLength = 2000, roomy = false, inline = false, attach = true, onSubmit, actions, toolbarLeft,
 }: {
   label: string; placeholder: string; value: string; onChange: (v: string) => void;
   materialIds: string[]; onMaterialIds: (ids: string[]) => void;
@@ -29,7 +29,7 @@ export function SupplementComposer({
   chips?: readonly string[]; disabled?: boolean; compact?: boolean; maxLength?: number;
   // roomy：首页交代一件事用的大输入区，外框由页面自己画。
   roomy?: boolean;
-  inline?: boolean; attach?: boolean; onSubmit?: () => void; actions?: ReactNode;
+  inline?: boolean; attach?: boolean; onSubmit?: () => void; actions?: ReactNode; toolbarLeft?: ReactNode;
 }) {
   const wb = useWorkbench();
   const search = useServerFn(searchKnowledge);
@@ -133,6 +133,46 @@ export function SupplementComposer({
   );
   const fileInput = (
           <input ref={fileRef} type="file" multiple accept={KNOWLEDGE_ACCEPT} aria-label="附文件、办公文档或图片" className="sr-only" onChange={(e) => { const list = Array.from(e.target.files ?? []); e.currentTarget.value = ''; void addFiles(list); }} />
+  );
+
+  // inline + toolbarLeft：HiFox 风格双行胶囊输入（上方全宽输入框，左下 `+` 与引擎/模型选择器，右下停止/发送）。
+  if (inline && toolbarLeft) return (
+    <div className="rounded-2xl border border-input bg-card px-2.5 pb-2 pt-2 focus-within:border-primary" data-testid="supplement-composer">
+      {attach && fileInput}
+      <Textarea
+        ref={areaRef}
+        rows={1}
+        aria-label={label}
+        value={value}
+        maxLength={maxLength}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        onPaste={attach ? onPaste : undefined}
+        onKeyDown={onSubmit ? (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSubmit(); } } : undefined}
+        placeholder={placeholder}
+        className="max-h-32 min-h-8 w-full resize-none border-0 bg-transparent px-1 py-0.5 text-sm shadow-none focus-visible:ring-0 md:text-sm"
+      />
+      {tags}
+      <div className="mt-1.5 flex items-center justify-between gap-1.5" data-testid="composer-toolbar">
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          {attach && wb.userId && (
+            <Popover open={open} onOpenChange={setOpen}>
+              <PopoverTrigger asChild>
+                <Button type="button" variant="ghost" size="icon" disabled={disabled || reading} aria-label="引用知识库，或附文件、图片" title="引用知识库，或附文件、图片（也可以直接粘贴截图）" className="size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground" data-testid="cite-kb-btn">
+                  {reading ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-80 p-0" align="start" side="top">
+                <button type="button" onClick={() => { setOpen(false); fileRef.current?.click(); }} className="flex w-full items-center gap-2 border-b border-border px-3 py-2 text-left text-sm hover:bg-muted" data-testid="attach-file-btn"><Paperclip className="size-4 text-muted-foreground" />附文件 / 图片</button>
+                {picker}
+              </PopoverContent>
+            </Popover>
+          )}
+          {toolbarLeft}
+        </div>
+        {actions && <div className="flex shrink-0 items-center justify-end gap-1">{actions}</div>}
+      </div>
+    </div>
   );
 
   // inline：卡片里回答和侧边对话栏用的输入。一行高、写多了自己长高；引用知识库和附件收进左边一个「+」；按钮嵌在右侧同一行。

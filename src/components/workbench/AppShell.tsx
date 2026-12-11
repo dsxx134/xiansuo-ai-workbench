@@ -2,10 +2,12 @@ import { useCloudAutoSync } from "@/hooks/use-cloud-auto-sync";
 import { useConflictWatch } from "@/hooks/use-conflict-watch";
 import { useTelemetryHeartbeat } from "@/hooks/use-telemetry-heartbeat";
 import { Link, useLocation, useParams } from "@tanstack/react-router";
-import { BookOpen, Cloud, CloudOff, CornerUpLeft, Home, Library, ListTree, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, ScrollText, Settings, X } from "lucide-react";
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { BookOpen, Cloud, CloudOff, CornerUpLeft, Cpu, Home, Library, ListTree, Lock, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, ScrollText, Settings, Sparkles, X } from "lucide-react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth-context";
+import { isPrimaryDeviceEngine, isStrictAntigravityLock, primaryEngineBadgeLabel } from "@/lib/device-bridge";
+import { capabilitiesFor } from "@/lib/edition";
 import { navPendingCounts } from "@/lib/tuning";
 import { useWorkbench } from "@/lib/workbench-store";
 
@@ -32,15 +34,32 @@ export function AppShell({ children }: { children: ReactNode }) {
     : { tasks: pendingCount, playbooks: 0, materials: 0, skills: 0, total: pendingCount };
   // 全站都在看：知识库资料有新增或改动时查一次冲突，查到了弹通知指到知识库。
   useConflictWatch();
-  useTelemetryHeartbeat(Boolean(userId));
   const { user, ready, mode, askLogin } = useAuth();
-  const cloudSync = useCloudAutoSync(Boolean(userId && mode === "local"));
+  const caps = capabilitiesFor(mode);
+  useTelemetryHeartbeat(Boolean(userId && caps.telemetryEnabled));
+  const cloudSync = useCloudAutoSync(Boolean(userId && caps.cloudSyncEnabled));
   const location = useLocation();
   const params = useParams({ strict: false });
   const taskId = location.pathname.startsWith("/tasks/") && "id" in params && typeof params.id === "string" ? params.id : null;
   const [mobileNav, setMobileNav] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const chatSlotRef = useRef<HTMLDivElement>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const compactDensity =
+    typeof location.searchStr === "string"
+      ? new URLSearchParams(location.searchStr).get("density") === "compact"
+      : false;
   useEffect(() => { setMobileNav(false); }, [location.pathname]);
+  useEffect(() => {
+    const slot = chatSlotRef.current;
+    if (!slot) return;
+    const sync = () => setAssistantOpen(slot.childElementCount > 0);
+    sync();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(slot, { childList: true });
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     try {
       if (window.localStorage.getItem(SIDEBAR_LS_KEY) === "1") setCollapsed(true);
@@ -157,8 +176,30 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
     </>
   );
+  const engineTooltip = isPrimaryDeviceEngine(kb.bridge.primaryEngine)
+    ? `当前主 AI 引擎：${primaryEngineBadgeLabel(kb.bridge.primaryEngine)}${isStrictAntigravityLock(kb.bridge.primaryEngine) ? "（已锁定禁止静默回退 DeepSeek）" : ""}，点击前往设置调整`
+    : "当前主 AI 引擎：内置 DeepSeek，点击前往设置切换 Antigravity 接管";
+  const syncLabel =
+    cloudSync.phase === "syncing"
+      ? "同步中…"
+      : cloudSync.phase === "offline"
+        ? "离线待同步"
+        : cloudSync.phase === "error"
+          ? "同步待重试"
+          : "云端已对齐";
+  const syncTooltip = cloudSync.lastError
+    ? `${cloudSync.lastError}（点击重试）`
+    : cloudSync.status?.lastSyncAt
+      ? `上次对齐：${new Date(cloudSync.status.lastSyncAt).toLocaleString("zh-CN", { hour12: false })}（点击立即双向对齐）`
+      : "点击立即与云端双向对齐";
+  const pillLabelClass = compactDensity ? "header-pill-label sr-only" : "header-pill-label";
   return (
-    <div data-assistant="closed" className="flex min-h-screen overflow-x-clip bg-background font-sans text-foreground">
+    <div
+      data-testid="app-shell"
+      data-assistant={assistantOpen ? "open" : "closed"}
+      data-density={compactDensity ? "compact" : "default"}
+      className="flex min-h-screen overflow-x-clip bg-background font-sans text-foreground"
+    >
       <aside
         data-testid="desktop-sidebar"
         data-collapsed={collapsed ? "true" : "false"}
@@ -174,25 +215,57 @@ export function AppShell({ children }: { children: ReactNode }) {
         </SheetContent>
       </Sheet>
       <main className="min-w-0 flex-1">
-        <div className="sticky top-0 z-30 flex min-h-11 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-3 text-xs text-muted-foreground backdrop-blur md:static md:border-b-0 md:bg-transparent md:px-8">
-          <span className="flex min-w-0 items-center gap-2">
+        <div
+          data-testid="app-header-bar"
+          className="sticky top-0 z-30 flex min-h-11 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-border/60 bg-background/95 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur md:static md:flex-nowrap md:border-b-0 md:bg-transparent md:px-8"
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-2">
             <button type="button" onClick={() => setMobileNav(true)} aria-label="打开导航" data-testid="mobile-nav-btn" className="relative inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-foreground md:hidden">
               <Menu className="size-4" />
               {counts.total > 0 && <span className="absolute -right-1 -top-1 flex size-4 items-center justify-center rounded-full bg-attention text-[10px] font-medium text-primary-foreground">{counts.total}</span>}
             </button>
-            <span role="status" className="truncate">{ready ? saveStatus : "正在检查登录…"}{demoMode && <span className="ml-2 rounded-full bg-attention-soft px-2 py-0.5 text-attention-foreground">演示模式 · 已隐藏真实姓名</span>}</span>
+            <span role="status" data-testid="save-status" className="min-w-0 flex-1 truncate">
+              {ready ? saveStatus : "正在检查登录…"}
+              {demoMode && (
+                <span title="演示模式 · 已隐藏真实姓名" className="ml-2 rounded-full bg-attention-soft px-2 py-0.5 text-attention-foreground">
+                  演示模式<span className={pillLabelClass}> · 已隐藏真实姓名</span>
+                </span>
+              )}
+            </span>
           </span>
-          <span className="flex shrink-0 items-center gap-3">
+          <span className="flex shrink-0 items-center gap-1.5 sm:gap-3">
+            {userId && (
+              <Link
+                to="/settings"
+                data-testid="primary-engine-pill"
+                aria-label={engineTooltip}
+                title={engineTooltip}
+                className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 text-[11px] font-medium transition-colors ${compactDensity ? "px-2" : "px-2 min-[480px]:px-2.5"} ${
+                  isPrimaryDeviceEngine(kb.bridge.primaryEngine)
+                    ? "border-primary/35 bg-primary-soft text-primary hover:bg-primary/15"
+                    : "border-border bg-card text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {isPrimaryDeviceEngine(kb.bridge.primaryEngine) ? (
+                  <Cpu className="size-3 shrink-0" />
+                ) : (
+                  <Sparkles className="size-3 shrink-0" />
+                )}
+                <span className={`${pillLabelClass} max-w-36 truncate sm:max-w-44`}>{primaryEngineBadgeLabel(kb.bridge.primaryEngine)}</span>
+                {isStrictAntigravityLock(kb.bridge.primaryEngine) && <Lock className="size-2.5 shrink-0" aria-label="已锁定防回退" />}
+              </Link>
+            )}
             {cloudSync.phase !== "hidden" && (
               cloudSync.phase === "paused" ? (
                 <Link
                   to="/settings"
                   data-testid="cloud-sync-pill"
+                  aria-label="自动双向同步已暂停，点击前往设置开启"
                   title="自动双向同步已暂停，点击前往设置开启"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                  className={`inline-flex items-center gap-1.5 rounded-full border border-border bg-card py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground ${compactDensity ? "px-2" : "px-2 min-[480px]:px-2.5"}`}
                 >
-                  <Cloud className="size-3" />
-                  <span>自动同步已暂停</span>
+                  <Cloud className="size-3 shrink-0" />
+                  <span className={pillLabelClass}>自动同步已暂停</span>
                 </Link>
               ) : (
                 <button
@@ -200,39 +273,26 @@ export function AppShell({ children }: { children: ReactNode }) {
                   data-testid="cloud-sync-pill"
                   disabled={cloudSync.phase === "syncing"}
                   onClick={() => void cloudSync.syncNow()}
-                  title={
-                    cloudSync.lastError
-                      ? `${cloudSync.lastError}（点击重试）`
-                      : cloudSync.status?.lastSyncAt
-                        ? `上次对齐：${new Date(cloudSync.status.lastSyncAt).toLocaleString("zh-CN", { hour12: false })}（点击立即双向对齐）`
-                        : "点击立即与云端双向对齐"
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
+                  aria-label={`${syncLabel}：${syncTooltip}`}
+                  title={syncTooltip}
+                  className={`inline-flex items-center gap-1.5 rounded-full border py-0.5 text-[11px] transition-colors ${compactDensity ? "px-2" : "px-2 min-[480px]:px-2.5"} ${
                     cloudSync.phase === "offline" || cloudSync.phase === "error"
                       ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
                       : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
                   }`}
                 >
                   {cloudSync.phase === "syncing" ? (
-                    <RefreshCw className="size-3 animate-spin" />
+                    <RefreshCw className="size-3 shrink-0 animate-spin" />
                   ) : cloudSync.phase === "offline" || cloudSync.phase === "error" ? (
-                    <CloudOff className="size-3" />
+                    <CloudOff className="size-3 shrink-0" />
                   ) : (
-                    <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                    <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
                   )}
-                  <span>
-                    {cloudSync.phase === "syncing"
-                      ? "同步中…"
-                      : cloudSync.phase === "offline"
-                        ? "离线待同步"
-                        : cloudSync.phase === "error"
-                          ? "同步待重试"
-                          : "云端已对齐"}
-                  </span>
+                  <span className={pillLabelClass}>{syncLabel}</span>
                 </button>
               )
             )}
-            {!userId && (mode === "wechat"
+            {!userId && (caps.isWechat
               ? <button type="button" onClick={() => askLogin("登录后保存你的任务、SOP 和成果")} className="font-medium text-primary hover:underline">登录并保存</button>
               : <Link to="/auth" className="font-medium text-primary">登录并保存</Link>)}
           </span>
@@ -248,7 +308,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         {children}
       </main>
       {/* 右侧统一 AI 对话栏插槽（宽屏贴顶到底、无对话栏时宽度为 0；全屏最多三列）。 */}
-      <div id="chat-side-slot" className="sticky top-0 hidden h-screen shrink-0 xl:flex" />
+      <div ref={chatSlotRef} id="chat-side-slot" className="sticky top-0 hidden h-screen shrink-0 xl:flex" />
     </div>
   );
 }

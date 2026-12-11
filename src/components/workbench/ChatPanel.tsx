@@ -9,17 +9,21 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { SYSTEM_SOP_DEFS, type SystemSopKey } from '@/lib/system-default-sops';
-import { useQueryClient } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
 import { ArrowUp, Check, ChevronDown, History, Loader2, MessageSquarePlus, PenLine, Play, Sparkles, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { useBridgeState } from './DeviceBridgeCard';
+import { ChatRuntimePicker } from './ChatRuntimePicker';
 import { SupplementComposer } from './SupplementComposer';
-import { cancelBridgeJobFn } from '@/lib/bridge.functions';
-import { activeJobForChat, isPrimaryDeviceEngine } from '@/lib/device-bridge';
+import {
+  useChatTransport,
+  type ChatLiveState,
+  type ChatRuntimeOverride,
+  type ChatSendPayload,
+} from '@/hooks/use-chat-transport';
+import { isPrimaryDeviceEngine, type PublicBridgeDevice } from '@/lib/device-bridge';
 import type { ImageRef } from '@/lib/workbench-engine';
 import { changePlaybook } from '@/lib/workbench.functions';
 import { LEGACY_SESSION_ID, NEW_SESSION_ID, messagesForSession, sessionsForScope } from '@/lib/chat-sessions';
@@ -113,8 +117,16 @@ export function ChatBubbleTrigger({
 
 export interface PanelMessage { id: string; role: 'user' | 'ai'; text: string; extra?: ReactNode }
 export interface StackCard { key: string; label: string; summary: string; content: ReactNode; tone?: 'attention' | undefined; testId?: string | undefined; buttonTestId?: string | undefined }
-export interface PanelSession { id: string; title: string; at: string; count: number }
-export interface Sending { text: string; materialIds: string[]; images: ImageRef[] }
+export interface PanelSession {
+  id: string;
+  title: string;
+  at: string;
+  count: number;
+  isExecutionSession?: boolean | undefined;
+  conversationId?: string | undefined;
+  status?: 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | undefined;
+}
+export type Sending = ChatSendPayload;
 
 const StackOpen = createContext<{ open: string | null; setOpen: (k: string | null) => void }>({ open: null, setOpen: () => undefined });
 export function useStackOpen() { return useContext(StackOpen); }
@@ -144,21 +156,13 @@ export function SystemSopBanner({ surface }: { surface: SystemSopKey }) {
 }
 
 export function ChatPanel({
-  title, hint, label, placeholder, testId, onClose, headerExtra, topBanner, empty, messages, live, chips = [], onChip,
+  title, hint, label, placeholder, testId, onClose, headerExtra, topBanner, topContent, customStream, streamCount, empty, messages, live, chips = [], onChip,
   stack = [], openCard, onOpenCard, bubble, draft, onDraft, onSend, onStop, canAttach = true, attachBlocked, disabled = false, sessions, footer,
+  queuedMessages, onEnqueue, onRemoveQueued, runtimeOverride, onRuntimeChange, runtimeDevices, showRuntimePicker = true,
 }: {
-  title: string; hint: string; label: string; placeholder: string; testId: string; onClose?: (() => void) | undefined; headerExtra?: ReactNode; topBanner?: ReactNode;
+  title: string; hint: string; label: string; placeholder: string; testId: string; onClose?: (() => void) | undefined; headerExtra?: ReactNode; topBanner?: ReactNode; topContent?: ReactNode; customStream?: ReactNode; streamCount?: number | undefined;
   empty: string; messages: PanelMessage[];
-  live: {
-    pending?: string;
-    partial?: string;
-    status?: string;
-    takeover?: {
-      conversationId?: string | undefined;
-      onCancel: () => void;
-      onFallbackBuiltin: () => void;
-    } | undefined;
-  } | null;
+  live: ChatLiveState | null;
   chips?: readonly string[]; onChip?: ((c: string) => void) | undefined;
   stack?: StackCard[]; openCard?: string | null | undefined; onOpenCard?: ((k: string | null) => void) | undefined;
   // bubble：轮到人工处理时，贴在输入框与吸附层上方、与对话框同宽的气泡页。
@@ -168,24 +172,43 @@ export function ChatPanel({
   canAttach?: boolean; attachBlocked?: string | undefined; disabled?: boolean;
   sessions?: { current: string | null; list: PanelSession[]; onNew: () => void; onPick: (id: string | null) => void } | undefined;
   footer?: ReactNode;
+  queuedMessages?: Sending[] | undefined;
+  onEnqueue?: ((s: Sending) => void) | undefined;
+  onRemoveQueued?: ((index: number) => void) | undefined;
+  runtimeOverride?: ChatRuntimeOverride | null | undefined;
+  onRuntimeChange?: ((next: ChatRuntimeOverride) => void) | undefined;
+  runtimeDevices?: readonly PublicBridgeDevice[] | undefined;
+  showRuntimePicker?: boolean | undefined;
 }) {
   const wb = useWorkbench();
   const busy = !!live;
-  const [queue, setQueue] = useState<Sending[]>([]);
+  const [localQueue, setLocalQueue] = useState<Sending[]>([]);
+  const queue = queuedMessages ?? localQueue;
+  const [ownRuntime, setOwnRuntime] = useState<ChatRuntimeOverride | null>(null);
+  const selectedRuntime = runtimeOverride !== undefined ? runtimeOverride : ownRuntime;
+  const handleSelectRuntime = (next: ChatRuntimeOverride) => {
+    if (onRuntimeChange) onRuntimeChange(next);
+    else setOwnRuntime(next);
+  };
   const [own, setOwn] = useState<string | null>(null);
   const opened = openCard !== undefined ? openCard : own;
   const setOpened = (k: string | null) => { if (onOpenCard) onOpenCard(k); else setOwn(k); };
   const end = useRef<HTMLDivElement>(null);
   const [history, setHistory] = useState(false);
 
-  useEffect(() => { end.current?.scrollIntoView({ block: 'nearest' }); }, [messages.length, live?.partial, busy]);
+  useEffect(() => { end.current?.scrollIntoView?.({ block: 'nearest' }); }, [messages.length, streamCount, live?.partial, busy]);
 
   // 排着队的话：AI 一空下来就发下一句。
   const sendRef = useRef(onSend); sendRef.current = onSend;
+  const removeQueuedRef = useRef(onRemoveQueued); removeQueuedRef.current = onRemoveQueued;
   useEffect(() => {
     if (busy || !queue.length) return;
-    const [next, ...rest] = queue;
-    setQueue(rest);
+    const next = queue[0];
+    if (removeQueuedRef.current) {
+      removeQueuedRef.current(0);
+    } else {
+      setLocalQueue((q) => q.slice(1));
+    }
     if (next) sendRef.current(next);
   }, [busy, queue]);
 
@@ -195,14 +218,25 @@ export function ChatPanel({
 
   const submit = () => {
     if (disabled || (!text && !hasAttach) || blocked) return;
-    const payload: Sending = { text, materialIds: draft.materialIds, images: draft.images };
+    const payload: Sending = {
+      text,
+      materialIds: draft.materialIds,
+      images: draft.images,
+      ...(selectedRuntime ? { runtime: selectedRuntime } : {}),
+    };
     if (busy) {
-      setQueue((q) => [...q, payload].slice(0, 5));
+      if (onEnqueue) onEnqueue(payload);
+      else setLocalQueue((q) => [...q, payload].slice(0, 5));
       onDraft({ text: '', materialIds: [], images: [] });
       setOpened('__queue');
       return;
     }
     onSend(payload);
+  };
+
+  const handleRemoveQueue = (index: number) => {
+    if (onRemoveQueued) onRemoveQueued(index);
+    else setLocalQueue((x) => x.filter((_, j) => j !== index));
   };
 
   const interruptWithFirst = () => {
@@ -225,7 +259,7 @@ export function ChatPanel({
               {i === 0 && onStop && (
                 <button type="button" onClick={interruptWithFirst} data-testid="chat-interrupt-btn" className="shrink-0 font-medium text-primary underline-offset-4 hover:underline">打断，先发这条</button>
               )}
-              <button type="button" aria-label={`撤回第 ${i + 1} 条预发消息`} onClick={() => setQueue((x) => x.filter((_, j) => j !== i))} className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive"><X className="size-3.5" /></button>
+              <button type="button" aria-label={`撤回第 ${i + 1} 条预发消息`} onClick={() => handleRemoveQueue(i)} className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive"><X className="size-3.5" /></button>
             </li>
           ))}
         </ul>
@@ -246,7 +280,7 @@ export function ChatPanel({
           </div>
           {sessions && (
             <>
-              <button type="button" aria-label="新对话" title="新开一段对话（以前的还在，点旁边的记录图标能翻出来）" disabled={busy} onClick={sessions.onNew} data-testid="chat-new-session" className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"><MessageSquarePlus className="size-4" /></button>
+              <button type="button" aria-label="新对话" title="新开一段对话（以前的还在，点旁边的记录图标能翻出来）" disabled={busy} onClick={() => { setHistory(false); sessions.onNew(); }} data-testid="chat-new-session" className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"><MessageSquarePlus className="size-4" /></button>
               <Popover open={history} onOpenChange={setHistory}>
                 <PopoverTrigger asChild>
                   <button type="button" aria-label="以前的对话" title="以前的对话记录" data-testid="chat-history-btn" className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"><History className="size-4" /></button>
@@ -257,12 +291,53 @@ export function ChatPanel({
                     {sessions.list.map((s) => (
                       <li key={s.id}>
                         <button type="button" disabled={busy} onClick={() => { sessions.onPick(s.id); setHistory(false); }} className={`flex w-full flex-col rounded-md px-3 py-2 text-left hover:bg-muted ${s.id === sessions.current ? 'bg-muted' : ''}`}>
-                          <span className="truncate text-sm">{wb.mask(s.title)}</span>
-                          <span className="text-[11px] text-muted-foreground">{new Date(s.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · {s.count} 句{s.id === sessions.current ? ' · 当前会话' : ''}</span>
+                          <span className="flex w-full items-center gap-1.5">
+                            {s.isExecutionSession && (
+                              <span
+                                aria-hidden
+                                data-testid="chat-session-exec-dot"
+                                className={`size-2 shrink-0 rounded-full ${
+                                  s.status === 'running'
+                                    ? 'animate-pulse bg-emerald-500'
+                                    : s.status === 'queued'
+                                      ? 'animate-pulse bg-amber-500'
+                                      : s.status === 'failed'
+                                        ? 'bg-destructive'
+                                        : 'bg-emerald-600'
+                                }`}
+                              />
+                            )}
+                            <span className="min-w-0 flex-1 truncate text-sm">{wb.mask(s.title)}</span>
+                            {s.isExecutionSession && (
+                              <span
+                                data-testid="chat-session-exec-badge"
+                                className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
+                              >
+                                主执行
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {new Date(s.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                            {s.isExecutionSession && s.count === 0 ? ' · 执行流' : ` · ${s.count} 句`}
+                            {s.id === sessions.current ? ' · 当前会话' : ''}
+                          </span>
                         </button>
                       </li>
                     ))}
                   </ul>
+                  <div className="mt-1 border-t border-border/60 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid="chat-sessions-new-clean"
+                      onClick={() => { sessions.onNew(); setHistory(false); }}
+                      className="flex w-full items-center gap-1.5 rounded-md px-3 py-1.5 text-left text-xs font-medium text-primary hover:bg-muted disabled:opacity-50"
+                    >
+                      <MessageSquarePlus className="size-3.5 shrink-0" />
+                      <span>＋ 新开干净会话</span>
+                    </button>
+                  </div>
                 </PopoverContent>
               </Popover>
             </>
@@ -273,15 +348,25 @@ export function ChatPanel({
         {topBanner}
 
         <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 text-sm" aria-live="polite" aria-label="对话记录">
-          {!messages.length && !busy && <p className="text-xs leading-relaxed text-muted-foreground">{empty}</p>}
-          {messages.map((m) => (
-            <div key={m.id} className={m.role === 'user' ? 'ml-6 flex justify-end' : 'mr-4'}>
-              <div className={`inline-block max-w-full rounded-2xl px-3 py-2 leading-relaxed ${m.role === 'user' ? 'rounded-br-md bg-primary text-primary-foreground' : 'rounded-bl-md bg-muted'}`}>
-                <p className="whitespace-pre-wrap break-words">{wb.mask(m.text)}</p>
-                {m.extra}
-              </div>
-            </div>
-          ))}
+          {customStream !== undefined ? (
+            <>
+              {customStream}
+              {!streamCount && !busy && <p className="text-xs leading-relaxed text-muted-foreground">{empty}</p>}
+            </>
+          ) : (
+            <>
+              {topContent}
+              {!messages.length && !busy && !topContent && <p className="text-xs leading-relaxed text-muted-foreground">{empty}</p>}
+              {messages.map((m) => (
+                <div key={m.id} className={m.role === 'user' ? 'ml-6 flex justify-end' : 'mr-4'}>
+                  <div className={`inline-block max-w-full rounded-2xl px-3 py-2 leading-relaxed ${m.role === 'user' ? 'rounded-br-md bg-primary text-primary-foreground' : 'rounded-bl-md bg-muted'}`}>
+                    <p className="whitespace-pre-wrap break-words">{wb.mask(m.text)}</p>
+                    {m.extra}
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
           {live && (
             <>
               {live.pending && <div className="ml-6 flex justify-end"><p className="inline-block max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-primary px-3 py-2 leading-relaxed text-primary-foreground">{wb.mask(live.pending)}</p></div>}
@@ -301,14 +386,6 @@ export function ChatPanel({
                       className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
                     >
                       中止
-                    </button>
-                    <button
-                      type="button"
-                      onClick={live.takeover.onFallbackBuiltin}
-                      data-testid="chat-takeover-fallback"
-                      className="font-medium text-primary underline-offset-4 hover:underline"
-                    >
-                      等不及，改用内置 DeepSeek
                     </button>
                   </div>
                 )}
@@ -331,7 +408,7 @@ export function ChatPanel({
           )}
           {/* 贴在输入框上沿的一层吸附卡：一次只展开一张，向上展开 */}
           {cards.length > 0 && (
-            <div className="mx-1.5 overflow-hidden rounded-t-xl border border-b-0 border-border bg-background" data-testid="chat-stack">
+            <div className="mb-1.5 overflow-hidden rounded-xl border border-border bg-background" data-testid="chat-stack">
               {cards.map((c, i) => {
                 const on = shown === c.key;
                 return (
@@ -361,6 +438,17 @@ export function ChatPanel({
               disabled={disabled}
               attach={canAttach}
               onSubmit={submit}
+              toolbarLeft={
+                showRuntimePicker ? (
+                  <ChatRuntimePicker
+                    value={selectedRuntime}
+                    onSelectRuntime={handleSelectRuntime}
+                    devices={runtimeDevices}
+                    primaryEngine={wb.kb?.bridge?.primaryEngine ?? wb.primaryEngine}
+                    disabled={disabled}
+                  />
+                ) : undefined
+              }
               actions={
                 <>
                   {busy && onStop && (
@@ -454,19 +542,10 @@ export function SopProposalCard({ onCreated }: { onCreated?: (title: string) => 
 // 知识库 / 任务清单 / 业务 SOP 共用的会话与跨板块流转钩子：管理当前会话、历史会话列表、接住从任务页流转过来的专门会话。
 export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => void) {
   const wb = useWorkbench();
-  const qc = useQueryClient();
-  const cancelJob = useServerFn(cancelBridgeJobFn);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState('');
   const [draft, setDraftState] = useState<Sending>({ text: '', materialIds: [], images: [] });
   const setDraft = (patch: Partial<Sending>) => setDraftState((d) => ({ ...d, ...patch }));
-  const lastSentRef = useRef<{ payload: Sending; focus?: { taskId?: string | null; playbookId?: string | null } } | null>(null);
-  const mountedAtRef = useRef(Date.now());
-  const trackedJobIdsRef = useRef<Set<string>>(new Set());
-  const hydratedJobIdsRef = useRef<Set<string>>(new Set());
-
-  const bridgeQ = useBridgeState(isPrimaryDeviceEngine(wb.primaryEngine));
-  const bridgeJobs = bridgeQ.data?.jobs ?? [];
 
   // 接住从别的板块流转过来的任务：自动新开一段专门会话并预填上下文。
   useEffect(() => {
@@ -485,46 +564,78 @@ export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => v
   const realSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
   const messages: PanelMessage[] = rawMsgs.map((m) => ({ id: m.id, role: m.role === 'user' ? 'user' : 'ai', text: m.content }));
   const last = rawMsgs[rawMsgs.length - 1];
-  const activeJob = resolvedId === NEW_SESSION_ID ? null : activeJobForChat(bridgeJobs, surface, realSessionId);
-  if (activeJob) trackedJobIdsRef.current.add(activeJob.id);
 
-  useEffect(() => {
-    let anyDone = false;
-    for (const j of bridgeJobs) {
-      if (j.kind !== 'chat_turn' || j.chatScope !== surface || hydratedJobIdsRef.current.has(j.id)) continue;
-      const isRecent = trackedJobIdsRef.current.has(j.id) || (!!j.finishedAt && Date.parse(j.finishedAt) >= mountedAtRef.current - 5_000);
-      if (!isRecent) continue;
-      if (j.status === 'done') {
-        hydratedJobIdsRef.current.add(j.id);
-        anyDone = true;
-        if (j.replyPayload) {
-          if (j.replyPayload.layout?.length) wb.setLayoutProposal(j.replyPayload.layout);
-          if (j.replyPayload.taskPlan && (j.replyPayload.taskPlan.create.length || j.replyPayload.taskPlan.remove.length)) {
-            wb.setTaskPlan(j.replyPayload.taskPlan);
-          }
-          if (j.replyPayload.sop) wb.setSopProposal(j.replyPayload.sop as SopProposal);
+  const transport = useChatTransport({
+    scope: surface,
+    userId: wb.userId,
+    sessionId: realSessionId,
+    ignoreActiveBridge: resolvedId === NEW_SESSION_ID,
+    primaryTakeover: isPrimaryDeviceEngine(wb.primaryEngine),
+    externalSse: {
+      busy: wb.assistant.busy,
+      pending: wb.assistant.pending,
+      partial: wb.assistant.partial,
+      status: wb.assistant.status,
+      onStop: wb.stopAsk,
+    },
+    onBridgeComplete: (j) => {
+      if (j.replyPayload) {
+        if (j.replyPayload.layout?.length) wb.setLayoutProposal(j.replyPayload.layout);
+        if (j.replyPayload.taskPlan && (j.replyPayload.taskPlan.create.length || j.replyPayload.taskPlan.remove.length)) {
+          wb.setTaskPlan(j.replyPayload.taskPlan);
         }
-      } else if (j.status === 'failed') {
-        hydratedJobIdsRef.current.add(j.id);
-        toast.error(j.error || 'Antigravity 对话失败，可改用内置 DeepSeek');
+        if (j.replyPayload.sop) wb.setSopProposal(j.replyPayload.sop as SopProposal);
       }
-    }
-    if (anyDone) void wb.refresh();
-  }, [bridgeJobs, surface, wb.refresh, wb.setLayoutProposal, wb.setSopProposal, wb.setTaskPlan]);
-
-  const busy = wb.assistant.busy || !!activeJob;
+      void wb.refresh();
+    },
+    onBridgeError: (j) => {
+      toast.error(j.error || 'Antigravity 对话失败，可在输入框左下角切换运行环境重试');
+    },
+  });
 
   const send = async (payload: Sending, focus?: { taskId?: string | null; playbookId?: string | null }) => {
     const targetSessionId = realSessionId;
     const titleForNew = sessionTitle || undefined;
-    lastSentRef.current = focus ? { payload, focus } : { payload };
     setDraftState({ text: '', materialIds: [], images: [] });
+    const rt = payload.runtime;
+    if (rt?.mode === 'device') {
+      transport.setSsePending(payload.text);
+      transport.setSseStatus('正在转交 Antigravity…');
+      try {
+        const res = await transport.takeover.dispatchChat({
+          surface,
+          scope: surface,
+          message: payload.text,
+          taskId: focus?.taskId ?? null,
+          playbookId: focus?.playbookId ?? null,
+          ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+          ...(titleForNew && !targetSessionId ? { sessionTitle: titleForNew } : {}),
+          ...(payload.materialIds.length ? { materialIds: payload.materialIds } : {}),
+          ...(payload.images.length ? { images: payload.images } : {}),
+          ...(rt.deviceId ? { deviceId: rt.deviceId } : {}),
+          ...(rt.agentId ? { agentId: rt.agentId } : {}),
+          ...(rt.model ? { model: rt.model } : {}),
+        });
+        wb.syncChatSessions(res.chatSessions);
+        setSessionId(res.sessionId);
+        setSessionTitle('');
+        await wb.refresh();
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : '转交 Antigravity 失败');
+        setDraftState({ text: payload.text, materialIds: payload.materialIds, images: payload.images });
+      } finally {
+        transport.setSseStatus('');
+        transport.setSsePending('');
+      }
+      return;
+    }
     const nextId = await wb.ask(surface, payload.text, {
       ...focus,
       ...(targetSessionId ? { sessionId: targetSessionId } : {}),
       ...(titleForNew && !targetSessionId ? { sessionTitle: titleForNew } : {}),
       materialIds: payload.materialIds,
       images: payload.images,
+      ...(rt?.mode === 'builtin' ? { forceBuiltin: true } : {}),
     });
     if (nextId) {
       setSessionId(nextId);
@@ -532,53 +643,14 @@ export function useBoardChat(surface: Exclude<Surface, 'home'>, onOpen?: () => v
     }
   };
 
-  const cancelActiveJob = async () => {
-    if (!activeJob) return;
-    try {
-      await cancelJob({ data: { jobId: activeJob.id } });
-      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '没有中止成功');
-    }
-  };
-
-  const fallbackToBuiltin = async () => {
-    if (!activeJob) return;
-    try {
-      await cancelJob({ data: { jobId: activeJob.id } });
-      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
-    } catch {
-      // ignore cancel error so user can still fall back immediately
-    }
-    const lastSent = lastSentRef.current;
-    const fallbackSession = activeJob.chatSessionId || realSessionId;
-    await wb.ask(surface, lastSent?.payload.text || activeJob.prompt, {
-      ...(lastSent?.focus ?? {}),
-      ...(fallbackSession ? { sessionId: fallbackSession } : {}),
-      materialIds: lastSent?.payload.materialIds ?? [],
-      images: lastSent?.payload.images ?? [],
-      forceBuiltin: true,
-    });
-  };
-
-  const live = wb.assistant.busy
-    ? { pending: wb.assistant.pending, partial: wb.assistant.partial, status: wb.assistant.status }
-    : activeJob
-      ? {
-          status: activeJob.progress || activeJob.queueReason || (activeJob.status === 'queued' ? '正在排队等 Antigravity 接单…' : 'Antigravity 正在思考并准备回复…'),
-          takeover: {
-            ...(activeJob.conversationId ? { conversationId: activeJob.conversationId } : {}),
-            onCancel: () => void cancelActiveJob(),
-            onFallbackBuiltin: () => void fallbackToBuiltin(),
-          },
-        }
-      : null;
-
   return {
-    draft, setDraft, messages, last, busy,
-    live,
+    draft, setDraft, messages, last, busy: transport.busy,
+    live: transport.live,
+    queuedMessages: transport.queuedMessages,
+    enqueueMessage: transport.enqueueMessage,
+    removeQueuedMessage: transport.removeQueuedMessage,
     send,
-    stop: () => { if (activeJob) void cancelActiveJob(); else wb.stopAsk(); },
+    stop: transport.stop,
     sessions: {
       current: resolvedId,
       list: sessionList,

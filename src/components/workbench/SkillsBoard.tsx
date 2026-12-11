@@ -1,24 +1,28 @@
 // Skill 板块：账号里保存的 Skill（粘贴或上传说明，各种登录方式都能用）+ 本机版接入的电脑文件夹。Skill 只当作规范资料读，不运行脚本。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import { FileUp, LayoutGrid, Loader2, Pencil, Plus, ScrollText, Search, SlidersHorizontal, Table2, Trash2, X } from "lucide-react";
+import { AlertTriangle, FileUp, LayoutGrid, Loader2, Pencil, Plus, ScrollText, Search, SlidersHorizontal, Sparkles, Table2, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { CascadeGroupBar, FilterSelect, GroupSectionHeader, SaveViewButton, SortControl } from "@/components/workbench/BoardToolbar";
+import { useBoardView } from "@/hooks/use-board-view";
 import { useAuth } from "@/lib/auth-context";
 import {
-  BOARD_MODE_LABEL, DEFAULT_SKILL_VIEW_RULE, NO_SKILL_FILTER, SKILL_GROUP_DIMS, SKILL_GROUP_LABEL, SKILL_SORT_KEYS, SKILL_SORT_LABEL,
-  countSkillFilters, filterSkills, flattenBoardGroups, getSkillViewRule, groupSkillsNested, setSkillViewRule, sortSkills,
-  type BoardMode, type SingleSkillViewRule, type SkillFilter, type SkillGroupDim, type SkillRowMeta, type SkillSizeFilter, type SkillSortKey,
+  BOARD_MODE_LABEL, NO_SKILL_FILTER, SKILL_GROUP_DIMS, SKILL_GROUP_LABEL, SKILL_SORT_KEYS, SKILL_SORT_LABEL,
+  filterSkills, flattenBoardGroups, groupSkillsNested, skillBoardViewPref, sortSkills,
+  type SkillRowMeta, type SkillSizeFilter,
 } from "@/lib/board-filters";
+import { analyzeSkillStructure, REFERENCE_PATH_NOTICE, SKILL_GOAL_LOOP_TEMPLATE, type RigidSkillIssue } from "@/lib/goal-loop-contract";
 import { SKILL_MAX_CHARS, skillRefKey, skillRefSchema, type SkillRef } from "@/lib/skills";
 import { deleteSkillFn, getSavedSkillFn, getSavedSkillsFn, saveSkillFn, type SavedSkill } from "@/lib/skills.functions";
-import { useWorkbench } from "@/lib/workbench-store";
+import { useMethodologyStore, useSessionStore, useTuningStore, useUiPanelStore } from "@/lib/workbench-store";
 import { ConfirmDelete } from "./ConfirmDelete";
 import { LocalSkillsCard } from "./LocalSkillsCard";
+import { notifySkillPeers } from "./StepSkillsField";
+import { useWorkbenchAudit } from "./WorkbenchAuditCard";
 
 export function useSavedSkills() {
   const { user } = useAuth();
@@ -28,98 +32,100 @@ export function useSavedSkills() {
 
 // 每个 Skill 被哪些 SOP 的哪一步引用（只看各 SOP 当前这一版）。
 export function useSkillUsage(): { byStep: Map<string, string[]>; bySop: Map<string, string[]> } {
-  const wb = useWorkbench();
-  const byStep = new Map<string, string[]>();
-  const bySop = new Map<string, string[]>();
-  for (const p of wb.playbooks) {
-    const v = wb.versions.find((x) => x.playbook_id === p.id && x.version === p.current_version);
-    const steps: unknown[] = Array.isArray(v?.steps) ? v.steps : [];
-    steps.forEach((raw, i) => {
-      if (typeof raw !== "object" || raw === null) return;
-      const obj = raw as { skill?: unknown; skills?: unknown };
-      const refs: SkillRef[] = [];
-      if (Array.isArray(obj.skills)) {
-        for (const item of obj.skills) {
-          const parsed = skillRefSchema.safeParse(item);
-          if (parsed.success) refs.push(parsed.data);
+  const { playbooks, versions } = useMethodologyStore();
+  return useMemo(() => {
+    const byStep = new Map<string, string[]>();
+    const bySop = new Map<string, string[]>();
+    for (const p of playbooks) {
+      const v = versions.find((x) => x.playbook_id === p.id && x.version === p.current_version);
+      const steps: unknown[] = Array.isArray(v?.steps) ? v.steps : [];
+      steps.forEach((raw, i) => {
+        if (typeof raw !== "object" || raw === null) return;
+        const obj = raw as { skill?: unknown; skills?: unknown };
+        const refs: SkillRef[] = [];
+        if (Array.isArray(obj.skills)) {
+          for (const item of obj.skills) {
+            const parsed = skillRefSchema.safeParse(item);
+            if (parsed.success) refs.push(parsed.data);
+          }
         }
-      }
-      const single = skillRefSchema.safeParse(obj.skill ?? null);
-      if (single.success) refs.push(single.data);
-      const seen = new Set<string>();
-      for (const r of refs) {
-        const key = skillRefKey(r);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        byStep.set(key, [...(byStep.get(key) ?? []), `${p.title} · 第 ${i + 1} 步`]);
-        const prevSops = bySop.get(key) ?? [];
-        if (!prevSops.includes(p.title)) bySop.set(key, [...prevSops, p.title]);
-      }
-    });
-  }
-  return { byStep, bySop };
+        const single = skillRefSchema.safeParse(obj.skill ?? null);
+        if (single.success) refs.push(single.data);
+        const seen = new Set<string>();
+        for (const r of refs) {
+          const key = skillRefKey(r);
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          byStep.set(key, [...(byStep.get(key) ?? []), `${p.title} · 第 ${i + 1} 步`]);
+          const prevSops = bySop.get(key) ?? [];
+          if (!prevSops.includes(p.title)) bySop.set(key, [...prevSops, p.title]);
+        }
+      });
+    }
+    return { byStep, bySop };
+  }, [playbooks, versions]);
 }
 
 const EMPTY = { id: "", name: "", content: "" };
 
-function normalizeSkillFilter(f: SkillFilter): SkillFilter {
-  const out: SkillFilter = {};
-  if (f.q?.trim()) out.q = f.q.trim();
-  if (f.usage && f.usage !== "all") out.usage = f.usage;
-  if (f.sop) out.sop = f.sop;
-  if (f.size && f.size !== "all") out.size = f.size;
-  if (f.onlyTunable) out.onlyTunable = true;
-  return out;
-}
-
 export function SkillsBoard() {
   const { mode } = useAuth();
-  const wb = useWorkbench();
+  const { mask } = useSessionStore();
+  const { memories } = useTuningStore();
+  const { viewPrefs, saveViewPref } = useUiPanelStore();
   const qc = useQueryClient();
   const { data: saved, isLoading } = useSavedSkills();
+  const { data: audit } = useWorkbenchAudit();
   const { byStep: usage, bySop: sopUsage } = useSkillUsage();
+  const rigidSkillById = useMemo(() => {
+    const map = new Map<string, RigidSkillIssue>();
+    for (const item of audit?.skill?.rigidPipelineSkills ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [audit?.skill?.rigidPipelineSkills]);
   const save = useServerFn(saveSkillFn);
   const remove = useServerFn(deleteSkillFn);
   const read = useServerFn(getSavedSkillFn);
   const fileRef = useRef<HTMLInputElement>(null);
   const [form, setForm] = useState<typeof EMPTY | null>(null);
+  const [confirmTemplateReplace, setConfirmTemplateReplace] = useState(false);
   const [opening, setOpening] = useState("");
-  const savedPref = wb.kb.viewPrefs?.skills;
-  const [view, setView] = useState<BoardMode>("gallery");
-  const savedRule = getSkillViewRule(savedPref, view);
-  const [groupDims, setGroupDims] = useState<SkillGroupDim[]>(() => savedRule?.by ?? []);
-  const [groupDesc, setGroupDesc] = useState<SkillGroupDim[]>(() => savedRule?.desc ?? []);
-  const [sortKey, setSortKey] = useState<SkillSortKey>(() => savedRule?.sortKey ?? "smart");
-  const [sortDesc, setSortDesc] = useState(() => savedRule?.sortDesc ?? false);
-  const [filter, setFilter] = useState<SkillFilter>(() => savedRule?.filter ?? {});
-  const [showFilters, setShowFilters] = useState(() => countSkillFilters(savedRule?.filter ?? {}) > 0);
-  const [savingPref, setSavingPref] = useState(false);
-  const hydratedViewsRef = useRef<Set<BoardMode>>(new Set(savedPref ? [view] : []));
-  const applySkillRule = (rule: SingleSkillViewRule | null) => {
-    const r = rule ?? DEFAULT_SKILL_VIEW_RULE;
-    setGroupDims(r.by);
-    setGroupDesc(r.desc);
-    setSortKey(r.sortKey);
-    setSortDesc(r.sortDesc);
-    setFilter(r.filter ?? {});
-    setShowFilters(countSkillFilters(r.filter ?? {}) > 0);
-  };
-  useEffect(() => {
-    if (savedPref === undefined || hydratedViewsRef.current.has(view)) return;
-    hydratedViewsRef.current.add(view);
-    if (savedRule) applySkillRule(savedRule);
-  }, [savedPref, savedRule, view]);
-  const switchView = (nextView: BoardMode) => {
-    setView(nextView);
-    if (savedPref !== undefined) hydratedViewsRef.current.add(nextView);
-    applySkillRule(getSkillViewRule(savedPref, nextView));
-  };
+  const bv = useBoardView(skillBoardViewPref, {
+    savedPref: viewPrefs?.skills,
+    onSavePref: (nextPref) => saveViewPref("skills", nextPref),
+    onSaved: (m) => toast.success(`已保存 Skill「${BOARD_MODE_LABEL[m]}」规则（不影响其他视图）`),
+    onReset: (m) => toast.success(`已清除 Skill「${BOARD_MODE_LABEL[m]}」的保存规则`),
+  });
+  const {
+    mode: view,
+    switchMode: switchView,
+    groupDims,
+    setGroupDims,
+    groupDesc,
+    setGroupDesc,
+    sortKey,
+    setSortKey,
+    sortDesc,
+    setSortDesc,
+    filter,
+    setFilter,
+    resetFilter,
+    showFilters,
+    setShowFilters,
+    filterCount,
+    normalizedSaved,
+    prefDirty,
+    savingPref,
+    saveView,
+    resetView,
+  } = bv;
 
   const skillMetaList: SkillRowMeta[] = useMemo(() => (saved ?? []).map((s) => {
     const key = skillRefKey({ id: s.id, name: s.name });
     const usedBySteps = usage.get(key) ?? [];
     const usedBySops = sopUsage.get(key) ?? [];
-    const pendingTuning = wb.memories.filter((m) => m.status === "pending" && m.target === "skill" && (m.target_ref === s.id || m.target_ref === s.name)).length;
+    const pendingTuning = memories.filter((m) => m.status === "pending" && m.target === "skill" && (m.target_ref === s.id || m.target_ref === s.name)).length;
     return {
       id: s.id,
       name: s.name,
@@ -130,14 +136,13 @@ export function SkillsBoard() {
       usedBySops,
       pendingTuning,
     };
-  }), [saved, usage, sopUsage, wb.memories]);
+  }), [saved, usage, sopUsage, memories]);
 
   const allSops = useMemo(
     () => [...new Set(skillMetaList.flatMap((s) => s.usedBySops))].sort((a, b) => a.localeCompare(b, "zh")),
     [skillMetaList],
   );
   const savedById = new Map((saved ?? []).map((s) => [s.id, s]));
-  const filterCount = countSkillFilters(filter);
   const filteredMeta = sortSkills(filterSkills(skillMetaList, filter), sortKey, sortDesc);
   const visibleSkills = filteredMeta.map((m) => savedById.get(m.id)).filter((s): s is SavedSkill => !!s);
   const metaById = new Map(skillMetaList.map((m) => [m.id, m]));
@@ -148,37 +153,28 @@ export function SkillsBoard() {
         skills: g.items.map((m) => savedById.get(m.id)).filter((s): s is SavedSkill => !!s),
       }))
     : null;
-
-  const currentRule: SingleSkillViewRule = {
-    by: groupDims,
-    desc: groupDesc.filter((d) => groupDims.includes(d)),
-    sortKey,
-    sortDesc,
-    filter: normalizeSkillFilter(filter),
-  };
-  const normalizedSaved: SingleSkillViewRule | null = savedRule
-    ? { ...savedRule, desc: savedRule.desc.filter((d) => savedRule.by.includes(d)), filter: normalizeSkillFilter(savedRule.filter ?? {}) }
-    : null;
-  const prefDirty = !normalizedSaved || JSON.stringify(currentRule) !== JSON.stringify(normalizedSaved);
-  const handleSaveView = async () => {
-    setSavingPref(true);
-    const nextPref = setSkillViewRule(savedPref, view, currentRule);
-    const ok = await wb.saveViewPref("skills", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已保存 Skill「${BOARD_MODE_LABEL[view]}」规则（不影响其他视图）`);
-  };
-  const handleResetView = async () => {
-    setSavingPref(true);
-    const nextPref = setSkillViewRule(savedPref, view, null);
-    const ok = await wb.saveViewPref("skills", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已清除 Skill「${BOARD_MODE_LABEL[view]}」的保存规则`);
-  };
   const saving = useMutation({
     mutationFn: (f: typeof EMPTY) => save({ data: { ...(f.id ? { id: f.id } : {}), name: f.name, content: f.content } }),
-    onSuccess: (r) => { toast.success(`已保存 Skill「${r.name}」`); setForm(null); void qc.invalidateQueries({ queryKey: ["saved-skills"] }); },
+    onSuccess: (r) => {
+      toast.success(`已保存 Skill「${r.name}」`);
+      setForm(null);
+      void qc.invalidateQueries({ queryKey: ["saved-skills"] });
+      void qc.invalidateQueries({ queryKey: ["workbench-audit"] });
+      notifySkillPeers();
+    },
     onError: (e) => toast.error(e instanceof Error ? e.message : "没有保存成功"),
   });
+  const handleDeleteSkill = async (id: string) => {
+    await remove({ data: { id } });
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["saved-skills"] }),
+      qc.invalidateQueries({ queryKey: ["workbench-audit"] }),
+    ]);
+    notifySkillPeers();
+    if (form?.id === id) setForm(null);
+    toast.success("已删除");
+    return true;
+  };
   const pick = async (file: File | undefined) => {
     if (!file) return;
     if (file.size > SKILL_MAX_CHARS * 4) { toast.error("这个文件太大了，Skill 说明请控制在 25 万字以内"); return; }
@@ -189,9 +185,35 @@ export function SkillsBoard() {
   };
   const edit = async (id: string) => {
     setOpening(id);
-    try { const s = await read({ data: { id } }); setForm({ id: s.id, name: s.name, content: s.content }); window.scrollTo({ top: 0, behavior: "smooth" }); }
+    try {
+      const s = await read({ data: { id } });
+      setConfirmTemplateReplace(false);
+      setForm({ id: s.id, name: s.name, content: s.content });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
     catch (e) { toast.error(e instanceof Error ? e.message : "没有打开成功"); }
     finally { setOpening(""); }
+  };
+  const formAnalysis = useMemo(() => analyzeSkillStructure(form?.content ?? ""), [form?.content]);
+  const hasReferenceNoticeText = Boolean(form && (form.content.includes(REFERENCE_PATH_NOTICE) || formAnalysis.hasReferencePathNotice));
+  const appendReferenceNotice = () => {
+    if (!form) return;
+    if (form.content.includes(REFERENCE_PATH_NOTICE)) return;
+    const trimmedEnd = form.content.trimEnd();
+    const next = trimmedEnd ? `${trimmedEnd}\n\n${REFERENCE_PATH_NOTICE}\n` : `${REFERENCE_PATH_NOTICE}\n`;
+    setForm({ ...form, content: next.slice(0, SKILL_MAX_CHARS) });
+    setConfirmTemplateReplace(false);
+    toast.success("已补充「仅供参考路径」声明，确认无误后点保存");
+  };
+  const applyGoalLoopTemplate = (force = false) => {
+    if (!form) return;
+    if (!force && form.content.trim() && form.content.trim() !== SKILL_GOAL_LOOP_TEMPLATE.trim()) {
+      setConfirmTemplateReplace(true);
+      return;
+    }
+    setForm({ ...form, content: SKILL_GOAL_LOOP_TEMPLATE });
+    setConfirmTemplateReplace(false);
+    toast.success("已填入目标优先模板，按你的业务改完再保存");
   };
   return (
     <div className="space-y-6">
@@ -200,18 +222,76 @@ export function SkillsBoard() {
           <form onSubmit={(e) => { e.preventDefault(); if (form.content.trim()) saving.mutate(form); }}>
             <div className="flex items-center justify-between gap-3">
               <h2 className="font-semibold">{form.id ? "查看 / 修改 Skill" : "添加 Skill"}</h2>
-              <button type="button" aria-label="收起" onClick={() => setForm(null)} className="rounded-md p-1 text-muted-foreground hover:bg-muted"><X className="size-4" /></button>
+              <button type="button" aria-label="收起" onClick={() => { setConfirmTemplateReplace(false); setForm(null); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted"><X className="size-4" /></button>
             </div>
             <label className="mt-3 block text-sm">名称<span className="ml-1 text-xs text-muted-foreground">（可不填，会从说明开头取）</span>
               <Input aria-label="Skill 名称" value={form.name} maxLength={120} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="如：朋友圈口语化写法" className="mt-1" />
             </label>
             <label className="mt-3 block text-sm">Skill 说明
-              <Textarea aria-label="Skill 说明" value={form.content} onChange={(e) => setForm({ ...form, content: e.target.value.slice(0, SKILL_MAX_CHARS) })} placeholder="把 SKILL.md 的内容粘贴到这里，或点下面的按钮上传文件…" className="mt-1 min-h-56 font-mono text-xs leading-relaxed" />
+              <Textarea aria-label="Skill 说明" value={form.content} onChange={(e) => { setConfirmTemplateReplace(false); setForm({ ...form, content: e.target.value.slice(0, SKILL_MAX_CHARS) }); }} placeholder="把 SKILL.md 的内容粘贴到这里，或点下面的按钮上传文件…" className="mt-1 min-h-56 font-mono text-xs leading-relaxed" />
             </label>
+            {formAnalysis.isRigidPipeline && (
+              <div
+                data-testid="skill-rigid-pipeline-hint"
+                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span>
+                    {!formAnalysis.hasReferencePathNotice
+                      ? "检测到多条顺序步骤但缺少「仅供参考路径」声明，AI 遇小报错易误判阻塞"
+                      : "已含参考路径声明，建议再补上「目标」与「交付前验收标准」小节，方便 AI 交稿前先自检"}
+                  </span>
+                </span>
+                {!formAnalysis.hasReferencePathNotice && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="skill-append-reference-notice"
+                    className="h-7 border-amber-500/40 bg-background/85 px-2.5 text-xs"
+                    onClick={appendReferenceNotice}
+                  >
+                    <Sparkles className="size-3" />
+                    一键补充参考路径声明
+                  </Button>
+                )}
+              </div>
+            )}
+            {confirmTemplateReplace && (
+              <div
+                data-testid="skill-template-confirm"
+                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 px-3 py-2 text-xs text-foreground"
+              >
+                <span>当前已有内容，套用模板会替换当前草稿（点保存后才正式生效）。</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {!hasReferenceNoticeText && (
+                    <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={appendReferenceNotice}>
+                      不覆盖，只补参考路径声明
+                    </Button>
+                  )}
+                  <Button type="button" size="sm" variant="secondary" data-testid="skill-template-confirm-replace" className="h-7 px-2.5 text-xs" onClick={() => applyGoalLoopTemplate(true)}>
+                    确认替换为模板
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setConfirmTemplateReplace(false)}>
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <Button type="submit" disabled={!form.content.trim() || saving.isPending}>{saving.isPending ? <Loader2 className="size-4 animate-spin" /> : null}保存</Button>
               <input ref={fileRef} type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" aria-label="选择 Skill 说明文件" className="sr-only" onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ""; void pick(f); }} />
               <Button type="button" variant="outline" onClick={() => fileRef.current?.click()}><FileUp className="size-4" />上传 SKILL.md</Button>
+              <Button type="button" variant="outline" data-testid="skill-apply-template" onClick={() => applyGoalLoopTemplate(false)}>
+                <Sparkles className="size-4" />
+                套用目标优先模板
+              </Button>
+              {form.content.trim().length > 0 && !form.content.includes(REFERENCE_PATH_NOTICE) && (
+                <Button type="button" variant="outline" data-testid="skill-quick-reference-notice" onClick={appendReferenceNotice}>
+                  补一句「仅供参考路径」声明
+                </Button>
+              )}
               <span className="text-xs text-muted-foreground">只保存文字，不保存文件本身；不会运行里面的脚本。</span>
             </div>
           </form>
@@ -221,7 +301,7 @@ export function SkillsBoard() {
               <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary-soft text-primary"><ScrollText className="size-5" /></span>
               <p className="min-w-0 text-sm text-muted-foreground">粘贴或上传一份 Skill 说明，存在你的账号下，只有你能看到。之后在业务 SOP 的每一步里可以引用一个。</p>
             </div>
-            <Button className="w-full shrink-0 sm:w-auto" onClick={() => setForm(EMPTY)}><Plus className="size-4" />添加 Skill</Button>
+            <Button className="w-full shrink-0 sm:w-auto" onClick={() => { setConfirmTemplateReplace(false); setForm(EMPTY); }}><Plus className="size-4" />添加 Skill</Button>
           </div>
         )}
       </section>
@@ -274,8 +354,8 @@ export function SkillsBoard() {
                 saving={savingPref}
                 viewLabel={BOARD_MODE_LABEL[view]}
                 testId="skills-save-view"
-                onSave={() => void handleSaveView()}
-                onReset={() => void handleResetView()}
+                onSave={() => void saveView()}
+                onReset={() => void resetView()}
               />
             </div>
           )}
@@ -303,7 +383,7 @@ export function SkillsBoard() {
                 仅看有待调优
               </button>
               {filterCount > 0 && (
-                <button type="button" onClick={() => setFilter({})} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
+                <button type="button" onClick={resetFilter} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -362,7 +442,7 @@ export function SkillsBoard() {
           : visibleSkills.length === 0 ? (
             <div className="mt-3 flex flex-col items-center rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
               <p>当前筛选条件下没有 Skill。</p>
-              {filterCount > 0 && <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => setFilter({})}>清空筛选看全部</Button>}
+              {filterCount > 0 && <Button type="button" variant="outline" size="sm" className="mt-3" onClick={resetFilter}>清空筛选看全部</Button>}
             </div>
           ) : groupedSections ? (
             <div className="mt-4 space-y-6">
@@ -370,20 +450,20 @@ export function SkillsBoard() {
                 <section key={sec.key} aria-label={sec.path.join(" · ")}>
                   <GroupSectionHeader path={sec.path} count={sec.skills.length} />
                   {view === "gallery" ? (
-                    <SkillGalleryGrid skills={sec.skills} metaById={metaById} opening={opening} onEdit={(id) => void edit(id)} onDelete={async (id) => { await remove({ data: { id } }); await qc.invalidateQueries({ queryKey: ["saved-skills"] }); if (form?.id === id) setForm(null); toast.success("已删除"); return true; }} />
+                    <SkillGalleryGrid skills={sec.skills} metaById={metaById} rigidSkillById={rigidSkillById} mask={mask} opening={opening} onEdit={(id) => void edit(id)} onDelete={handleDeleteSkill} />
                   ) : (
-                    <SkillTableView skills={sec.skills} metaById={metaById} opening={opening} onEdit={(id) => void edit(id)} onDelete={async (id) => { await remove({ data: { id } }); await qc.invalidateQueries({ queryKey: ["saved-skills"] }); if (form?.id === id) setForm(null); toast.success("已删除"); return true; }} />
+                    <SkillTableView skills={sec.skills} metaById={metaById} rigidSkillById={rigidSkillById} mask={mask} opening={opening} onEdit={(id) => void edit(id)} onDelete={handleDeleteSkill} />
                   )}
                 </section>
               ))}
             </div>
           ) : view === "gallery" ? (
             <div className="mt-3">
-              <SkillGalleryGrid skills={visibleSkills} metaById={metaById} opening={opening} onEdit={(id) => void edit(id)} onDelete={async (id) => { await remove({ data: { id } }); await qc.invalidateQueries({ queryKey: ["saved-skills"] }); if (form?.id === id) setForm(null); toast.success("已删除"); return true; }} />
+              <SkillGalleryGrid skills={visibleSkills} metaById={metaById} rigidSkillById={rigidSkillById} mask={mask} opening={opening} onEdit={(id) => void edit(id)} onDelete={handleDeleteSkill} />
             </div>
           ) : (
             <div className="mt-3">
-              <SkillTableView skills={visibleSkills} metaById={metaById} opening={opening} onEdit={(id) => void edit(id)} onDelete={async (id) => { await remove({ data: { id } }); await qc.invalidateQueries({ queryKey: ["saved-skills"] }); if (form?.id === id) setForm(null); toast.success("已删除"); return true; }} />
+              <SkillTableView skills={visibleSkills} metaById={metaById} rigidSkillById={rigidSkillById} mask={mask} opening={opening} onEdit={(id) => void edit(id)} onDelete={handleDeleteSkill} />
             </div>
           )}
       </section>
@@ -396,29 +476,34 @@ export function SkillsBoard() {
 function SkillGalleryGrid({
   skills,
   metaById,
+  rigidSkillById,
+  mask,
   opening,
   onEdit,
   onDelete,
 }: {
   skills: SavedSkill[];
   metaById: ReadonlyMap<string, SkillRowMeta>;
+  rigidSkillById: ReadonlyMap<string, RigidSkillIssue>;
+  mask: (text: string) => string;
   opening: string;
   onEdit: (id: string) => void;
   onDelete: (id: string) => Promise<boolean>;
 }) {
-  const wb = useWorkbench();
   return (
     <ul className="grid gap-3 md:grid-cols-2" data-testid="skill-gallery-grid">
       {skills.map((s) => {
         const meta = metaById.get(s.id);
         const used = meta?.usedBySteps ?? [];
         const pendingTuning = meta?.pendingTuning ?? 0;
+        const rigidIssue = rigidSkillById.get(s.id);
         return (
           <li key={s.id} className="rounded-2xl border border-border bg-card p-4 transition-colors hover:border-primary/40" data-testid="skill-card">
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <p className="truncate font-medium">{wb.mask(s.name)}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="min-w-0 truncate font-medium">{mask(s.name)}</p>
+                  {rigidIssue && <RigidSkillBadge issue={rigidIssue} />}
                   {pendingTuning > 0 && <span className="shrink-0 rounded-full bg-attention-soft px-2 py-0.5 text-[11px] font-medium text-attention-foreground">{pendingTuning} 待调优</span>}
                 </div>
                 <p className="mt-0.5 text-xs text-muted-foreground">已上传 · {s.chars} 字 · {new Date(s.updatedAt).toLocaleDateString()}</p>
@@ -433,7 +518,7 @@ function SkillGalleryGrid({
                 </ConfirmDelete>
               </span>
             </div>
-            {s.description && <p className="mt-2 line-clamp-3 text-sm text-muted-foreground">{wb.mask(s.description)}</p>}
+            {s.description && <p className="mt-2 line-clamp-3 text-sm text-muted-foreground">{mask(s.description)}</p>}
             <p className="mt-3 text-xs text-muted-foreground">{used.length ? `被引用：${used.join("、")}` : "还没有 SOP 步骤引用"}</p>
           </li>
         );
@@ -442,20 +527,37 @@ function SkillGalleryGrid({
   );
 }
 
+function RigidSkillBadge({ issue }: { issue: RigidSkillIssue }) {
+  const label = issue.missingReferenceNotice ? "建议补参考路径" : "建议补目标与验收";
+  return (
+    <span
+      data-testid="skill-rigid-badge"
+      title={issue.reasons.join("；") || label}
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+    >
+      <AlertTriangle className="size-3 shrink-0" />
+      {label}
+    </span>
+  );
+}
+
 function SkillTableView({
   skills,
   metaById,
+  rigidSkillById,
+  mask,
   opening,
   onEdit,
   onDelete,
 }: {
   skills: SavedSkill[];
   metaById: ReadonlyMap<string, SkillRowMeta>;
+  rigidSkillById: ReadonlyMap<string, RigidSkillIssue>;
+  mask: (text: string) => string;
   opening: string;
   onEdit: (id: string) => void;
   onDelete: (id: string) => Promise<boolean>;
 }) {
-  const wb = useWorkbench();
   return (
     <div className="overflow-x-auto rounded-2xl border border-border bg-card" data-testid="skill-table">
       <table className="w-full min-w-[640px] border-collapse text-left text-sm">
@@ -473,14 +575,16 @@ function SkillTableView({
             const meta = metaById.get(s.id);
             const used = meta?.usedBySteps ?? [];
             const pendingTuning = meta?.pendingTuning ?? 0;
+            const rigidIssue = rigidSkillById.get(s.id);
             return (
               <tr key={s.id} className="transition-colors hover:bg-muted/40">
                 <td className="max-w-72 px-4 py-3">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-medium text-foreground">{wb.mask(s.name)}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 truncate font-medium text-foreground">{mask(s.name)}</span>
+                    {rigidIssue && <RigidSkillBadge issue={rigidIssue} />}
                     {pendingTuning > 0 && <span className="shrink-0 rounded-full bg-attention-soft px-2 py-0.5 text-[11px] font-medium text-attention-foreground">{pendingTuning} 待调优</span>}
                   </div>
-                  {s.description && <p className="mt-0.5 truncate text-xs text-muted-foreground">{wb.mask(s.description)}</p>}
+                  {s.description && <p className="mt-0.5 truncate text-xs text-muted-foreground">{mask(s.description)}</p>}
                 </td>
                 <td className="whitespace-nowrap px-3 py-3 text-xs tabular-nums text-muted-foreground">{s.chars} 字</td>
                 <td className="max-w-64 truncate px-3 py-3 text-xs text-muted-foreground">{used.length ? used.join("、") : "未引用"}</td>

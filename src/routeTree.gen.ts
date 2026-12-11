@@ -23,6 +23,7 @@ import { Route as Char91DotwellKnownChar93OauthProtectedResourceRouteImport } fr
 import { Route as ApiAssistantRouteImport } from './routes/api/assistant'
 import { Route as ApiDraftPlaybookRouteImport } from './routes/api/draft-playbook'
 import { Route as ApiLearnPreferencesRouteImport } from './routes/api/learn-preferences'
+import { Route as ApiMediaPreviewRouteImport } from './routes/api/media-preview'
 import { Route as ApiReviseRouteImport } from './routes/api/revise'
 import { Route as ApiRunStepRouteImport } from './routes/api/run-step'
 import { Route as ApiSummarizePreferencesRouteImport } from './routes/api/summarize-preferences'
@@ -32,6 +33,8 @@ import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthJwksRouteImport } from './routes/oauth/jwks'
 import { Route as OauthRegisterRouteImport } from './routes/oauth/register'
 import { Route as OauthTokenRouteImport } from './routes/oauth/token'
+import { Route as ReplayIndexRouteImport } from './routes/replay/index'
+import { Route as ReplayCodeRouteImport } from './routes/replay/$code'
 import { Route as ResultsIndexRouteImport } from './routes/results/index'
 import { Route as ResultsIdRouteImport } from './routes/results/$id'
 import { Route as TasksIndexRouteImport } from './routes/tasks/index'
@@ -39,9 +42,14 @@ import { Route as DotlovableOauthConsentRouteImport } from './routes/[.]lovable.
 import { Route as ApiBridgeCompleteRouteImport } from './routes/api/bridge/complete'
 import { Route as ApiBridgeFailRouteImport } from './routes/api/bridge/fail'
 import { Route as ApiBridgeHeartbeatRouteImport } from './routes/api/bridge/heartbeat'
+import { Route as ApiBridgeNotifyAckRouteImport } from './routes/api/bridge/notify-ack'
 import { Route as ApiBridgePollRouteImport } from './routes/api/bridge/poll'
 import { Route as ApiBridgeProgressRouteImport } from './routes/api/bridge/progress'
 import { Route as ApiBridgeRegisterRouteImport } from './routes/api/bridge/register'
+import { Route as ApiBridgeStreamRouteImport } from './routes/api/bridge/stream'
+import { Route as ApiInternalDrainRouteImport } from './routes/api/internal/drain'
+import { Route as ApiInternalMetricsRouteImport } from './routes/api/internal/metrics'
+import { Route as ApiInternalRunDueActivationsRouteImport } from './routes/api/internal/run-due-activations'
 import { Route as ApiPublicHealthRouteImport } from './routes/api/public/health'
 import { Route as ApiPublicTelemetryRouteImport } from './routes/api/public/telemetry'
 import { Route as ApiSyncBundleRouteImport } from './routes/api/sync/bundle'
@@ -123,6 +131,11 @@ const ApiLearnPreferencesRoute = ApiLearnPreferencesRouteImport.update({
   path: '/api/learn-preferences',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiMediaPreviewRoute = ApiMediaPreviewRouteImport.update({
+  id: '/api/media-preview',
+  path: '/api/media-preview',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiReviseRoute = ApiReviseRouteImport.update({
   id: '/api/revise',
   path: '/api/revise',
@@ -168,6 +181,16 @@ const OauthTokenRoute = OauthTokenRouteImport.update({
   path: '/oauth/token',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ReplayIndexRoute = ReplayIndexRouteImport.update({
+  id: '/replay/',
+  path: '/replay/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ReplayCodeRoute = ReplayCodeRouteImport.update({
+  id: '/replay/$code',
+  path: '/replay/$code',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ResultsIndexRoute = ResultsIndexRouteImport.update({
   id: '/results/',
   path: '/results/',
@@ -203,6 +226,11 @@ const ApiBridgeHeartbeatRoute = ApiBridgeHeartbeatRouteImport.update({
   path: '/api/bridge/heartbeat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBridgeNotifyAckRoute = ApiBridgeNotifyAckRouteImport.update({
+  id: '/api/bridge/notify-ack',
+  path: '/api/bridge/notify-ack',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiBridgePollRoute = ApiBridgePollRouteImport.update({
   id: '/api/bridge/poll',
   path: '/api/bridge/poll',
@@ -218,6 +246,27 @@ const ApiBridgeRegisterRoute = ApiBridgeRegisterRouteImport.update({
   path: '/api/bridge/register',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBridgeStreamRoute = ApiBridgeStreamRouteImport.update({
+  id: '/api/bridge/stream',
+  path: '/api/bridge/stream',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInternalDrainRoute = ApiInternalDrainRouteImport.update({
+  id: '/api/internal/drain',
+  path: '/api/internal/drain',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInternalMetricsRoute = ApiInternalMetricsRouteImport.update({
+  id: '/api/internal/metrics',
+  path: '/api/internal/metrics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInternalRunDueActivationsRoute =
+  ApiInternalRunDueActivationsRouteImport.update({
+    id: '/api/internal/run-due-activations',
+    path: '/api/internal/run-due-activations',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiPublicHealthRoute = ApiPublicHealthRouteImport.update({
   id: '/api/public/health',
   path: '/api/public/health',
@@ -274,6 +323,7 @@ export interface FileRoutesByFullPath {
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
   '/api/learn-preferences': typeof ApiLearnPreferencesRoute
+  '/api/media-preview': typeof ApiMediaPreviewRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
@@ -283,16 +333,23 @@ export interface FileRoutesByFullPath {
   '/oauth/jwks': typeof OauthJwksRoute
   '/oauth/register': typeof OauthRegisterRoute
   '/oauth/token': typeof OauthTokenRoute
+  '/replay/$code': typeof ReplayCodeRoute
   '/results/$id': typeof ResultsIdRoute
+  '/replay/': typeof ReplayIndexRoute
   '/results/': typeof ResultsIndexRoute
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/bridge/complete': typeof ApiBridgeCompleteRoute
   '/api/bridge/fail': typeof ApiBridgeFailRoute
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/notify-ack': typeof ApiBridgeNotifyAckRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
+  '/api/bridge/stream': typeof ApiBridgeStreamRoute
+  '/api/internal/drain': typeof ApiInternalDrainRoute
+  '/api/internal/metrics': typeof ApiInternalMetricsRoute
+  '/api/internal/run-due-activations': typeof ApiInternalRunDueActivationsRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
@@ -317,6 +374,7 @@ export interface FileRoutesByTo {
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
   '/api/learn-preferences': typeof ApiLearnPreferencesRoute
+  '/api/media-preview': typeof ApiMediaPreviewRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
@@ -326,16 +384,23 @@ export interface FileRoutesByTo {
   '/oauth/jwks': typeof OauthJwksRoute
   '/oauth/register': typeof OauthRegisterRoute
   '/oauth/token': typeof OauthTokenRoute
+  '/replay/$code': typeof ReplayCodeRoute
   '/results/$id': typeof ResultsIdRoute
+  '/replay': typeof ReplayIndexRoute
   '/results': typeof ResultsIndexRoute
   '/tasks': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/bridge/complete': typeof ApiBridgeCompleteRoute
   '/api/bridge/fail': typeof ApiBridgeFailRoute
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/notify-ack': typeof ApiBridgeNotifyAckRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
+  '/api/bridge/stream': typeof ApiBridgeStreamRoute
+  '/api/internal/drain': typeof ApiInternalDrainRoute
+  '/api/internal/metrics': typeof ApiInternalMetricsRoute
+  '/api/internal/run-due-activations': typeof ApiInternalRunDueActivationsRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
@@ -361,6 +426,7 @@ export interface FileRoutesById {
   '/api/assistant': typeof ApiAssistantRoute
   '/api/draft-playbook': typeof ApiDraftPlaybookRoute
   '/api/learn-preferences': typeof ApiLearnPreferencesRoute
+  '/api/media-preview': typeof ApiMediaPreviewRoute
   '/api/revise': typeof ApiReviseRoute
   '/api/run-step': typeof ApiRunStepRoute
   '/api/summarize-preferences': typeof ApiSummarizePreferencesRoute
@@ -370,16 +436,23 @@ export interface FileRoutesById {
   '/oauth/jwks': typeof OauthJwksRoute
   '/oauth/register': typeof OauthRegisterRoute
   '/oauth/token': typeof OauthTokenRoute
+  '/replay/$code': typeof ReplayCodeRoute
   '/results/$id': typeof ResultsIdRoute
+  '/replay/': typeof ReplayIndexRoute
   '/results/': typeof ResultsIndexRoute
   '/tasks/': typeof TasksIndexRoute
   '/.lovable/oauth/consent': typeof DotlovableOauthConsentRoute
   '/api/bridge/complete': typeof ApiBridgeCompleteRoute
   '/api/bridge/fail': typeof ApiBridgeFailRoute
   '/api/bridge/heartbeat': typeof ApiBridgeHeartbeatRoute
+  '/api/bridge/notify-ack': typeof ApiBridgeNotifyAckRoute
   '/api/bridge/poll': typeof ApiBridgePollRoute
   '/api/bridge/progress': typeof ApiBridgeProgressRoute
   '/api/bridge/register': typeof ApiBridgeRegisterRoute
+  '/api/bridge/stream': typeof ApiBridgeStreamRoute
+  '/api/internal/drain': typeof ApiInternalDrainRoute
+  '/api/internal/metrics': typeof ApiInternalMetricsRoute
+  '/api/internal/run-due-activations': typeof ApiInternalRunDueActivationsRoute
   '/api/public/health': typeof ApiPublicHealthRoute
   '/api/public/telemetry': typeof ApiPublicTelemetryRoute
   '/api/sync/bundle': typeof ApiSyncBundleRoute
@@ -406,6 +479,7 @@ export interface FileRouteTypes {
     | '/api/assistant'
     | '/api/draft-playbook'
     | '/api/learn-preferences'
+    | '/api/media-preview'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
@@ -415,16 +489,23 @@ export interface FileRouteTypes {
     | '/oauth/jwks'
     | '/oauth/register'
     | '/oauth/token'
+    | '/replay/$code'
     | '/results/$id'
+    | '/replay/'
     | '/results/'
     | '/tasks/'
     | '/.lovable/oauth/consent'
     | '/api/bridge/complete'
     | '/api/bridge/fail'
     | '/api/bridge/heartbeat'
+    | '/api/bridge/notify-ack'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
     | '/api/bridge/register'
+    | '/api/bridge/stream'
+    | '/api/internal/drain'
+    | '/api/internal/metrics'
+    | '/api/internal/run-due-activations'
     | '/api/public/health'
     | '/api/public/telemetry'
     | '/api/sync/bundle'
@@ -449,6 +530,7 @@ export interface FileRouteTypes {
     | '/api/assistant'
     | '/api/draft-playbook'
     | '/api/learn-preferences'
+    | '/api/media-preview'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
@@ -458,16 +540,23 @@ export interface FileRouteTypes {
     | '/oauth/jwks'
     | '/oauth/register'
     | '/oauth/token'
+    | '/replay/$code'
     | '/results/$id'
+    | '/replay'
     | '/results'
     | '/tasks'
     | '/.lovable/oauth/consent'
     | '/api/bridge/complete'
     | '/api/bridge/fail'
     | '/api/bridge/heartbeat'
+    | '/api/bridge/notify-ack'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
     | '/api/bridge/register'
+    | '/api/bridge/stream'
+    | '/api/internal/drain'
+    | '/api/internal/metrics'
+    | '/api/internal/run-due-activations'
     | '/api/public/health'
     | '/api/public/telemetry'
     | '/api/sync/bundle'
@@ -492,6 +581,7 @@ export interface FileRouteTypes {
     | '/api/assistant'
     | '/api/draft-playbook'
     | '/api/learn-preferences'
+    | '/api/media-preview'
     | '/api/revise'
     | '/api/run-step'
     | '/api/summarize-preferences'
@@ -501,16 +591,23 @@ export interface FileRouteTypes {
     | '/oauth/jwks'
     | '/oauth/register'
     | '/oauth/token'
+    | '/replay/$code'
     | '/results/$id'
+    | '/replay/'
     | '/results/'
     | '/tasks/'
     | '/.lovable/oauth/consent'
     | '/api/bridge/complete'
     | '/api/bridge/fail'
     | '/api/bridge/heartbeat'
+    | '/api/bridge/notify-ack'
     | '/api/bridge/poll'
     | '/api/bridge/progress'
     | '/api/bridge/register'
+    | '/api/bridge/stream'
+    | '/api/internal/drain'
+    | '/api/internal/metrics'
+    | '/api/internal/run-due-activations'
     | '/api/public/health'
     | '/api/public/telemetry'
     | '/api/sync/bundle'
@@ -536,6 +633,7 @@ export interface RootRouteChildren {
   ApiAssistantRoute: typeof ApiAssistantRoute
   ApiDraftPlaybookRoute: typeof ApiDraftPlaybookRoute
   ApiLearnPreferencesRoute: typeof ApiLearnPreferencesRoute
+  ApiMediaPreviewRoute: typeof ApiMediaPreviewRoute
   ApiReviseRoute: typeof ApiReviseRoute
   ApiRunStepRoute: typeof ApiRunStepRoute
   ApiSummarizePreferencesRoute: typeof ApiSummarizePreferencesRoute
@@ -545,16 +643,23 @@ export interface RootRouteChildren {
   OauthJwksRoute: typeof OauthJwksRoute
   OauthRegisterRoute: typeof OauthRegisterRoute
   OauthTokenRoute: typeof OauthTokenRoute
+  ReplayCodeRoute: typeof ReplayCodeRoute
   ResultsIdRoute: typeof ResultsIdRoute
+  ReplayIndexRoute: typeof ReplayIndexRoute
   ResultsIndexRoute: typeof ResultsIndexRoute
   TasksIndexRoute: typeof TasksIndexRoute
   DotlovableOauthConsentRoute: typeof DotlovableOauthConsentRoute
   ApiBridgeCompleteRoute: typeof ApiBridgeCompleteRoute
   ApiBridgeFailRoute: typeof ApiBridgeFailRoute
   ApiBridgeHeartbeatRoute: typeof ApiBridgeHeartbeatRoute
+  ApiBridgeNotifyAckRoute: typeof ApiBridgeNotifyAckRoute
   ApiBridgePollRoute: typeof ApiBridgePollRoute
   ApiBridgeProgressRoute: typeof ApiBridgeProgressRoute
   ApiBridgeRegisterRoute: typeof ApiBridgeRegisterRoute
+  ApiBridgeStreamRoute: typeof ApiBridgeStreamRoute
+  ApiInternalDrainRoute: typeof ApiInternalDrainRoute
+  ApiInternalMetricsRoute: typeof ApiInternalMetricsRoute
+  ApiInternalRunDueActivationsRoute: typeof ApiInternalRunDueActivationsRoute
   ApiPublicHealthRoute: typeof ApiPublicHealthRoute
   ApiPublicTelemetryRoute: typeof ApiPublicTelemetryRoute
   ApiSyncBundleRoute: typeof ApiSyncBundleRoute
@@ -665,6 +770,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiLearnPreferencesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/media-preview': {
+      id: '/api/media-preview'
+      path: '/api/media-preview'
+      fullPath: '/api/media-preview'
+      preLoaderRoute: typeof ApiMediaPreviewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/revise': {
       id: '/api/revise'
       path: '/api/revise'
@@ -728,6 +840,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OauthTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/replay/': {
+      id: '/replay/'
+      path: '/replay'
+      fullPath: '/replay/'
+      preLoaderRoute: typeof ReplayIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/replay/$code': {
+      id: '/replay/$code'
+      path: '/replay/$code'
+      fullPath: '/replay/$code'
+      preLoaderRoute: typeof ReplayCodeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/results/': {
       id: '/results/'
       path: '/results'
@@ -777,6 +903,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiBridgeHeartbeatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/bridge/notify-ack': {
+      id: '/api/bridge/notify-ack'
+      path: '/api/bridge/notify-ack'
+      fullPath: '/api/bridge/notify-ack'
+      preLoaderRoute: typeof ApiBridgeNotifyAckRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/bridge/poll': {
       id: '/api/bridge/poll'
       path: '/api/bridge/poll'
@@ -796,6 +929,34 @@ declare module '@tanstack/react-router' {
       path: '/api/bridge/register'
       fullPath: '/api/bridge/register'
       preLoaderRoute: typeof ApiBridgeRegisterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/bridge/stream': {
+      id: '/api/bridge/stream'
+      path: '/api/bridge/stream'
+      fullPath: '/api/bridge/stream'
+      preLoaderRoute: typeof ApiBridgeStreamRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/internal/drain': {
+      id: '/api/internal/drain'
+      path: '/api/internal/drain'
+      fullPath: '/api/internal/drain'
+      preLoaderRoute: typeof ApiInternalDrainRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/internal/metrics': {
+      id: '/api/internal/metrics'
+      path: '/api/internal/metrics'
+      fullPath: '/api/internal/metrics'
+      preLoaderRoute: typeof ApiInternalMetricsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/internal/run-due-activations': {
+      id: '/api/internal/run-due-activations'
+      path: '/api/internal/run-due-activations'
+      fullPath: '/api/internal/run-due-activations'
+      preLoaderRoute: typeof ApiInternalRunDueActivationsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/public/health': {
@@ -874,6 +1035,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAssistantRoute: ApiAssistantRoute,
   ApiDraftPlaybookRoute: ApiDraftPlaybookRoute,
   ApiLearnPreferencesRoute: ApiLearnPreferencesRoute,
+  ApiMediaPreviewRoute: ApiMediaPreviewRoute,
   ApiReviseRoute: ApiReviseRoute,
   ApiRunStepRoute: ApiRunStepRoute,
   ApiSummarizePreferencesRoute: ApiSummarizePreferencesRoute,
@@ -883,16 +1045,23 @@ const rootRouteChildren: RootRouteChildren = {
   OauthJwksRoute: OauthJwksRoute,
   OauthRegisterRoute: OauthRegisterRoute,
   OauthTokenRoute: OauthTokenRoute,
+  ReplayCodeRoute: ReplayCodeRoute,
   ResultsIdRoute: ResultsIdRoute,
+  ReplayIndexRoute: ReplayIndexRoute,
   ResultsIndexRoute: ResultsIndexRoute,
   TasksIndexRoute: TasksIndexRoute,
   DotlovableOauthConsentRoute: DotlovableOauthConsentRoute,
   ApiBridgeCompleteRoute: ApiBridgeCompleteRoute,
   ApiBridgeFailRoute: ApiBridgeFailRoute,
   ApiBridgeHeartbeatRoute: ApiBridgeHeartbeatRoute,
+  ApiBridgeNotifyAckRoute: ApiBridgeNotifyAckRoute,
   ApiBridgePollRoute: ApiBridgePollRoute,
   ApiBridgeProgressRoute: ApiBridgeProgressRoute,
   ApiBridgeRegisterRoute: ApiBridgeRegisterRoute,
+  ApiBridgeStreamRoute: ApiBridgeStreamRoute,
+  ApiInternalDrainRoute: ApiInternalDrainRoute,
+  ApiInternalMetricsRoute: ApiInternalMetricsRoute,
+  ApiInternalRunDueActivationsRoute: ApiInternalRunDueActivationsRoute,
   ApiPublicHealthRoute: ApiPublicHealthRoute,
   ApiPublicTelemetryRoute: ApiPublicTelemetryRoute,
   ApiSyncBundleRoute: ApiSyncBundleRoute,

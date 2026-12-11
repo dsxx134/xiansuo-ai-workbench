@@ -10,10 +10,10 @@ import {
 import { ensureSystemDefaultSops } from '@/lib/system-default-sops.server';
 import { stepSchema } from '@/lib/workbench-engine';
 
-describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读取）', () => {
-  it('预装的 3 套默认 SOP 步骤均通过 stepSchema 校验且结构完整', () => {
-    expect(SYSTEM_SOP_DEFS).toHaveLength(3);
-    expect(SYSTEM_SOP_DEFS.map((d) => d.key)).toEqual(['knowledge', 'sop', 'tasks']);
+describe('工作台默认 SOP（4 套预设、独立隔离与对话栏/健康自检动态读取）', () => {
+  it('预装的 4 套默认 SOP 步骤均通过 stepSchema 校验且结构完整', () => {
+    expect(SYSTEM_SOP_DEFS).toHaveLength(4);
+    expect(SYSTEM_SOP_DEFS.map((d) => d.key)).toEqual(['knowledge', 'sop', 'tasks', 'audit']);
     for (const def of SYSTEM_SOP_DEFS) {
       expect(def.title).toBeTruthy();
       expect(def.defaultSteps.length).toBeGreaterThanOrEqual(4);
@@ -22,15 +22,17 @@ describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读�
     }
   });
 
-  it('systemSopKeyForPlaybook 能把 3 套工作台默认 SOP 与普通业务 SOP 清楚隔离', () => {
+  it('systemSopKeyForPlaybook 能把 4 套工作台默认 SOP 与普通业务 SOP 清楚隔离', () => {
     const map = {
       knowledge: '11111111-1111-4111-8111-111111111111',
       sop: '22222222-2222-4222-8222-222222222222',
       tasks: '33333333-3333-4333-8333-333333333333',
+      audit: '44444444-4444-4444-8444-444444444444',
     };
     expect(systemSopKeyForPlaybook(map.knowledge, map)).toBe('knowledge');
     expect(systemSopKeyForPlaybook(map.sop, map)).toBe('sop');
     expect(systemSopKeyForPlaybook(map.tasks, map)).toBe('tasks');
+    expect(systemSopKeyForPlaybook(map.audit, map)).toBe('audit');
     expect(systemSopKeyForPlaybook('99999999-9999-4999-8999-999999999999', map)).toBeNull();
   });
 
@@ -53,6 +55,7 @@ describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读�
   it('ensureSystemDefaultSops 在空工作台幂等补齐 3 套默认 SOP 及设置映射，二次调用零写入', async () => {
     let seq = 0;
     let upserts = 0;
+    let savedKb: Record<string, unknown> = {};
     const playbooks: unknown[] = [];
     const versions: unknown[] = [];
     const mockDb = {
@@ -85,8 +88,12 @@ describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读�
           };
         }
         return {
-          upsert: async () => {
+          select: () => ({
+            maybeSingle: async () => ({ data: { kb: savedKb }, error: null }),
+          }),
+          upsert: async (row: { kb?: Record<string, unknown> }) => {
             upserts += 1;
+            savedKb = row?.kb ?? savedKb;
             return { error: null };
           },
         };
@@ -94,9 +101,9 @@ describe('工作台默认 SOP（3 套预设、独立隔离与对话栏动态读�
     };
 
     const first = await ensureSystemDefaultSops(mockDb as never, 'owner-1', [], {});
-    expect(first.createdPlaybooks).toHaveLength(3);
-    expect(first.createdVersions).toHaveLength(3);
-    expect(Object.keys(first.updatedKb.systemDefaultSops)).toEqual(['knowledge', 'sop', 'tasks']);
+    expect(first.createdPlaybooks).toHaveLength(4);
+    expect(first.createdVersions).toHaveLength(4);
+    expect(Object.keys(first.updatedKb.systemDefaultSops)).toEqual(['knowledge', 'sop', 'tasks', 'audit']);
     expect(upserts).toBe(1);
 
     const second = await ensureSystemDefaultSops(mockDb as never, 'owner-1', first.createdPlaybooks, first.updatedKb);

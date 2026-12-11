@@ -4,8 +4,11 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { StageIcon } from '@/components/workbench/bits';
 import { TaskTitleHover, type TaskCardNode } from '@/components/workbench/TaskCardSheet';
 import {
+  ACTIVE_DAY_END_HOUR,
+  ACTIVE_DAY_START_HOUR,
   GANTT_WIDTH_BOUNDS,
   addDaysIso,
+  assessTaskScheduleGranularity,
   buildTaskForest,
   clampGanttWidths,
   datePartOf,
@@ -43,6 +46,7 @@ export function TaskGantt<T extends GanttTask>({
   nowIso,
   sortKey,
   sortDesc,
+  autoActivateTaskIds,
   renderDateControl,
   renderStatusControl,
   renderPicker,
@@ -54,6 +58,7 @@ export function TaskGantt<T extends GanttTask>({
   nowIso: string;
   sortKey: SortKey;
   sortDesc: boolean;
+  autoActivateTaskIds?: ReadonlySet<string> | undefined;
   renderDateControl: (task: T) => ReactNode;
   renderStatusControl?: ((task: T) => ReactNode) | undefined;
   renderPicker?: (task: T) => ReactNode;
@@ -61,6 +66,7 @@ export function TaskGantt<T extends GanttTask>({
 }) {
   const wb = useWorkbench();
   const [scale, setScale] = useState<GanttScale>('day');
+  const [fullDayHours, setFullDayHours] = useState(false);
   const [anchorDate, setAnchorDate] = useState(today);
   const [widths, setWidths] = useState<GanttLayoutWidths>(() => clampGanttWidths());
   const [dragging, setDragging] = useState<'left' | number | null>(null);
@@ -160,7 +166,13 @@ export function TaskGantt<T extends GanttTask>({
   });
   const allParentIds = groupForests.flatMap((x) => x.parentIds);
   const anyExpandedParent = allParentIds.some((id) => !collapsedIds.has(id));
-  const win = ganttWindow(allTasks, scale, anchorDate, today);
+  const win = ganttWindow(
+    allTasks,
+    scale,
+    anchorDate,
+    today,
+    scale === 'hour' && !fullDayHours ? { startHour: ACTIVE_DAY_START_HOUR, endHour: ACTIVE_DAY_END_HOUR } : undefined,
+  );
   const timelineWidth = win.cols.length * colWidth;
   const leftStyle = { width: `${effectiveLeftWidth}px`, minWidth: `${effectiveLeftWidth}px` };
   const timelineStyle = {
@@ -174,7 +186,9 @@ export function TaskGantt<T extends GanttTask>({
   const currentHour = nowIso.slice(11, 13);
 
   const stepDays = scale === 'day' ? 7 : 1;
-  const rangeLabel = scale === 'hour' ? `${win.anchorDate}（00:00–23:00）` : `${win.startDate.slice(5)} ~ ${win.endDate.slice(5)}`;
+  const rangeLabel = scale === 'hour'
+    ? `${win.anchorDate}（${fullDayHours ? '00:00–23:00' : '09:00–23:00 活跃时段'}）`
+    : `${win.startDate.slice(5)} ~ ${win.endDate.slice(5)}`;
   const colField = scale === 'day' ? 'dayColWidth' : 'hourColWidth';
   const defaultCol = scale === 'day' ? GANTT_WIDTH_BOUNDS.dayDefault : GANTT_WIDTH_BOUNDS.hourDefault;
 
@@ -197,9 +211,19 @@ export function TaskGantt<T extends GanttTask>({
               onClick={() => setScale('hour')}
               className={`rounded-md px-2.5 py-1 transition-colors ${scale === 'hour' ? 'bg-card font-medium text-primary shadow-xs' : 'text-muted-foreground hover:text-foreground'}`}
             >
-              按小时（单日 24h）
+              按小时（09–23）
             </button>
           </div>
+          {scale === 'hour' && (
+            <button
+              type="button"
+              data-testid="gantt-toggle-fullday"
+              onClick={() => setFullDayHours((v) => !v)}
+              className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              {fullDayHours ? '切回 09–23 活跃段' : '展开 00–23 全天'}
+            </button>
+          )}
           <div className="inline-flex items-center overflow-hidden rounded-lg border border-border bg-background">
             <button type="button" aria-label="上一段时间" onClick={() => setAnchorDate((d) => addDaysIso(d, -stepDays))} className="px-2 py-1 text-muted-foreground hover:bg-muted hover:text-foreground">
               <ChevronLeft className="size-3.5" />
@@ -254,6 +278,9 @@ export function TaskGantt<T extends GanttTask>({
           <span className="inline-flex items-center gap-1"><span className="size-2 rounded-full bg-primary" />AI 在做</span>
           <span className="inline-flex items-center gap-1"><span className="size-2 rounded-full bg-success" />已完成</span>
           <span className="inline-flex items-center gap-1"><span className="size-2 rounded-full bg-destructive" />已逾期</span>
+          {autoActivateTaskIds && autoActivateTaskIds.size > 0 && (
+            <span className="inline-flex items-center gap-1">⏰ 自动激活</span>
+          )}
         </div>
       </div>
 
@@ -329,8 +356,14 @@ export function TaskGantt<T extends GanttTask>({
 
                 {rows.map(({ task: t, depth, stats, hasChildren, subtreeIds }) => {
                   const isCollapsed = collapsedIds.has(t.id);
+                  const isAutoActivate = Boolean(autoActivateTaskIds?.has(t.id));
                   const bar = ganttBarOf(t, win.startMs, win.endMs);
                   const schedLabel = formatScheduleLabel(t.startAt, t.dueDate, today, nowIso, t.stage);
+                  const gran = assessTaskScheduleGranularity(
+                    { startAt: t.startAt ?? null, dueDate: t.dueDate ?? null, workflowStatus: t.workflowStatus ?? null, status: t.stage === 'done' ? 'done' : 'running', isSample: t.sample },
+                    { hasChildren },
+                  );
+                  const coarseTag = !gran.ok && gran.issue === 'too_broad' && gran.durationHours ? ` · ⚠️${gran.durationHours}h太泛` : '';
                   const rollupSpan = !bar && subtreeIds.length > 0
                     ? subtreeIds
                         .map((id) => {
@@ -432,18 +465,24 @@ export function TaskGantt<T extends GanttTask>({
                                 type="button"
                                 onClick={() => onOpenCard(t.id)}
                                 style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
-                                className={`relative z-10 flex h-6 items-center truncate rounded-md px-2 text-left text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
+                                className={`relative z-10 flex h-6 items-center overflow-hidden rounded-md px-2 text-left text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${!gran.ok ? 'ring-1 ring-amber-400/90' : ''} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
                               >
-                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
+                                {isAutoActivate && (
+                                  <span data-testid="gantt-auto-activate-icon" title="已开启到点自动激活" aria-label="到点自动激活" className="mr-1 shrink-0">⏰</span>
+                                )}
+                                <span className="min-w-0 truncate">{wb.mask(t.title)} · {schedLabel}{coarseTag}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
                               </button>
                             ) : (
                               <Link
                                 to="/tasks/$id"
                                 params={{ id: t.id }}
                                 style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
-                                className={`relative z-10 flex h-6 items-center truncate rounded-md px-2 text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
+                                className={`relative z-10 flex h-6 items-center overflow-hidden rounded-md px-2 text-[11px] font-medium shadow-xs transition-opacity ${barTone(t, today, nowIso)} ${!gran.ok ? 'ring-1 ring-amber-400/90' : ''} ${bar.clampedLeft ? 'rounded-l-none' : ''} ${bar.clampedRight ? 'rounded-r-none' : ''}`}
                               >
-                                <span className="truncate">{wb.mask(t.title)} · {schedLabel}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
+                                {isAutoActivate && (
+                                  <span data-testid="gantt-auto-activate-icon" title="已开启到点自动激活" aria-label="到点自动激活" className="mr-1 shrink-0">⏰</span>
+                                )}
+                                <span className="min-w-0 truncate">{wb.mask(t.title)} · {schedLabel}{coarseTag}{isCollapsed && stats.total > 0 ? ` · 含 ${stats.total} 子` : ''}</span>
                               </Link>
                             )}
                           </TaskTitleHover>

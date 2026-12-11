@@ -1,7 +1,7 @@
 // 任务的“每种状态 × 每种操作”全量枚举：每一格写明允许（ok）、原样不动（same）还是拒绝（no），
 // 并对所有格子检查不变量。新增状态或操作时，这张表必须跟着补，否则测试会失败。
 import { describe, expect, it } from 'vitest';
-import { applyAction, initialTask, resolveAskChecks, systemActionSchema, upgradeState, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
+import { applyAction, initialTask, isTaskLeaseStale, resolveAskChecks, systemActionSchema, TASK_LEASE_TTL_MS, upgradeState, userActionSchema, type TaskAction, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
 
 const SOP = '11111111-1111-4111-8111-111111111111';
 const M = '22222222-2222-4222-8222-222222222222';
@@ -62,6 +62,7 @@ const ACTIONS: Record<string, (s: TaskState) => TaskAction> = {
   resolve: (s) => { const d = openDecision(s); return { type: 'resolve', id: d?.id ?? 'none', option: d?.options[0]?.id ?? 'confirm' }; },
   edit: (s) => ({ type: 'edit', stepId: current(s), content: '人改的' }),
   editItem: (s) => ({ type: 'editItem', stepId: current(s), itemId: `${current(s)}-1`, body: '人改的一条' }),
+  restoreItemPrev: (s) => ({ type: 'restoreItemPrev', stepId: current(s), itemId: `${current(s)}-1` }),
   checkItem: (s) => ({ type: 'checkItem', stepId: current(s), itemId: `${current(s)}-1`, ok: true }),
   itemImages: (s) => ({ type: 'itemImages', stepId: current(s), itemId: `${current(s)}-1`, images: [PIC] }),
   redo: (s) => ({ type: 'redo', stepId: current(s), note: '再口语一点' }),
@@ -372,5 +373,79 @@ describe('步骤开始前 ask 智能去重关卡', () => {
     );
     expect(withHeld.status).toBe('waiting');
     expect(withHeld.decisions.find((d) => d.id === 'input-s1')).toBeDefined();
+  });
+
+  it('tracks prevBody alongside immutable original, restores previous version, and enforces workingSince lease', () => {
+    const claimed = applyAction(doingA, { type: 'claim', target: 'a' });
+    expect(typeof claimed.workingSince).toBe('string');
+    expect(isTaskLeaseStale(claimed, Date.now())).toBe(false);
+    expect(isTaskLeaseStale(claimed, Date.now() + TASK_LEASE_TTL_MS + 1000)).toBe(true);
+
+    const out = applyAction(claimed, {
+      type: 'output',
+      payload: {
+        stepId: 'a',
+        title: '成果a',
+        summary: '摘要',
+        content: '',
+        items: [{ title: '卡1', body: '初稿正文' }],
+        questions: [],
+        engineLabel: 'Antigravity · Gemini 4 Neon',
+      },
+    });
+    expect(out.workingSince).toBeNull();
+    expect(out.outputs[0]?.engineLabel).toBe('Antigravity · Gemini 4 Neon');
+    expect(out.outputs[0]?.items[0]?.engineLabel).toBe('Antigravity · Gemini 4 Neon');
+
+    const v2 = applyAction(out, { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '第二次改稿', engineLabel: 'Antigravity · Gemini 4 Neon' });
+    const v3 = applyAction(v2, { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '第三次改稿' });
+    const item3 = v3.outputs[0]!.items[0]!;
+    expect(item3.original).toBe('初稿正文');
+    expect(item3.prevBody).toBe('第二次改稿');
+    expect(item3.body).toBe('第三次改稿');
+
+    const restored = applyAction(v3, { type: 'restoreItemPrev', stepId: 'a', itemId: 'a-1' });
+    const itemRestored = restored.outputs[0]!.items[0]!;
+    expect(itemRestored.body).toBe('第二次改稿');
+    expect(itemRestored.original).toBe('初稿正文');
+    expect(itemRestored.prevBody).toBeUndefined();
+  });
+
+  it('attaches images directly on output items and replaces or clears them via editItem', () => {
+    const img1 = { name: 'desktop-shot.jpg', dataUrl: 'data:image/jpeg;base64,/9j/4AAQ' };
+    const img2 = { name: 'mindmap.png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' };
+    const claimed = applyAction(doingA, { type: 'claim', target: 'a' });
+    const out = applyAction(claimed, {
+      type: 'output',
+      payload: {
+        stepId: 'a',
+        title: '带图成果',
+        summary: '含实拍与脑图',
+        content: '',
+        items: [{ title: '卡1', body: '成稿正文', images: [img1] }],
+        questions: [],
+      },
+    });
+    expect(out.outputs[0]?.items[0]?.images).toEqual([img1]);
+    expect(out.outputs[0]?.items[0]?.imagesAsk).toBeUndefined();
+
+    const swapped = applyAction(out, {
+      type: 'editItem',
+      stepId: 'a',
+      itemId: 'a-1',
+      body: '修改后正文',
+      images: [img2],
+    });
+    expect(swapped.outputs[0]?.items[0]?.images).toEqual([img2]);
+    expect(swapped.outputs[0]?.items[0]?.imagesAsk).toBeUndefined();
+
+    const cleared = applyAction(swapped, {
+      type: 'editItem',
+      stepId: 'a',
+      itemId: 'a-1',
+      body: '纯文正文',
+      images: [],
+    });
+    expect(cleared.outputs[0]?.items[0]?.images).toBeUndefined();
   });
 });

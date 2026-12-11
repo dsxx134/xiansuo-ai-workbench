@@ -8,21 +8,19 @@ import { ConfirmDelete } from './ConfirmDelete';
 import { ExternalSyncDialog, type SplitTransferPayload } from './ExternalSyncDialog';
 import { LargeFileSplitDialog, type SplitInitialFile } from './LargeFileSplitDialog';
 import { AiRenameDialog } from './AiRenameDialog';
+import { useKnowledgeIntake } from '@/hooks/use-knowledge-intake';
 import { getExternalSyncStatusFn } from '@/lib/connectors/external-sync.functions';
 import { useQuery } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
-import { parseDocumentBytes } from '@/lib/doc-parser';
-import { isImageFile } from '@/lib/image-upload';
-import { KNOWLEDGE_ACCEPT, MAX_CHARS, UNSORTED, cleanCategory, isImageFileName } from '@/lib/knowledge';
-import { LARGE_FILE_MAX_BYTES } from '@/lib/large-file-split';
+import { KNOWLEDGE_ACCEPT, UNSORTED, cleanCategory } from '@/lib/knowledge';
 import { useWorkbench, type Material } from '@/lib/workbench-store';
 
 interface Suggestion { category: string; isNewFolder: boolean; reason: string; alternatives: string[] }
-interface OverCapPending { id: string; name: string; title: string; totalChars: number; fullText: string }
 
 // 知识库快捷工具栏：从零新建文件夹、新建文件（含 AI 归档建议）、回收站（恢复/彻底删除）。
 export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCategory, onPrefillConsumed }: { disabled: boolean; openTrash: boolean; onToggleTrash: () => void; prefillCategory?: string | null; onPrefillConsumed?: () => void }) {
   const wb = useWorkbench();
+  const intake = useKnowledgeIntake();
   const [mode, setMode] = useState<'none' | 'folder' | 'file'>('none');
   const [folderPath, setFolderPath] = useState('');
   const [title, setTitle] = useState('');
@@ -31,8 +29,6 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
   const [suggesting, setSuggesting] = useState(false);
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState('');
-  const [overCapList, setOverCapList] = useState<OverCapPending[]>([]);
   const [syncOpen, setSyncOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitInitial, setSplitInitial] = useState<SplitInitialFile | null>(null);
@@ -77,89 +73,14 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
     const ok = await wb.createKnowledgeFile({ title: title.trim(), content: content.trim(), category: category.trim() });
     setSaving(false);
     if (ok) {
+      void intake.commitIntake({ skipRefresh: true });
       toast.success(`已保存到「${cleanCategory(category) || UNSORTED}」`);
       setTitle(''); setContent(''); setCategory(''); setSuggestion(null); setMode('none');
     }
   };
 
-  const handleUploadPick = async (list: File[]) => {
-    if (!list.length || uploading) return;
-    if (!wb.userId) { wb.askLogin('登录后才能上传资料'); return; }
-    for (let i = 0; i < list.length; i += 1) {
-      const file = list[i]!;
-      setUploading(`正在读取 ${file.name}（${i + 1}/${list.length}）…`);
-      try {
-        if (isImageFile(file) || isImageFileName(file.name)) {
-          await wb.addFile(file, { category: cleanCategory(category) });
-          continue;
-        }
-        if (file.size > LARGE_FILE_MAX_BYTES) {
-          toast.error(`「${file.name}」超过 50 MB 上限，请先分割或缩小后再导入`);
-          continue;
-        }
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const parsed = await parseDocumentBytes(file.name, bytes);
-        if (parsed.kind !== 'ok') {
-          toast.error('message' in parsed ? parsed.message : `「${file.name}」没有读出文字`);
-          continue;
-        }
-        const title = file.name.replace(/\.[^.]+$/, '').slice(0, 120) || '上传文档';
-        if (parsed.overCap) {
-          setOverCapList((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${i}`,
-              name: file.name,
-              title,
-              totalChars: parsed.totalChars,
-              fullText: parsed.text,
-            },
-          ]);
-          continue;
-        }
-        const ok = await wb.createKnowledgeFile({
-          title,
-          content: parsed.text,
-          category: cleanCategory(category),
-          source: `上传文件：${file.name}`.slice(0, 200),
-          path: file.name.slice(0, 300),
-        });
-        if (ok) toast.success(`已读取「${file.name}」并存入知识库`);
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : `「${file.name}」读取失败`);
-      }
-    }
-    setUploading('');
-  };
-
-  const saveTruncated = async (item: OverCapPending) => {
-    setSaving(true);
-    const ok = await wb.createKnowledgeFile({
-      title: item.title,
-      content: item.fullText.slice(0, MAX_CHARS),
-      category: '',
-      source: `上传文件（前4万字）：${item.name}`.slice(0, 200),
-      path: item.name.slice(0, 300),
-    });
-    setSaving(false);
-    if (ok) {
-      setOverCapList((prev) => prev.filter((x) => x.id !== item.id));
-      toast.success(`已暂存「${item.title}」的开头 4 万字`);
-    }
-  };
-
-  const onPasteImage = (e: React.ClipboardEvent) => {
-    const imgs = Array.from(e.clipboardData.items)
-      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
-      .map((it) => it.getAsFile())
-      .filter((f): f is File => !!f);
-    if (!imgs.length) return;
-    e.preventDefault();
-    void handleUploadPick(imgs);
-  };
-
   return (
-    <div className="mb-4 space-y-3" onPaste={onPasteImage}>
+    <div className="mb-4 space-y-3" onPaste={(e) => { intake.intakePastedImages(e, { category }); }}>
       <input
         ref={uploadRef}
         type="file"
@@ -170,22 +91,22 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
           e.currentTarget.value = '';
-          void handleUploadPick(files);
+          void intake.intakeFiles(files, { category });
         }}
       />
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" size="sm" variant={mode === 'file' ? 'default' : 'outline'} disabled={disabled || !!uploading} onClick={() => setMode(mode === 'file' ? 'none' : 'file')}>
+        <Button type="button" size="sm" variant={mode === 'file' ? 'default' : 'outline'} disabled={disabled || !!intake.uploading} onClick={() => setMode(mode === 'file' ? 'none' : 'file')}>
           <FilePlus2 className="size-3.5" />新建文件
         </Button>
-        <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => uploadRef.current?.click()} data-testid="kb-upload-btn" title="直接上传产品海报 PNG/JPG、PDF、Word、PPT、Excel、Markdown 等源文件，也支持直接 Ctrl+V / Cmd+V 粘贴截图">
-          {uploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-          {uploading ? uploading : '上传文档 / 图片'}
+        <Button type="button" size="sm" variant="outline" disabled={disabled || !!intake.uploading} onClick={() => uploadRef.current?.click()} data-testid="kb-upload-btn" title="直接上传产品海报 PNG/JPG、PDF、Word、PPT、Excel、Markdown 等源文件，也支持直接 Ctrl+V / Cmd+V 粘贴截图">
+          {intake.uploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+          {intake.uploading ? intake.uploading : '上传文档 / 图片'}
         </Button>
-        <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled || !!uploading} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
+        <Button type="button" size="sm" variant={mode === 'folder' ? 'default' : 'outline'} disabled={disabled || !!intake.uploading} onClick={() => setMode(mode === 'folder' ? 'none' : 'folder')}>
           <FolderPlus className="size-3.5" />新建文件夹
         </Button>
         {extSync.data?.available && (
-          <Button type="button" size="sm" variant="outline" disabled={disabled || !!uploading} onClick={() => setSyncOpen(true)} data-testid="feishu-open">
+          <Button type="button" size="sm" variant="outline" disabled={disabled || !!intake.uploading} onClick={() => setSyncOpen(true)} data-testid="feishu-open">
             <BookOpen className="size-3.5" />
             从外部同步
           </Button>
@@ -194,7 +115,7 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
           type="button"
           size="sm"
           variant="outline"
-          disabled={disabled || !!uploading}
+          disabled={disabled || !!intake.uploading}
           onClick={() => { setSplitInitial(null); setSplitOpen(true); }}
           data-testid="kb-split-open"
         >
@@ -205,7 +126,7 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
           type="button"
           size="sm"
           variant="outline"
-          disabled={disabled || !!uploading}
+          disabled={disabled || !!intake.uploading}
           onClick={() => setAiRenameOpen(true)}
           data-testid="kb-ai-rename-open"
         >
@@ -235,12 +156,12 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
         {aiRenameOpen && (
           <AiRenameDialog open onOpenChange={setAiRenameOpen} />
         )}
-        <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled || !!uploading} onClick={onToggleTrash} className="ml-auto">
+        <Button type="button" size="sm" variant={openTrash ? 'secondary' : 'ghost'} disabled={disabled || !!intake.uploading} onClick={onToggleTrash} className="ml-auto">
           <Trash2 className="size-3.5" />回收站{wb.trashedMaterials.length > 0 ? `（${wb.trashedMaterials.length}）` : ''}
         </Button>
       </div>
 
-      {overCapList.map((item) => (
+      {intake.overCapList.map((item) => (
         <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-3.5 text-xs text-attention-foreground" role="status">
           <div className="min-w-0 flex-1">
             <p className="font-semibold">「{item.name}」约 {(item.totalChars / 10000).toFixed(1)} 万字，超过了单份 4 万字上限</p>
@@ -252,7 +173,7 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
               size="sm"
               disabled={saving}
               onClick={() => {
-                setOverCapList((prev) => prev.filter((x) => x.id !== item.id));
+                intake.dismissOverCap(item.id);
                 setSplitInitial({ name: item.name, text: item.fullText });
                 setSplitOpen(true);
               }}
@@ -260,8 +181,21 @@ export function KnowledgeToolbar({ disabled, openTrash, onToggleTrash, prefillCa
               <Scissors className="size-3.5" />
               进入对话拆分
             </Button>
-            <Button type="button" size="sm" variant="outline" className="bg-card" disabled={saving} onClick={() => void saveTruncated(item)}>仅存前 4 万字</Button>
-            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOverCapList((prev) => prev.filter((x) => x.id !== item.id))}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="bg-card"
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                await intake.saveTruncatedDoc(item);
+                setSaving(false);
+              }}
+            >
+              仅存前 4 万字
+            </Button>
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => intake.dismissOverCap(item.id)}>
               <X className="size-3.5" />
             </Button>
           </div>

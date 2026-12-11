@@ -1,11 +1,15 @@
 import { defineTool } from '@lovable.dev/mcp-js';
 import { z } from 'zod';
 import { skillRefSchema } from '../../skills';
+import { EXECUTION_STYLES } from '../../workbench-engine';
 import { withCaller } from '../run';
 
 const stepDraftSchema = z.object({
   title: z.string().min(1).max(120),
   detail: z.string().max(2000),
+  goal: z.string().max(400).optional(),
+  acceptance: z.array(z.string().min(1).max(200)).max(8).optional(),
+  executionStyle: z.enum(EXECUTION_STYLES).optional(),
   kind: z.enum(['work', 'publish', 'contact', 'spend']).default('work'),
   requiresConfirmation: z.boolean().default(false),
   pauseOnQuestion: z.boolean().default(false),

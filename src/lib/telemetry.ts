@@ -7,6 +7,7 @@ export const DEFAULT_CLOUD_SYNC_URL = 'https://work.xiansuoai.com';
 export const TELEMETRY_HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000;
 export const TELEMETRY_MAX_QUEUE = 300;
 export const TELEMETRY_MAX_BATCH = 80;
+export const TELEMETRY_MAX_META_KEYS = 12;
 
 const ALLOWED_META_KEYS = new Set([
   'kind',
@@ -20,6 +21,23 @@ const ALLOWED_META_KEYS = new Set([
   'view',
   'action',
   'strategy',
+  'engine',
+  'model',
+  'placeholders',
+  'excessive',
+  'bannedMd',
+  'diffPct',
+  'lazy',
+  'truncated',
+  'prefs',
+  'skills',
+  'fallback',
+  'dwellMs',
+  'edited',
+  'redos',
+  'backs',
+  'firstPass',
+  'superseded',
 ]);
 
 const SAFE_META_STR_RE = /^[a-zA-Z0-9_.:/-]{1,48}$/;
@@ -43,7 +61,7 @@ export function sanitizeTelemetryMeta(
   const out: Record<string, string | number | boolean> = {};
   let keys = 0;
   for (const [k, v] of Object.entries(raw)) {
-    if (keys >= 8) break;
+    if (keys >= TELEMETRY_MAX_META_KEYS) break;
     if (!ALLOWED_META_KEYS.has(k)) continue;
     if (typeof v === 'boolean') {
       out[k] = v;

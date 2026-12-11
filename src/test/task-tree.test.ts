@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GANTT_WIDTH_BOUNDS, MAX_TASK_DEPTH, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, defaultWorkflowStatus, deferScheduleToTomorrow, effectiveTaskWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, groupResultsByStep, isTerminalWorkflowStatus, parentRollupOf, parseCol, parseMode, partitionTreesByDone, resolveWorkflowStatus, scheduleBucketOf, setTaskViewRule, settleTaskProposal, sopProgressSummary, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, todayDueTasks, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
+import { ACTIVE_DAY_END_HOUR, ACTIVE_DAY_START_HOUR, GANTT_WIDTH_BOUNDS, MAX_ATOMIC_SCHEDULE_HOURS, MAX_DAILY_FOCUS_HOURS, MAX_TASK_DEPTH, TASK_SCHEDULE_RULES_PROMPT, UNGROUPED, WORKFLOW_STATUSES, addHoursIso, ancestorPath, assessTaskScheduleGranularity, buildHourlyPresets, buildTaskForest, canReparent, clampGanttWidths, countActiveFilters, dateBucketOf, dayPeriodOf, defaultWorkflowStatus, deferScheduleToTomorrow, detectCoarseSchedules, detectScheduleOverlaps, detectScheduleRationalityIssues, effectiveTaskWorkflowStatus, filterTasks, flattenForest, flattenGroups, formatScheduleLabel, ganttBarOf, ganttWindow, getTaskViewRule, groupOrdered, groupResultsByStep, isTerminalWorkflowStatus, parentRollupOf, parentScheduleEnvelopeOf, parseCol, parseMode, partitionTreesByDone, resolveWorkflowStatus, scheduleBucketOf, scheduleDurationHours, setTaskViewRule, settleTaskProposal, sopProgressSummary, sortRows, sortTasksBy, applyChanges, changedIds, groupByTurn, groupNested, groupTasks, layoutChangeSchema, parseDims, sortTasks, stageOf, tasksViewPrefSchema, todayDueTasks, turnOf, type Layout, type TreeTask } from '@/lib/task-tree';
 import { PRESET_CATEGORIES, buildTree, relateFolder, withPresets } from '@/lib/knowledge';
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -508,5 +508,158 @@ describe('任务清单：HiFox 风格工作流状态与视图偏好保存', () =
     const l1Canceled = task(10, 'confirm', '2026-12-09', { workflowStatus: 'canceled' });
     expect(parentRollupOf([l1Canceled, l2a], id(10), today).state).toBe('none');
     expect(effectiveTaskWorkflowStatus(l1Canceled, [l1Canceled, l2a], today)).toBe('canceled');
+  });
+
+  it('小时排期细化纯规则：单卡 <=3h 校验、09-23 活跃甘特窗、L1 母任务豁免与包络汇总、同日小时撞车检测', () => {
+    const today = '2026-12-10';
+    // 1. 预设全是 1–2 小时精确时段，无 09:00–23:00 或 >3h 大块
+    const presets = buildHourlyPresets(today, new Date(2026, 11, 10, 10, 15));
+    expect(presets.length).toBeGreaterThanOrEqual(6);
+    for (const p of presets) {
+      const dur = scheduleDurationHours(p.startAt, p.dueDate);
+      expect(dur).toBeGreaterThanOrEqual(1);
+      expect(dur).toBeLessThanOrEqual(MAX_ATOMIC_SCHEDULE_HOURS);
+    }
+
+    // 2. 活跃小时甘特窗 09:00–23:00（15 列，带上午/下午/晚间标记），默认调用仍保持 24h 兼容
+    const activeWin = ganttWindow([], 'hour', today, today, { startHour: ACTIVE_DAY_START_HOUR, endHour: ACTIVE_DAY_END_HOUR });
+    expect(activeWin.cols).toHaveLength(15);
+    expect(activeWin.cols[0]).toMatchObject({ label: '09:00', sub: '上午' });
+    expect(activeWin.cols.find((c) => c.label === '14:00')?.sub).toBe('下午');
+    expect(activeWin.cols.find((c) => c.label === '19:00')?.sub).toBe('晚间');
+    expect(dayPeriodOf('2026-12-10T10:00')).toBe('morning');
+    expect(dayPeriodOf('2026-12-10T15:00')).toBe('afternoon');
+    expect(dayPeriodOf('2026-12-10T20:00')).toBe('evening');
+
+    // 3. 原子任务 09:00–23:00（14h）与缺小时纯日期均被判太泛；<=3h 放行；L1 母任务有子任务时放行
+    expect(
+      assessTaskScheduleGranularity({ startAt: '2026-12-10T09:00', dueDate: '2026-12-10T23:00', status: 'running' }),
+    ).toMatchObject({ ok: false, issue: 'too_broad', durationHours: 14 });
+    expect(
+      assessTaskScheduleGranularity({ startAt: '2026-12-10', dueDate: '2026-12-10', status: 'running' }),
+    ).toMatchObject({ ok: false, issue: 'missing_hour' });
+    expect(
+      assessTaskScheduleGranularity({ startAt: '2026-12-10T14:00', dueDate: '2026-12-10T16:00', status: 'running' }),
+    ).toMatchObject({ ok: true, issue: null, durationHours: 2 });
+    expect(
+      assessTaskScheduleGranularity(
+        { startAt: '2026-12-10T09:00', dueDate: '2026-12-10T23:00', status: 'running' },
+        { hasChildren: true },
+      ),
+    ).toMatchObject({ ok: true, issue: null });
+
+    // 4. 批量检测泛排期与同日小时撞车（已完成/取消/L1母任务不误报）
+    const candidates = [
+      { id: id(1), title: 'L1发售母任务', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T23:00' },
+      { id: id(2), title: 'L2发海报', parentId: id(1), status: 'confirming', startAt: '2026-12-10T10:00', dueDate: '2026-12-10T12:00' },
+      { id: id(3), title: 'L2写朋友圈', parentId: id(1), status: 'confirming', startAt: '2026-12-10T11:00', dueDate: '2026-12-10T13:00' },
+      { id: id(4), title: '泛排期原子卡', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T23:00' },
+      { id: id(5), title: '已完成泛卡', status: 'done', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T23:00' },
+    ];
+    expect(detectCoarseSchedules(candidates).map((x) => x.id)).toEqual([id(4)]);
+    const overlaps = detectScheduleOverlaps(candidates);
+    expect(overlaps).toHaveLength(1);
+    expect(overlaps[0]).toMatchObject({ dateKey: '2026-12-10', overlapWindow: '11:00–12:00' });
+
+    // 5. L1 母任务时间包络自动汇总下级子任务最早开始到最晚截止
+    const env = parentScheduleEnvelopeOf(
+      [
+        { id: id(1), parentId: null, startAt: null, dueDate: null, workflowStatus: null },
+        { id: id(2), parentId: id(1), startAt: '2026-12-10T10:00', dueDate: '2026-12-10T12:00', workflowStatus: null },
+        { id: id(3), parentId: id(1), startAt: '2026-12-10T20:00', dueDate: '2026-12-10T22:00', workflowStatus: null },
+      ],
+      id(1),
+    );
+    expect(env).toEqual({ startAt: '2026-12-10T10:00', dueDate: '2026-12-10T22:00', childCount: 2 });
+  });
+
+  it('排期合理性 5 条规则：单日超载、硬锚点缺缓冲、前后置倒挂、逾期扎堆、晚间高脑力及健康排期零误报', () => {
+    const nowMs = new Date(2026, 11, 10, 8, 30).getTime(); // 2026-12-10 08:30 本地时间
+
+    // 1. daily_overload：单日原子工时 > 7h 报警（L1 母任务不重复计数）
+    const overloadIssues = detectScheduleRationalityIssues(
+      [
+        { id: id(1), title: '12-10｜母任务', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T21:00' },
+        { id: id(2), title: '12-10｜客户访谈A', parentId: id(1), status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T11:00' },
+        { id: id(3), title: '12-10｜客户访谈B', parentId: id(1), status: 'confirming', startAt: '2026-12-10T11:00', dueDate: '2026-12-10T13:00' },
+        { id: id(4), title: '12-10｜社群答疑', status: 'confirming', startAt: '2026-12-10T14:00', dueDate: '2026-12-10T16:00' },
+        { id: id(5), title: '12-10｜私域回访', status: 'confirming', startAt: '2026-12-10T16:00', dueDate: '2026-12-10T18:00' },
+      ],
+      nowMs,
+    );
+    expect(MAX_DAILY_FOCUS_HOURS).toBe(7);
+    expect(overloadIssues.some((x) => x.kind === 'daily_overload' && x.severity === 'warn' && x.dateKey === '2026-12-10')).toBe(true);
+    expect(overloadIssues.find((x) => x.kind === 'daily_overload')?.taskIds).toHaveLength(4);
+
+    // 2. anchor_no_buffer：20:00 直播硬锚点前 1h 内结束的筹备/PPT/海报任务触发预警；17:00-19:00 与 22:00-23:00 复盘不误报
+    const anchorIssues = detectScheduleRationalityIssues(
+      [
+        { id: id(10), title: '12-10｜行动营发售', status: 'confirming', startAt: '2026-12-10T17:00', dueDate: '2026-12-10T23:00' },
+        { id: id(11), title: '12-10｜直播备课与PPT终稿', parentId: id(10), status: 'confirming', startAt: '2026-12-10T18:00', dueDate: '2026-12-10T19:30' },
+        { id: id(12), title: '12-10｜行动营正式直播', parentId: id(10), status: 'confirming', startAt: '2026-12-10T20:00', dueDate: '2026-12-10T22:00' },
+      ],
+      nowMs,
+    );
+    expect(anchorIssues.some((x) => x.kind === 'anchor_no_buffer' && x.severity === 'warn')).toBe(true);
+    expect(anchorIssues.find((x) => x.kind === 'anchor_no_buffer')?.taskIds).toEqual([id(12), id(11)]);
+
+    // 3. dependency_inverted：同父任务下 1./2. 序号或 采集->发布 倒挂触发预警
+    const depIssues = detectScheduleRationalityIssues(
+      [
+        { id: id(20), title: '12-10｜短视频批次', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T18:00' },
+        { id: id(21), title: '12-10｜1. 采集竞品案例', parentId: id(20), status: 'confirming', startAt: '2026-12-10T14:00', dueDate: '2026-12-10T16:00' },
+        { id: id(22), title: '12-10｜2. 发布短视频成片', parentId: id(20), status: 'confirming', startAt: '2026-12-10T10:00', dueDate: '2026-12-10T12:00' },
+      ],
+      nowMs,
+    );
+    expect(depIssues.some((x) => x.kind === 'dependency_inverted' && x.severity === 'warn')).toBe(true);
+    expect(depIssues.find((x) => x.kind === 'dependency_inverted')?.taskIds).toEqual([id(21), id(22)]);
+
+    // 4. stale_pileup：>=3 个顺延/逾期任务挤在今日上午 09-12 或 >=2 个历史开始任务重叠，给出今/明/后余量建议
+    const pileupMorning = detectScheduleRationalityIssues(
+      [
+        { id: id(31), title: '12-08｜补写朋友圈A', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T10:00' },
+        { id: id(32), title: '12-09｜补写朋友圈B', status: 'confirming', startAt: '2026-12-10T10:00', dueDate: '2026-12-10T11:00' },
+        { id: id(33), title: '12-09｜客户回访补漏', status: 'confirming', startAt: '2026-12-10T11:00', dueDate: '2026-12-10T12:00' },
+      ],
+      nowMs,
+    );
+    expect(pileupMorning.some((x) => x.kind === 'stale_pileup' && x.severity === 'warn')).toBe(true);
+    expect(pileupMorning.find((x) => x.kind === 'stale_pileup')?.suggestion).toContain('2026-12-11');
+    expect(pileupMorning.find((x) => x.kind === 'stale_pileup')?.suggestion).toContain('2026-12-12');
+
+    const pileupPastOverlap = detectScheduleRationalityIssues(
+      [
+        { id: id(34), title: '历史遗留任务A', status: 'confirming', startAt: '2026-12-08T09:00', dueDate: '2026-12-08T11:00' },
+        { id: id(35), title: '历史遗留任务B', status: 'confirming', startAt: '2026-12-08T10:00', dueDate: '2026-12-08T12:00' },
+      ],
+      nowMs,
+    );
+    expect(pileupPastOverlap.some((x) => x.kind === 'stale_pileup')).toBe(true);
+
+    // 5. late_heavy_work：21:00 后高脑力任务给 info 建议；硬锚点直播不误报
+    const lateIssues = detectScheduleRationalityIssues(
+      [
+        { id: id(41), title: '12-10｜产品架构方案设计', status: 'confirming', startAt: '2026-12-10T21:00', dueDate: '2026-12-10T23:00' },
+        { id: id(42), title: '12-11｜晚间加餐公开课', status: 'confirming', startAt: '2026-12-11T21:00', dueDate: '2026-12-11T22:30' },
+      ],
+      nowMs,
+    );
+    expect(lateIssues).toHaveLength(1);
+    expect(lateIssues[0]).toMatchObject({ kind: 'late_heavy_work', severity: 'info', taskIds: [id(41)] });
+
+    // 6. 健康合理的真实排期零预警零误报
+    const cleanIssues = detectScheduleRationalityIssues(
+      [
+        { id: id(50), title: '12-10｜行动营日推进', status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T22:00' },
+        { id: id(51), title: '12-10｜1. 准备直播PPT与逐字稿', parentId: id(50), status: 'confirming', startAt: '2026-12-10T09:00', dueDate: '2026-12-10T11:00' },
+        { id: id(52), title: '12-10｜2. 定稿社群宣发文案', parentId: id(50), status: 'confirming', startAt: '2026-12-10T14:00', dueDate: '2026-12-10T16:00' },
+        { id: id(53), title: '12-10｜3. 行动营正式直播', parentId: id(50), status: 'confirming', startAt: '2026-12-10T20:00', dueDate: '2026-12-10T22:00' },
+      ],
+      nowMs,
+    );
+    expect(cleanIssues).toEqual([]);
+    expect(TASK_SCHEDULE_RULES_PROMPT).toContain('7 小时');
+    expect(TASK_SCHEDULE_RULES_PROMPT).toContain('1 小时缓冲');
   });
 });

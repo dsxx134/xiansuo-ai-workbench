@@ -58,7 +58,7 @@ export function TuningCard({ taskId, target, taskLabel, compact = false }: { tas
       </div>
       <p className="mt-1 text-xs text-muted-foreground">{taskId ? '把这次的修改沉淀成下次能复用的规则，你确认了才生效。' : '确认后写进对应位置，原话和出处都会保留。'}</p>
       {note && <p className="mt-3 border-l-2 border-primary/30 pl-3 text-sm leading-relaxed text-muted-foreground">{wb.mask(note)}</p>}
-      {open.length > 0 && <ul className="mt-2 divide-y divide-border/70">{open.map((m) => <TuneRow key={m.id} m={m} skills={skills.data ?? []} showTask={!taskId} compact={compact} {...(!taskId && target ? { lockedTarget: target } : {})} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />)}</ul>}
+      {open.length > 0 && <ul className="mt-2 divide-y divide-border/70">{open.map((m) => <TuneRow key={m.id} m={m} skills={skills.data ?? []} showTask={!taskId} compact={compact} {...(taskId ? { fromTask: { id: taskId, label: taskLabel ?? '这件事' } } : {})} />)}</ul>}
       {settled.length > 0 && (
         <ul className="mt-2 space-y-1.5 border-t border-border/70 pt-3 text-xs text-muted-foreground" data-testid="tuning-settled">
           {settled.map((m) => { const t = tuneTarget(m.target); const sig = memorySignal(m.evidence); return (
@@ -96,7 +96,7 @@ function GoLink({ target, fromTask }: { target: TuneTarget; fromTask?: { id: str
   return <Link to={TARGET_PAGE[target]} onClick={() => { if (fromTask) wb.setReturnTo({ taskId: fromTask.id, label: fromTask.label, confirm: false }); }} className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-primary" data-testid="tuning-go">去{TARGET_LABEL[target]}页继续调<ArrowRight className="size-3" /></Link>;
 }
 
-function TuneRow({ m, skills, showTask, compact, lockedTarget, fromTask }: { m: MemoryItem; skills: { id: string; name: string }[]; showTask: boolean; compact?: boolean; lockedTarget?: TuneTarget; fromTask?: { id: string; label: string } }) {
+function TuneRow({ m, skills, showTask, compact, fromTask }: { m: MemoryItem; skills: { id: string; name: string }[]; showTask: boolean; compact?: boolean; fromTask?: { id: string; label: string } }) {
   const wb = useWorkbench();
   const qc = useQueryClient();
   const retarget = useServerFn(retargetTuning); const apply = useServerFn(applyTuning);
@@ -169,7 +169,13 @@ function TuneRow({ m, skills, showTask, compact, lockedTarget, fromTask }: { m: 
       toast.success(`已建好${r.where}`);
       await qc.invalidateQueries({ queryKey: ['saved-skills'] });
     } else {
-      const r = await apply({ data: { id: m.id, rule: text } });
+      const r = await apply({
+        data: {
+          id: m.id,
+          rule: text,
+          ...(target === 'knowledge' && m.target_ref ? { knowledgeCategory: m.target_ref } : {}),
+        },
+      });
       toast.success(`已写进${r.where}`);
       if (target === 'skill') await qc.invalidateQueries({ queryKey: ['saved-skills'] });
     }
@@ -234,22 +240,20 @@ function TuneRow({ m, skills, showTask, compact, lockedTarget, fromTask }: { m: 
       <div className={compact ? 'mt-2.5 flex flex-col gap-2' : 'mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-2'}>
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
           <span className={compact ? 'shrink-0 whitespace-nowrap' : 'ml-1 shrink-0 whitespace-nowrap'}>存到</span>
-          {!lockedTarget && (
-            <select aria-label="存到哪里" value={target} disabled={!!busy} onChange={(e) => {
-              const next = tuneTarget(e.target.value);
-              if (next === 'sop' && !playbook && wb.playbooks.length > 0) { pickPlaybook(wb.playbooks[0]!.id); return; }
-              if (next === 'sop' && wb.playbooks.length === 0) {
-                setCreatingSop(true);
-                const suggested = newSopTitle.trim() || rule.trim().replace(/[，。！？：；].*$/, '').slice(0, 24);
-                setNewSopTitle(suggested);
-                void move('sop', makeNewSopRef(suggested), { playbook: null, step: { id: '', title: '' } });
-                return;
-              }
-              void move(next, '');
-            }} className={sel}>
-              {TUNE_TARGETS.map((t) => <option key={t} value={t}>{TARGET_LABEL[t]}</option>)}
-            </select>
-          )}
+          <select aria-label="存到哪里" data-testid="tuning-target-select" value={target} disabled={!!busy} onChange={(e) => {
+            const next = tuneTarget(e.target.value);
+            if (next === 'sop' && !playbook && wb.playbooks.length > 0) { pickPlaybook(wb.playbooks[0]!.id); return; }
+            if (next === 'sop' && wb.playbooks.length === 0) {
+              setCreatingSop(true);
+              const suggested = newSopTitle.trim() || rule.trim().replace(/[，。！？：；].*$/, '').slice(0, 24);
+              setNewSopTitle(suggested);
+              void move('sop', makeNewSopRef(suggested), { playbook: null, step: { id: '', title: '' } });
+              return;
+            }
+            void move(next, '');
+          }} className={sel}>
+            {TUNE_TARGETS.map((t) => <option key={t} value={t}>{TARGET_LABEL[t]}</option>)}
+          </select>
           {target === 'sop' && (
             <>
               <select
@@ -331,7 +335,24 @@ function TuneRow({ m, skills, showTask, compact, lockedTarget, fromTask }: { m: 
               )}
             </>
           )}
-          {target === 'knowledge' && <span className="rounded-lg bg-muted px-2 py-1.5">{m.target_ref || `调优沉淀/${m.playbook_title || '通用'}`}</span>}
+          {target === 'knowledge' && (() => {
+            const defaultFolder = '业务口径';
+            const fallbackFolder = `调优沉淀/${m.playbook_title || '通用'}`;
+            const curFolder = m.target_ref || defaultFolder;
+            const folderChoices = [...new Set([curFolder, defaultFolder, fallbackFolder, ...wb.kbPaths.filter(Boolean)])];
+            return (
+              <select
+                aria-label="存进哪个文件夹"
+                data-testid="tuning-kb-folder-select"
+                value={curFolder}
+                disabled={!!busy}
+                onChange={(e) => void move('knowledge', e.target.value)}
+                className={sel}
+              >
+                {folderChoices.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+              </select>
+            );
+          })()}
           {isIncrementalNew && <span className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-primary" data-testid="tuning-incremental-badge">增量新建</span>}
         </div>
         <div className="flex flex-wrap items-center gap-1">

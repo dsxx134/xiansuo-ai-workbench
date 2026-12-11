@@ -6,6 +6,7 @@ import {
   SYSTEM_SOP_DEFS,
   freshDefaultSteps,
   systemSopDefByKey,
+  systemSopKeyForPlaybook,
   type SystemSopDef,
   type SystemSopKey,
   type SystemSopMap,
@@ -13,6 +14,17 @@ import {
 import { normalizeSteps, stepSchema, type WorkflowStep } from './workbench-engine';
 
 const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
+
+export function systemDefaultSopIdSet(rawKb: unknown): Set<string> {
+  const kb = kbShape.parse(rawKb ?? {});
+  return new Set(Object.values(kb.systemDefaultSops ?? {}).filter((id): id is string => Boolean(id)));
+}
+
+export function isSystemDefaultSopId(playbookId: string, rawKb: unknown): boolean {
+  if (!playbookId) return false;
+  const kb = kbShape.parse(rawKb ?? {});
+  return systemSopKeyForPlaybook(playbookId, kb.systemDefaultSops) !== null;
+}
 
 export interface PlaybookLite {
   id: string;
@@ -92,12 +104,10 @@ export async function ensureSystemDefaultSops(
     changed = true;
   }
 
-  const updatedKb = kbShape.parse({ ...kb, systemDefaultSops: nextMap });
+  let updatedKb = kbShape.parse({ ...kb, systemDefaultSops: nextMap });
   if (changed) {
-    await db.from('workbench_settings').upsert({
-      owner_id: userId,
-      kb: json(updatedKb),
-    });
+    const { patchKb } = await import('./kb-settings.server');
+    updatedKb = await patchKb(db, userId, { systemDefaultSops: nextMap });
   }
 
   return { map: nextMap, createdPlaybooks, createdVersions, updatedKb };

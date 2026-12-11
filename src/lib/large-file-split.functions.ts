@@ -26,14 +26,17 @@ export const planLargeFileSplitFn = createServerFn({ method: 'POST' })
     history: z.array(z.object({ role: z.enum(['user', 'assistant']), text: z.string().max(1000) })).max(12).default([]),
     knownCategories: z.array(z.string().max(130)).max(60).default([]),
   }).parse(d))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const { planLargeFileSplit } = await import('./large-file-split.server');
-    return planLargeFileSplit({
-      inspection: data.inspection as LargeFileInspection,
-      instruction: data.instruction,
-      history: data.history,
-      knownCategories: data.knownCategories,
-    });
+    return planLargeFileSplit(
+      { db: context.supabase, userId: context.userId },
+      {
+        inspection: data.inspection as LargeFileInspection,
+        instruction: data.instruction,
+        history: data.history,
+        knownCategories: data.knownCategories,
+      },
+    );
   });
 
 export const distillSplitSliceFn = createServerFn({ method: 'POST' })
@@ -45,9 +48,9 @@ export const distillSplitSliceFn = createServerFn({ method: 'POST' })
     rawSlice: z.string().min(1).max(MAX_CHARS),
     instruction: z.string().max(600).default(''),
   }).parse(d))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const { distillSplitSlice } = await import('./large-file-split.server');
-    return { distilled: await distillSplitSlice(data) };
+    return { distilled: await distillSplitSlice({ db: context.supabase, userId: context.userId }, data) };
   });
 
 export const commitLargeFileSplitFn = createServerFn({ method: 'POST' })

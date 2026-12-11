@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, FileOutput, GitBranch, Hand, HelpCircle, Inbox, Pencil, ShieldAlert, Trash2, UserCheck, Wrench, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, FileOutput, GitBranch, Hand, HelpCircle, Inbox, ListChecks, Pencil, ShieldAlert, Target, Trash2, UserCheck, Wrench } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,11 +6,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { OUTPUT_KINDS, stepSchema, type StepFanOut, type StepToolBinding, type WorkflowStep } from "@/lib/workbench-engine";
 import { STEP_TOOL_CATALOG } from "@/lib/connectors/connector";
 import { CategoryPicker } from "./CategoryPicker";
-import { useLocalSkills } from "./LocalSkillsCard";
-import { useSavedSkills } from "./SkillsBoard";
-import { useBridgeState } from "./DeviceBridgeCard";
+import { StepSkillsField } from "./StepSkillsField";
+import { useBridgeState } from "@/hooks/use-bridge-state";
 import { BRIDGE_AGENT_PRESETS, BRIDGE_CWD_MODES, BRIDGE_CWD_MODE_LABEL, BRIDGE_ROLE_LABEL, BRIDGE_RUNTIME_STATUS_LABEL, executorLabel, isDeviceExecutor, runtimeStatusOf, type BridgeAgent, type BridgeCwdMode } from "@/lib/device-bridge";
-import { skillRefKey, type SkillRef } from "@/lib/skills";
+import { skillRefKey } from "@/lib/skills";
 import { stepSkillsOf } from "@/lib/sop-skill";
 import { useWorkbench } from "@/lib/workbench-store";
 
@@ -18,6 +17,14 @@ const RISKY = ["publish", "contact", "spend"];
 const KIND_TEXT: Record<WorkflowStep["kind"], string> = { work: "AI 来做", publish: "对外发布（只能你确认）", contact: "联系客户（只能你确认）", spend: "花钱（只能你确认）" };
 const RISK_SHORT: Record<string, string> = { publish: "对外发布", contact: "联系客户", spend: "花钱" };
 const NEEDS = [["business", "我的业务"], ["client", "客户资料"], ["knowledge", "知识库文件"]] as const;
+
+function parseAcceptanceLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, 8);
+}
 
 interface Props {
   step: WorkflowStep;
@@ -37,10 +44,18 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
   const [toolChoice, setToolChoice] = useState(`${STEP_TOOL_CATALOG[0]?.connectorId ?? "dedao"}:${STEP_TOOL_CATALOG[0]?.actionId ?? "sprout_archive"}`);
   const [toolTiming, setToolTiming] = useState<"before_step" | "on_demand">("before_step");
   const [toolHint, setToolHint] = useState("");
+  const propAcceptanceKey = (step.acceptance ?? []).join("\n");
+  const [prevAcceptanceSync, setPrevAcceptanceSync] = useState({ id: step.id, propKey: propAcceptanceKey });
+  const [acceptanceDraft, setAcceptanceDraft] = useState(propAcceptanceKey);
+  if (prevAcceptanceSync.id !== step.id || prevAcceptanceSync.propKey !== propAcceptanceKey) {
+    setPrevAcceptanceSync({ id: step.id, propKey: propAcceptanceKey });
+    if (prevAcceptanceSync.id !== step.id || parseAcceptanceLines(acceptanceDraft).join("\n") !== propAcceptanceKey) {
+      setAcceptanceDraft(propAcceptanceKey);
+    }
+  }
   const risky = RISKY.includes(step.kind);
-  const { data: skillData } = useLocalSkills();
-  const { data: savedSkills } = useSavedSkills();
-  const { data: bridgeData } = useBridgeState(false);
+  const executionStyle = step.executionStyle === "strict_checklist" ? "strict_checklist" : "goal_loop";
+  const { data: bridgeData } = useBridgeState(false, wb.userId);
   const bridgeDevices = bridgeData?.devices ?? [];
   const execIsDevice = !risky && isDeviceExecutor(step.executor);
   const pickedDevice = execIsDevice ? bridgeDevices.find((d) => d.id === step.executor?.deviceId) : bridgeDevices[0];
@@ -85,21 +100,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
       },
     });
   };
-  const skillOptions: { key: string; ref: SkillRef; title: string }[] = [
-    ...(savedSkills ?? []).map((k) => { const ref = { id: k.id, name: k.name }; return { key: skillRefKey(ref), ref, title: k.name }; }),
-    ...(skillData?.dirs ?? []).flatMap((d) => d.skills.map((k) => { const ref = { dir: d.dir, name: k.name }; return { key: skillRefKey(ref), ref, title: `${k.title}（电脑文件夹）` }; })),
-  ];
   const boundSkills = stepSkillsOf(step);
-  const addStepSkill = (key: string) => {
-    const o = skillOptions.find((x) => x.key === key);
-    if (!o) return;
-    const next = stepSkillsOf({ skills: [...boundSkills, o.ref] }).slice(0, 6);
-    onPatch(step.id, { skill: next[0] ?? null, skills: next });
-  };
-  const removeStepSkill = (key: string) => {
-    const next = boundSkills.filter((r) => skillRefKey(r) !== key);
-    onPatch(step.id, { skill: next[0] ?? null, skills: next });
-  };
   const fanOut: StepFanOut | null = step.fanOut?.enabled ? step.fanOut : null;
   const patchFanOut = (patch: Partial<StepFanOut> | null) => {
     if (!patch) { onPatch(step.id, { fanOut: null }); return; }
@@ -123,15 +124,15 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
 
   return (
     <div className="flex min-w-0 flex-1 flex-col @container/step">
-      <div className="flex-1 p-4 md:p-5">
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+      <div className="flex-1 px-5 py-5 md:px-8 md:py-6">
+        <div className="flex items-start justify-between gap-3 border-b border-border/70 pb-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
             <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-primary-soft text-xs font-semibold text-primary">{idx + 1}</span>
             {editing ? (
               <Input aria-label={`第 ${idx + 1} 步名称`} value={step.title} maxLength={120} onChange={(e) => onPatch(step.id, { title: e.target.value })} placeholder="输入这一步的名称" className="h-9 min-w-0 flex-1 text-sm font-semibold" />
             ) : (
               <div className="min-w-0 flex-1">
-                <h3 className="text-base font-semibold leading-snug text-foreground">{step.title.trim() || "未命名步骤"}</h3>
+                <h3 className="text-lg font-semibold leading-snug text-foreground">{step.title.trim() || "未命名步骤"}</h3>
                 {risky && <p className="mt-0.5 flex items-center gap-1 text-xs text-attention-foreground"><ShieldAlert className="size-3.5 shrink-0" />{RISK_SHORT[step.kind] ?? step.kind}，只能你本人确认</p>}
               </div>
             )}
@@ -147,8 +148,8 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
         </div>
 
         {editing ? (
-          <div className="mt-4 space-y-2.5" data-testid="step-edit-form">
-            <div className="rounded-xl bg-muted/55 p-3 space-y-2.5">
+          <div className="divide-y divide-border/70" data-testid="step-edit-form">
+            <div className="space-y-2.5 py-4">
               <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground"><Inbox className="size-3.5 text-primary" />输入 · 用到什么</p>
               <div className="flex flex-wrap gap-1.5">
                 {NEEDS.map(([k, label]) => {
@@ -158,49 +159,93 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               </div>
               <label className="block text-xs text-muted-foreground">
                 开始前要你补充什么（留空 = AI 直接做）
-                <Input className="mt-1 h-8 bg-card text-xs text-foreground" aria-label={`第 ${idx + 1} 步开始前要补充`} value={step.ask} maxLength={500} disabled={risky} onChange={(e) => onPatch(step.id, { ask: e.target.value })} placeholder="例如：这次主推哪个产品" />
+                <Input className="mt-1 h-8 bg-background text-xs text-foreground" aria-label={`第 ${idx + 1} 步开始前要补充`} value={step.ask} maxLength={500} disabled={risky} onChange={(e) => onPatch(step.id, { ask: e.target.value })} placeholder="例如：这次主推哪个产品" />
               </label>
             </div>
 
-            <div className="rounded-xl border border-primary/25 bg-card p-3 space-y-2.5">
+            <div className="space-y-3 py-4">
+              {!risky && (
+                <label className="block text-xs font-medium text-muted-foreground">
+                  这一步的终态目标（可选）
+                  <Input
+                    className="mt-1 h-8 bg-background text-xs text-foreground"
+                    aria-label={`第 ${idx + 1} 步终态目标`}
+                    data-testid="sop-step-goal-input"
+                    value={step.goal ?? ""}
+                    maxLength={400}
+                    onChange={(e) => onPatch(step.id, { goal: e.target.value ? e.target.value : undefined })}
+                    placeholder="用 1 句话写清这一步要交付什么可用结果，留空则按步骤说明理解"
+                  />
+                </label>
+              )}
               <label className="block text-xs font-medium text-muted-foreground">
-                处理 · 这一步具体做什么、交出什么（固定要求）
-                <Textarea className="mt-1.5 min-h-28 text-sm leading-relaxed text-foreground" aria-label={`第 ${idx + 1} 步要求`} value={step.detail} maxLength={2000} onChange={(e) => onPatch(step.id, { detail: e.target.value })} placeholder="写得越具体，AI 每次做得越一致。" />
+                {risky ? "处理 · 这一步具体做什么、交出什么（人工确认要求）" : "处理 · 具体做法与参考路径（可选）"}
+                <Textarea className="mt-1.5 min-h-32 bg-background text-sm leading-relaxed text-foreground" aria-label={`第 ${idx + 1} 步要求`} value={step.detail} maxLength={2000} onChange={(e) => onPatch(step.id, { detail: e.target.value })} placeholder="写得越具体，AI 每次做得越一致。" />
               </label>
               {!risky && (
-                <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="sop-step-skills-editor">
-                  <span className="block font-medium text-foreground">引用 Skill（可绑定多个，只读其说明）</span>
-                  {boundSkills.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {boundSkills.map((ref) => {
-                        const k = skillRefKey(ref);
-                        const missing = !skillOptions.some((o) => o.key === k);
-                        return (
-                          <span key={k} className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/5 px-2.5 py-0.5 text-xs text-foreground">
-                            <span>{ref.name}{missing ? "（现在找不到）" : ""}</span>
-                            <button type="button" onClick={() => removeStepSkill(k)} aria-label={`移除 Skill ${ref.name}`} className="text-muted-foreground hover:text-destructive">
-                              <X className="size-3" />
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {boundSkills.length < 6 && (
-                    <select
-                      aria-label={`第 ${idx + 1} 步引用 Skill`}
-                      value=""
-                      onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
-                      className="block h-8 w-full max-w-sm rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                <label className="block text-xs font-medium text-muted-foreground">
+                  交付前验收标准（每行 1 条，AI 交稿前先自检）
+                  <Textarea
+                    className="mt-1.5 min-h-20 bg-background text-xs leading-relaxed text-foreground"
+                    aria-label={`第 ${idx + 1} 步交付前验收标准`}
+                    data-testid="sop-step-acceptance-input"
+                    value={acceptanceDraft}
+                    maxLength={1800}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setAcceptanceDraft(raw);
+                      const parsed = parseAcceptanceLines(raw);
+                      onPatch(step.id, { acceptance: parsed.length ? parsed : undefined });
+                    }}
+                    placeholder={"例如：\n首行直出可用成稿，不堆砌开场套话\n涉及价格与时间必须有知识库依据"}
+                  />
+                </label>
+              )}
+              {!risky && (
+                <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="sop-step-execution-style">
+                  <span className="block font-medium text-muted-foreground">执行方式</span>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2" role="group" aria-label={`第 ${idx + 1} 步执行方式`}>
+                    <button
+                      type="button"
+                      aria-pressed={executionStyle === "goal_loop"}
+                      data-testid="execution-style-goal-loop"
+                      onClick={() => onPatch(step.id, { executionStyle: "goal_loop" })}
+                      className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                        executionStyle === "goal_loop"
+                          ? "border-primary bg-primary-soft/60 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      }`}
                     >
-                      <option value="">{boundSkills.length ? "+ 再添加一个 Skill" : "+ 选择要引用的 Skill（可多个）"}</option>
-                      {skillOptions.filter((o) => !boundSkills.some((b) => skillRefKey(b) === o.key)).map((o) => (
-                        <option key={o.key} value={o.key}>{o.title}</option>
-                      ))}
-                    </select>
-                  )}
-                  {!skillOptions.length && <span className="block text-[11px]">还没有 Skill，先到左侧「Skill」板块添加。</span>}
+                      <span className="block text-xs font-medium">目标自主循环（推荐）</span>
+                      <span className="mt-0.5 block text-[11px] text-muted-foreground">步骤仅供参考，遇阻可绕路</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={executionStyle === "strict_checklist"}
+                      data-testid="execution-style-strict-checklist"
+                      onClick={() => onPatch(step.id, { executionStyle: "strict_checklist" })}
+                      className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                        executionStyle === "strict_checklist"
+                          ? "border-primary bg-primary-soft/60 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <span className="block text-xs font-medium">严格清单核对</span>
+                      <span className="mt-0.5 block text-[11px] text-muted-foreground">仅财务/合规逐条核验</span>
+                    </button>
+                  </div>
                 </div>
+              )}
+              {!risky && (
+                <StepSkillsField
+                  testId="sop-step-skills-editor"
+                  label="引用 Skill（可绑定多个，只读其说明）"
+                  ariaLabel={`第 ${idx + 1} 步引用 Skill`}
+                  value={boundSkills.map(skillRefKey)}
+                  selectedRefs={boundSkills}
+                  onChange={() => undefined}
+                  onRefsChange={(refs) => onPatch(step.id, { skill: refs[0] ?? null, skills: refs })}
+                />
               )}
               {!risky && (bridgeDevices.length > 0 || execIsDevice) && (
                 <div className="space-y-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground">
@@ -339,7 +384,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               )}
             </div>
 
-            <div className="rounded-xl bg-muted/55 p-3 space-y-2.5">
+            <div className="space-y-2.5 py-4">
               <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground"><FileOutput className="size-3.5 text-primary" />输出 · 交出什么、存到哪</p>
               {risky ? (
                 <p className="text-xs text-attention-foreground">这类步骤产出的是你的确认决定，不会自动对外执行。</p>
@@ -389,35 +434,19 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                               {wb.playbooks.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
                             </select>
                           ) : (
-                            <select
-                              aria-label="添加扇出目标 Skill"
-                              value=""
-                              onChange={(e) => {
-                                const o = skillOptions.find((x) => x.key === e.target.value);
-                                if (!o) return;
-                                const next = stepSkillsOf({ skills: [...fanOut.targetSkills, o.ref] }).slice(0, 6);
-                                patchFanOut({ targetSkills: next });
-                              }}
-                              className="h-7 min-w-44 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-                            >
-                              <option value="">+ 选择下游挂载 Skill…</option>
-                              {skillOptions.map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
-                            </select>
+                            <div className="min-w-44 flex-1">
+                              <StepSkillsField
+                                compact
+                                ariaLabel="添加扇出目标 Skill"
+                                selectPlaceholder="+ 选择下游挂载 Skill…"
+                                value={fanOut.targetSkills.map(skillRefKey)}
+                                selectedRefs={fanOut.targetSkills}
+                                onChange={() => undefined}
+                                onRefsChange={(refs) => patchFanOut({ targetSkills: refs })}
+                              />
+                            </div>
                           )}
                         </div>
-                        {fanOut.targetMode === "skill" && fanOut.targetSkills.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {fanOut.targetSkills.map((sk) => {
-                              const key = skillRefKey(sk);
-                              return (
-                                <span key={key} className="inline-flex items-center gap-1 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] text-primary">
-                                  {sk.name}
-                                  <button type="button" onClick={() => patchFanOut({ targetSkills: fanOut.targetSkills.filter((x) => skillRefKey(x) !== key) })} aria-label={`移除 ${sk.name}`}><X className="size-3" /></button>
-                                </span>
-                              );
-                            })}
-                          </div>
-                        )}
                         <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground">
                           <input type="checkbox" checked={fanOut.extractSchedule} onChange={(e) => patchFanOut({ extractSchedule: e.target.checked })} className="size-3 accent-primary" />
                           自动从卡片标题或「建议发布日期」字段提取 L2 排期
@@ -429,16 +458,16 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
               )}
             </div>
 
-            <div className="rounded-xl border border-border/80 bg-muted/25">
-              <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} className="flex w-full items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground hover:text-foreground">
+            <div className="py-3">
+              <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} className="flex w-full items-center gap-1.5 py-1 text-xs text-muted-foreground hover:text-foreground">
                 {moreOpen ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
                 <span className="font-medium text-foreground">更多设置</span>
                 <span className="truncate text-[11px]">谁来做（{KIND_TEXT[step.kind]}）</span>
               </button>
               {moreOpen && (
-                <div className="border-t border-border/70 px-3 py-2.5 text-xs">
+                <div className="pt-2.5 text-xs">
                   <label className="block text-muted-foreground">谁来做
-                    <select aria-label={`第 ${idx + 1} 步谁来做`} value={step.kind} onChange={(e) => onPatch(step.id, { kind: stepSchema.shape.kind.parse(e.target.value) })} className="mt-1 block h-8 w-full max-w-xs rounded-md border border-input bg-card px-2 text-xs text-foreground">
+                    <select aria-label={`第 ${idx + 1} 步谁来做`} value={step.kind} onChange={(e) => onPatch(step.id, { kind: stepSchema.shape.kind.parse(e.target.value) })} className="mt-1 block h-8 w-full max-w-xs rounded-md border border-input bg-background px-2 text-xs text-foreground">
                       {Object.entries(KIND_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                     </select>
                   </label>
@@ -447,96 +476,96 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
             </div>
           </div>
         ) : (
-          <div className="mt-4 flex flex-col gap-1.5" data-testid="step-io">
-            <div className="rounded-xl bg-muted/55 px-3.5 py-3">
+          <div className="divide-y divide-border/70" data-testid="step-io">
+            <section className="py-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><Inbox className="size-3.5 text-primary" />输入 · 用到的资料</p>
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"><Inbox className="size-3.5 text-primary" />输入 · 用到的资料</p>
                 <div className="flex flex-wrap gap-1.5">
-                  {idx > 0 && <span className="rounded-full border border-border/70 bg-card px-2.5 py-0.5 text-xs text-muted-foreground">前面确认过的成果</span>}
+                  {idx > 0 && <span className="rounded-full bg-muted/70 px-2.5 py-0.5 text-xs text-muted-foreground">前面确认过的成果</span>}
                   {NEEDS.map(([k, label]) => {
                     const on = step.needs.includes(k);
-                    return <button key={k} type="button" disabled={risky} aria-pressed={on} onClick={() => toggleNeed(k)} className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${on ? "border-primary/40 bg-primary-soft font-medium text-primary" : "border-border/70 bg-card text-muted-foreground hover:text-foreground"}`}>{label}</button>;
+                    return <button key={k} type="button" disabled={risky} aria-pressed={on} onClick={() => toggleNeed(k)} className={`rounded-full px-2.5 py-0.5 text-xs transition-colors ${on ? "bg-primary-soft font-medium text-primary" : "bg-muted/55 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{label}</button>;
                   })}
                 </div>
               </div>
               {step.ask.trim() ? (
-                <p className="mt-2.5 flex gap-1.5 rounded-lg bg-attention-soft px-3 py-2 text-xs text-attention-foreground"><Hand className="mt-0.5 size-3.5 shrink-0" /><span>开始前你要补充：{step.ask}</span></p>
+                <p className="mt-3 flex gap-2 border-l-2 border-attention bg-attention-soft/55 px-3 py-2 text-xs leading-relaxed text-attention-foreground"><Hand className="mt-0.5 size-3.5 shrink-0" /><span>开始前你要补充：{step.ask}</span></p>
               ) : (
                 <p className="mt-2 text-xs text-muted-foreground/80">{!step.needs.length && idx === 0 ? "只用你交代的话 · AI 直接开工" : "开始前无需额外补充"}</p>
               )}
-            </div>
+            </section>
 
-            <div className="flex justify-center text-muted-foreground/60" aria-hidden>
-              <ArrowDown className="size-3.5" />
-            </div>
-
-            <div className="rounded-xl border border-primary/25 bg-card px-3.5 py-3 shadow-2xs">
+            <section className="py-5">
               <div className="flex items-center justify-between gap-2">
-                <p className="flex items-center gap-1.5 text-xs font-medium text-primary">{risky ? <ShieldAlert className="size-3.5 text-attention" /> : <Bot className="size-3.5" />}处理 · {risky ? "人工决策" : "AI 执行与 Skill"}</p>
-                <button type="button" onClick={() => onToggleEdit(true)} className="shrink-0 text-[11px] text-muted-foreground hover:text-primary">改做法</button>
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-primary">{risky ? <ShieldAlert className="size-3.5 text-attention" /> : <Bot className="size-3.5" />}处理 · {risky ? "人工决策" : "AI 执行与 Skill"}</p>
+                <button type="button" onClick={() => onToggleEdit(true)} className="shrink-0 text-xs text-muted-foreground hover:text-primary">改做法</button>
               </div>
-              <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-foreground/90">
+              {!risky && step.goal?.trim() && (
+                <p className="mt-2.5 flex items-start gap-1.5 text-xs leading-relaxed text-foreground" data-testid="step-view-goal">
+                  <Target className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                  <span><span className="font-medium text-muted-foreground">目标：</span>{step.goal.trim()}</span>
+                </p>
+              )}
+              <p className="mt-2.5 whitespace-pre-line text-sm leading-7 text-foreground/95">
                 {step.detail.trim() || <span className="text-muted-foreground">还没写具体做法，点右上角「微调」补充。</span>}
               </p>
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-border/80 pt-2.5 text-xs text-muted-foreground">
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <Wrench className="size-3 shrink-0 text-primary/70" />
-                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">
-                    {risky ? "人工拍板门控" : execIsDevice ? `远程执行：${executorLabel(step.executor)}` : "工作台内置 AI"}
+              {!risky && (step.acceptance?.length ?? 0) > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5" data-testid="step-view-acceptance">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                    <ListChecks className="size-3 shrink-0 text-primary/70" />
+                    验收标准：
                   </span>
-                  {boundSkills.map((sk) => {
-                    const key = skillRefKey(sk);
-                    const label = skillOptions.find((o) => o.key === key)?.title ?? sk.name;
-                    return (
-                      <span key={key} className="inline-flex items-center gap-1 rounded-md bg-primary-soft px-1.5 py-0.5 font-medium text-primary">
-                        Skill：{label}
-                        {!risky && (
-                          <button type="button" onClick={() => removeStepSkill(key)} aria-label={`移除 Skill ${label}`} className="hover:text-destructive">
-                            <X className="size-3" />
-                          </button>
-                        )}
-                      </span>
-                    );
-                  })}
-                  {!risky && (step.tools ?? []).length > 0 && (
-                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground/85">已绑工具 {(step.tools ?? []).length} 项</span>
-                  )}
+                  {step.acceptance!.map((item, ai) => (
+                    <span key={`${ai}-${item}`} className="rounded-full bg-muted/70 px-2.5 py-0.5 text-[11px] text-foreground/90">
+                      · {item}
+                    </span>
+                  ))}
                 </div>
-                {!risky && boundSkills.length < 6 && (
-                  <select
-                    aria-label="当前步骤添加 Skill"
-                    value=""
-                    onChange={(e) => { if (e.target.value) addStepSkill(e.target.value); }}
-                    className="h-7 max-w-64 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-                  >
-                    <option value="">{boundSkills.length ? "+ 再叠加一个 Skill" : "+ 挂载 Skill（可多选）"}</option>
-                    {skillOptions
-                      .filter((o) => !boundSkills.some((b) => skillRefKey(b) === o.key))
-                      .map((o) => <option key={o.key} value={o.key}>{o.title}</option>)}
-                  </select>
+              )}
+              <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-muted/70 px-2 py-1 text-[11px] font-medium text-foreground/85">
+                  <Wrench className="size-3 shrink-0 text-primary/70" />
+                  {risky ? "人工拍板门控" : execIsDevice ? `远程执行：${executorLabel(step.executor)}` : "工作台内置 AI"}
+                </span>
+                {!risky && step.executionStyle === "strict_checklist" && (
+                  <span data-testid="step-view-strict-badge" className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                    严格清单核对
+                  </span>
+                )}
+                {!risky && (step.tools ?? []).length > 0 && (
+                  <span className="rounded-md bg-muted/70 px-2 py-1 text-[11px] font-medium text-foreground/85">已绑工具 {(step.tools ?? []).length} 项</span>
                 )}
               </div>
-            </div>
+              {!risky && (
+                <div className="mt-3">
+                  <StepSkillsField
+                    compact
+                    readOnly={risky}
+                    ariaLabel="当前步骤添加 Skill"
+                    value={boundSkills.map(skillRefKey)}
+                    selectedRefs={boundSkills}
+                    onChange={() => undefined}
+                    onRefsChange={(refs) => onPatch(step.id, { skill: refs[0] ?? null, skills: refs })}
+                  />
+                </div>
+              )}
+            </section>
 
-            <div className="flex justify-center text-muted-foreground/60" aria-hidden>
-              <ArrowDown className="size-3.5" />
-            </div>
-
-            <div className="rounded-xl bg-muted/55 px-3.5 py-3">
+            <section className="py-4">
               <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><FileOutput className="size-3.5 text-primary" />输出 · 交出与归档</p>
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"><FileOutput className="size-3.5 text-primary" />输出 · 交出与归档</p>
                 {risky ? (
                   <p className="text-xs text-attention-foreground">产出你的确认决定，绝不绕过本人自动执行。</p>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
                     {step.outputName.trim() ? <span className="leading-snug">{step.outputName}</span> : <button type="button" onClick={() => onToggleEdit(true)} className="text-left text-xs font-normal text-attention-foreground hover:underline">还没起名字，点“微调”填一个</button>}
-                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">{step.output}</span>
+                    <span className="rounded bg-muted/70 px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">{step.output}</span>
                     <CategoryPicker value={step.outputPath} onPick={(path) => onPatch(step.id, { outputPath: path })} />
                   </div>
                 )}
               </div>
               {!risky && fanOut && (
-                <p className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2 text-xs text-primary">
+                <p className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs text-primary">
                   <GitBranch className="size-3.5 shrink-0" />
                   <span>
                     本步确认后可派发 L2 子任务 → {fanOut.targetMode === "skill"
@@ -545,11 +574,11 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
                   </span>
                 </p>
               )}
-            </div>
+            </section>
           </div>
         )}
 
-        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border/60 pt-3">
+        <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border/70 pt-4">
           {risky ? (
             <p className="flex items-center gap-1.5 text-xs text-attention-foreground"><ShieldAlert className="size-3.5" />涉及{RISK_SHORT[step.kind] ?? step.kind}，做完必须停下来等你本人确认</p>
           ) : (
@@ -569,7 +598,7 @@ export function SopStepStage({ step, idx, total, editing, onToggleEdit, onPatch,
         </div>
       </div>
 
-      <footer className="mt-auto flex items-center justify-between border-t border-border/70 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground md:px-5">
+      <footer className="mt-auto flex items-center justify-between border-t border-border/70 bg-muted/20 px-4 py-2.5 pr-44 text-xs text-muted-foreground md:px-5 md:pr-48">
         <span>第 {idx + 1} / {total} 步</span>
         <div className="flex items-center gap-2">
           <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={idx === 0} onClick={() => onSelect(idx - 1)}>上一步</Button>

@@ -13,8 +13,18 @@ import { useWorkbench } from '@/lib/workbench-store';
 export type CloudSyncPillPhase = 'hidden' | 'synced' | 'syncing' | 'paused' | 'offline' | 'error';
 
 const AUTO_SYNC_DEBOUNCE_MS = 5_000;
-const AUTO_SYNC_INTERVAL_MS = 60_000;
+export const AUTO_SYNC_INTERVAL_MS = 60_000;
+export const AUTO_SYNC_MAX_BACKOFF_MS = 900_000;
 const AUTO_SYNC_STARTUP_MS = 4_000;
+
+export function nextAutoSyncBackoffMs(consecutiveFailures: number): number {
+  const safe =
+    Number.isFinite(consecutiveFailures) && consecutiveFailures > 0
+      ? Math.floor(consecutiveFailures)
+      : 0;
+  const shift = Math.min(safe, 10);
+  return Math.min(AUTO_SYNC_INTERVAL_MS * 2 ** shift, AUTO_SYNC_MAX_BACKOFF_MS);
+}
 
 export function notifyLocalWorkspaceWrite() {
   if (typeof window === 'undefined') return;
@@ -44,12 +54,50 @@ export function useCloudAutoSync(enabled: boolean) {
 
   const inFlightRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const consecutiveFailuresRef = useRef(0);
+  const mountedRef = useRef(true);
   const wbRefreshRef = useRef(wb.refresh);
   wbRefreshRef.current = wb.refresh;
 
   const st = statusQ.data;
   const active = Boolean(enabled && st?.supported && st?.connected);
   const autoEnabled = Boolean(active && st?.autoSyncEnabled);
+  const autoEnabledRef = useRef(autoEnabled);
+  autoEnabledRef.current = autoEnabled;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const executeSyncRef = useRef<
+    (opts?: { force?: boolean; respectAutoFlag?: boolean; showToast?: boolean }) => Promise<unknown>
+  >(async () => null);
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleNextPoll = useCallback(() => {
+    clearPollTimer();
+    if (!mountedRef.current || !autoEnabledRef.current) return;
+    const delay = nextAutoSyncBackoffMs(consecutiveFailuresRef.current);
+    pollTimerRef.current = window.setTimeout(() => {
+      pollTimerRef.current = null;
+      if (!mountedRef.current || !autoEnabledRef.current) return;
+      if (document.visibilityState === 'visible') {
+        void executeSyncRef.current({ force: false, respectAutoFlag: true });
+      } else {
+        scheduleNextPoll();
+      }
+    }, delay);
+  }, [clearPollTimer]);
 
   const executeSync = useCallback(
     async (opts: { force?: boolean; respectAutoFlag?: boolean; showToast?: boolean } = {}) => {
@@ -63,15 +111,17 @@ export function useCloudAutoSync(enabled: boolean) {
             respectAutoFlag: Boolean(opts.respectAutoFlag),
           },
         });
+        // 无论后续推送是否报错，只要拉取已改动本地数据就立刻刷新 UI，防止页面停留于旧态
+        if (res.changedLocal) {
+          await Promise.all([
+            wbRefreshRef.current().catch(() => undefined),
+            qc.invalidateQueries({ queryKey: ['saved-skills'] }),
+          ]);
+        }
         if (res.ok) {
+          consecutiveFailuresRef.current = 0;
           setOfflineState(false);
           setLastErr(null);
-          if (res.changedLocal) {
-            await Promise.all([
-              wbRefreshRef.current().catch(() => undefined),
-              qc.invalidateQueries({ queryKey: ['saved-skills'] }),
-            ]);
-          }
           if (!res.skipped) {
             await qc.invalidateQueries({ queryKey: ['cloud-sync-status'] });
           }
@@ -89,12 +139,19 @@ export function useCloudAutoSync(enabled: boolean) {
             }
           }
         } else {
+          if (!res.skipped) {
+            consecutiveFailuresRef.current += 1;
+          }
           setOfflineState(Boolean(res.offline));
           setLastErr(res.error ?? '云端同步失败');
+          if (!res.skipped) {
+            await qc.invalidateQueries({ queryKey: ['cloud-sync-status'] });
+          }
           if (opts.showToast) toast.error(res.error ?? '云端同步失败');
         }
         return res;
       } catch (e) {
+        consecutiveFailuresRef.current += 1;
         const msg = e instanceof Error ? e.message : '云端同步失败';
         setOfflineState(/fetch|network|offline/i.test(msg));
         setLastErr(msg);
@@ -103,10 +160,12 @@ export function useCloudAutoSync(enabled: boolean) {
       } finally {
         inFlightRef.current = false;
         setSyncing(false);
+        scheduleNextPoll();
       }
     },
-    [active, qc, runBi],
+    [active, qc, runBi, scheduleNextPoll],
   );
+  executeSyncRef.current = executeSync;
 
   const scheduleDebouncedSync = useCallback(() => {
     if (!autoEnabled) return;
@@ -118,23 +177,28 @@ export function useCloudAutoSync(enabled: boolean) {
   }, [autoEnabled, executeSync]);
 
   useEffect(() => {
-    if (!autoEnabled) return;
+    if (!autoEnabled) {
+      clearPollTimer();
+      return;
+    }
+
+    consecutiveFailuresRef.current = 0;
 
     const startup = window.setTimeout(() => {
       void executeSync({ force: false, respectAutoFlag: true });
     }, AUTO_SYNC_STARTUP_MS);
 
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void executeSync({ force: false, respectAutoFlag: true });
-      }
-    }, AUTO_SYNC_INTERVAL_MS);
-
     const onLocalWrite = () => scheduleDebouncedSync();
-    const onOnline = () => void executeSync({ force: false, respectAutoFlag: true });
+    const onOnline = () => {
+      consecutiveFailuresRef.current = 0;
+      clearPollTimer();
+      void executeSync({ force: false, respectAutoFlag: true });
+    };
     const onVis = () => {
       if (document.visibilityState === 'visible') {
-        void executeSync({ force: false, respectAutoFlag: true });
+        if (consecutiveFailuresRef.current === 0 || pollTimerRef.current === null) {
+          void executeSync({ force: false, respectAutoFlag: true });
+        }
       }
     };
 
@@ -162,7 +226,7 @@ export function useCloudAutoSync(enabled: boolean) {
 
     return () => {
       window.clearTimeout(startup);
-      window.clearInterval(interval);
+      clearPollTimer();
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -176,7 +240,7 @@ export function useCloudAutoSync(enabled: boolean) {
       }
       unsubMutations();
     };
-  }, [autoEnabled, executeSync, qc, scheduleDebouncedSync]);
+  }, [autoEnabled, clearPollTimer, executeSync, qc, scheduleDebouncedSync]);
 
   let phase: CloudSyncPillPhase = 'hidden';
   if (active) {
@@ -191,6 +255,10 @@ export function useCloudAutoSync(enabled: boolean) {
     status: st ?? null,
     phase,
     lastError: lastErr ?? st?.lastError ?? null,
-    syncNow: () => executeSync({ force: true, respectAutoFlag: false, showToast: true }),
+    syncNow: () => {
+      consecutiveFailuresRef.current = 0;
+      clearPollTimer();
+      return executeSync({ force: true, respectAutoFlag: false, showToast: true });
+    },
   };
 }

@@ -5,7 +5,7 @@
 //   node xiansuo-mcp-proxy.mjs --logout <mcp-url> # 清除本机缓存的 OAuth 凭证
 import { createInterface } from 'node:readline';
 import { handleProxyJsonRpcWithMcpApp } from './mcp-app-bridge.mjs';
-import { clearStoredToken, McpOAuthProxyClient } from './oauth-proxy-lib.mjs';
+import { clearLoginPromptState, clearStoredToken, McpOAuthProxyClient } from './oauth-proxy-lib.mjs';
 
 const args = process.argv.slice(2);
 const loginOnly = args.includes('--login');
@@ -19,7 +19,8 @@ if (!urlArg) {
 
 if (logoutOnly) {
   clearStoredToken(urlArg);
-  process.stderr.write(`[xiansuo-mcp] 已清除本机 OAuth 缓存凭证：${urlArg}\n`);
+  clearLoginPromptState(urlArg);
+  process.stderr.write(`[xiansuo-mcp] 已清除本机 OAuth 缓存凭证与弹窗冷却状态：${urlArg}\n`);
   process.exit(0);
 }
 
@@ -27,12 +28,15 @@ const client = new McpOAuthProxyClient(urlArg);
 
 if (loginOnly) {
   try {
-    const res = await client.sendJsonRpc({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/list',
-      params: {},
-    });
+    const res = await client.sendJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: {},
+      },
+      { forceLogin: true },
+    );
     const tools = res?.[0]?.result?.tools;
     const count = Array.isArray(tools) ? tools.length : 0;
     process.stdout.write(`OK tools=${count}\n`);

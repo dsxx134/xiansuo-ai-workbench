@@ -1,9 +1,10 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
+import { WorkbenchAuditBanner } from "@/components/workbench/WorkbenchAuditCard";
 import { SopChat } from "@/components/workbench/SopChat";
 import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
 import { CascadeGroupBar, FilterSelect, GroupSectionHeader, SaveViewButton, SortControl } from "@/components/workbench/BoardToolbar";
-import { createFileRoute } from "@tanstack/react-router";
-import { BookOpen, ChevronDown, ChevronRight, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { BookOpen, ChevronDown, ChevronRight, History, LayoutGrid, ListChecks, Lock, PenLine, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "@/components/workbench/bits";
 import { useServerFn } from "@tanstack/react-start";
@@ -14,10 +15,11 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Textarea } from "@/components/ui/textarea";
 import { aiStream } from "@/lib/ai-stream";
 import {
-  BOARD_MODE_LABEL, DEFAULT_SOP_VIEW_RULE, NO_SKILL_FILTER, SOP_GROUP_DIMS, SOP_GROUP_LABEL, SOP_SORT_KEYS, SOP_SORT_LABEL,
-  countSopFilters, filterSops, flattenBoardGroups, getSopViewRule, groupSopsNested, setSopViewRule, sortSops,
-  type BoardMode, type SingleSopViewRule, type SopFilter, type SopGroupDim, type SopRowMeta, type SopSortKey, type SopUsageFilter,
+  BOARD_MODE_LABEL, NO_SKILL_FILTER, SOP_GROUP_DIMS, SOP_GROUP_LABEL, SOP_SORT_KEYS, SOP_SORT_LABEL,
+  filterSops, flattenBoardGroups, groupSopsNested, sopBoardViewPref, sortSops,
+  type SopRowMeta, type SopUsageFilter,
 } from "@/lib/board-filters";
+import { useBoardView } from "@/hooks/use-board-view";
 import { BUILTIN_PLAYBOOKS, type BuiltinPlaybook } from "@/lib/builtin-playbooks";
 import { skillRefKey, skillRefSchema } from "@/lib/skills";
 import { changePlaybook, restoreSystemDefaultSopFn } from "@/lib/workbench.functions";
@@ -25,7 +27,15 @@ import { SYSTEM_SOP_DEFS, systemSopDefByKey, systemSopKeyForPlaybook, type Syste
 import { SopEditor } from "@/components/workbench/SopEditor";
 import { ReferenceDraftGrid, SopGalleryGrid, SopTableView } from "@/components/workbench/SopGallery";
 import { cleanRuns, normalizeSteps, stepSchema, type WorkflowStep } from "@/lib/workbench-engine";
-import { stateOf, useWorkbench } from "@/lib/workbench-store";
+import { REPLAY_READONLY_TOAST, useIsReplayReadOnly } from "@/components/workbench/ReplayWorkbenchProvider";
+import {
+  stateOf,
+  useMethodologyStore,
+  useSessionStore,
+  useTasksStore,
+  useTuningStore,
+  useUiPanelStore,
+} from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/playbooks")({
   validateSearch: (search: Record<string, unknown>): { open?: string } => {
@@ -55,20 +65,19 @@ const STAGES = [
 const newStep = (): WorkflowStep => ({ id: crypto.randomUUID(), title: "新的一步", detail: "", kind: "work", requiresConfirmation: true, pauseOnQuestion: false, needs: [], output: "文档", ask: "", outputName: "", outputPath: "" });
 const copySteps = (steps: WorkflowStep[]) => steps.map((s) => ({ ...s, id: crypto.randomUUID() }));
 
-function normalizeSopFilter(f: SopFilter): SopFilter {
-  const out: SopFilter = {};
-  if (f.q?.trim()) out.q = f.q.trim();
-  if (f.status && f.status !== "all") out.status = f.status;
-  if (f.usage && f.usage !== "all") out.usage = f.usage;
-  if (f.skill) out.skill = f.skill;
-  if (f.onlyTunable) out.onlyTunable = true;
-  if (f.onlyFixable) out.onlyFixable = true;
-  return out;
+function PlaybooksPage() {
+  const search = Route.useSearch();
+  return <PlaybooksPageContent searchOverride={search} />;
 }
 
-function PlaybooksPage() {
-  const wb = useWorkbench();
-  const routeSearch = Route.useSearch();
+export function PlaybooksPageContent({ searchOverride }: { searchOverride?: ReturnType<typeof Route.useSearch> } = {}) {
+  const isReplayReadOnly = useIsReplayReadOnly();
+  const { userId, askLogin, refresh } = useSessionStore();
+  const { tasks } = useTasksStore();
+  const { playbooks, versions, systemDefaultSops: sysMap, removePlaybook } = useMethodologyStore();
+  const { memories } = useTuningStore();
+  const { assistant, sopDraft, setSopDraft, viewPrefs, saveViewPref } = useUiPanelStore();
+  const routeSearch = searchOverride ?? {};
   const fn = useServerFn(changePlaybook);
   const restoreDefaultFn = useServerFn(restoreSystemDefaultSopFn);
   const mut = useMutation({ mutationFn: fn });
@@ -80,68 +89,68 @@ function PlaybooksPage() {
   const [note, setNote] = useState("");
   const [flow, setFlow] = useState("");
   const [drafting, setDrafting] = useState("");
-  const savedPref = wb.kb.viewPrefs?.playbooks;
-  const [view, setView] = useState<BoardMode>("gallery");
-  const savedRule = getSopViewRule(savedPref, view);
-  const [groupDims, setGroupDims] = useState<SopGroupDim[]>(() => savedRule?.by ?? []);
-  const [groupDesc, setGroupDesc] = useState<SopGroupDim[]>(() => savedRule?.desc ?? []);
-  const [sortKey, setSortKey] = useState<SopSortKey>(() => savedRule?.sortKey ?? "smart");
-  const [sortDesc, setSortDesc] = useState(() => savedRule?.sortDesc ?? false);
-  const [filter, setFilter] = useState<SopFilter>(() => savedRule?.filter ?? {});
-  const [showFilters, setShowFilters] = useState(() => countSopFilters(savedRule?.filter ?? {}) > 0);
-  const [savingPref, setSavingPref] = useState(false);
-  const hydratedViewsRef = useRef<Set<BoardMode>>(new Set(savedPref ? [view] : []));
-  const applySopRule = (rule: SingleSopViewRule | null) => {
-    const r = rule ?? DEFAULT_SOP_VIEW_RULE;
-    setGroupDims(r.by);
-    setGroupDesc(r.desc);
-    setSortKey(r.sortKey);
-    setSortDesc(r.sortDesc);
-    setFilter(r.filter ?? {});
-    setShowFilters(countSopFilters(r.filter ?? {}) > 0);
-  };
-  useEffect(() => {
-    if (savedPref === undefined || hydratedViewsRef.current.has(view)) return;
-    hydratedViewsRef.current.add(view);
-    if (savedRule) applySopRule(savedRule);
-  }, [savedPref, savedRule, view]);
-  const switchView = (nextView: BoardMode) => {
-    setView(nextView);
-    if (savedPref !== undefined) hydratedViewsRef.current.add(nextView);
-    applySopRule(getSopViewRule(savedPref, nextView));
-  };
+  const bv = useBoardView(sopBoardViewPref, {
+    savedPref: viewPrefs?.playbooks,
+    onSavePref: (nextPref) => saveViewPref("playbooks", nextPref),
+    onSaved: (mode) => toast.success(`已保存业务 SOP「${BOARD_MODE_LABEL[mode]}」规则（不影响其他视图）`),
+    onReset: (mode) => toast.success(`已清除业务 SOP「${BOARD_MODE_LABEL[mode]}」的保存规则`),
+  });
+  const {
+    mode: view,
+    switchMode: switchView,
+    groupDims,
+    setGroupDims,
+    groupDesc,
+    setGroupDesc,
+    sortKey,
+    setSortKey,
+    sortDesc,
+    setSortDesc,
+    filter,
+    setFilter,
+    resetFilter,
+    showFilters,
+    setShowFilters,
+    filterCount,
+    normalizedSaved,
+    prefDirty,
+    savingPref,
+    saveView,
+    resetView,
+  } = bv;
   const [showCreateBox, setShowCreateBox] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState<boolean | null>(null);
   const [chatOpen, setChatOpen] = useChatOpen(true);
-  const states = wb.tasks.map(stateOf);
+  const states = useMemo(() => tasks.map(stateOf), [tasks]);
 
   const openNew = (t: string, s: WorkflowStep[], n: string, why = "") => { setShowCreateBox(false); setEditing("new"); setTitle(t); setPurpose(why); setSteps(s); setNote(n); window.scrollTo({ top: 0 }); };
   const stepsOf = (id: string, version: number) => {
-    const parsed = stepSchema.array().safeParse(wb.versions.find((x) => x.playbook_id === id && x.version === version)?.steps);
+    const parsed = stepSchema.array().safeParse(versions.find((x) => x.playbook_id === id && x.version === version)?.steps);
     return parsed.success ? parsed.data : [];
   };
   useEffect(() => {
-    if (!wb.sopDraft) return;
-    openNew(wb.sopDraft.title, wb.sopDraft.steps, wb.sopDraft.note, wb.sopDraft.purpose);
-    wb.setSopDraft(null);
-  }, [wb.sopDraft]);
+    if (!sopDraft) return;
+    openNew(sopDraft.title, sopDraft.steps, sopDraft.note, sopDraft.purpose);
+    setSopDraft(null);
+  }, [sopDraft, setSopDraft]);
 
   const openExisting = (id: string) => {
-    const p = wb.playbooks.find((x) => x.id === id); const list = p ? stepsOf(id, p.current_version) : [];
+    const p = playbooks.find((x) => x.id === id); const list = p ? stepsOf(id, p.current_version) : [];
     if (!p || !list.length) { toast.error("这套 SOP 读取失败"); return; }
     setShowCreateBox(false); setEditing(id); setTitle(p.title); setPurpose(p.purpose); setSteps(list); setNote(""); window.scrollTo({ top: 0 });
   };
   useEffect(() => {
     if (!routeSearch.open) return;
-    const target = wb.playbooks.find((x) => x.id === routeSearch.open);
+    const target = playbooks.find((x) => x.id === routeSearch.open);
     if (target && editing !== target.id) openExisting(target.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeSearch.open, wb.playbooks.length]);
+  }, [routeSearch.open, playbooks.length]);
   const handleRestoreDefault = async (key: SystemSopKey) => {
+    if (isReplayReadOnly) { toast.info(REPLAY_READONLY_TOAST); return; }
     setRestoringKey(key);
     try {
       const res = await restoreDefaultFn({ data: { key } });
-      await wb.refresh();
+      await refresh();
       toast.success(`已将「${res.title}」恢复为默认步骤并存为第 ${res.version} 版（历史版本已保留）`);
       if (editing === res.id) setEditing(null);
     } catch (e) {
@@ -153,21 +162,24 @@ function PlaybooksPage() {
   const patch = (id: string, change: Partial<WorkflowStep>) => setSteps((a) => a.map((x) => (x.id === id ? { ...x, ...change } : x)));
   const move = (i: number, by: number) => setSteps((a) => { const b = [...a]; const x = b[i]; const y = b[i + by]; if (!x || !y) return a; b[i] = y; b[i + by] = x; return b; });
   const save = async () => {
+    if (isReplayReadOnly) { toast.info(REPLAY_READONLY_TOAST); return false; }
     try {
-      const p = wb.playbooks.find((x) => x.id === editing);
+      const p = playbooks.find((x) => x.id === editing);
       await mut.mutateAsync({ data: { ...(p ? { id: p.id, revision: p.revision } : {}), title: title.trim(), purpose: purpose.trim(), steps: normalizeSteps(steps), note: note.trim() || (p ? "调整了步骤" : "新建，待试跑") } });
-      await wb.refresh(); setEditing(null);
+      await refresh(); setEditing(null);
       toast.success(p ? "已存为新的一版，状态回到“试跑中”；只用于以后的新任务" : "已保存为“试跑中”，用一件真实的事跑一遍吧");
       return true;
     } catch (e) { toast.error(e instanceof Error ? e.message : "没有保存成功，修改仍保留"); return false; }
   };
   const fix = async (id: string) => {
-    const p = wb.playbooks.find((x) => x.id === id); const list = p ? stepsOf(id, p.current_version) : [];
+    if (isReplayReadOnly) { toast.info(REPLAY_READONLY_TOAST); return; }
+    const p = playbooks.find((x) => x.id === id); const list = p ? stepsOf(id, p.current_version) : [];
     if (!p || !list.length) return;
-    try { await mut.mutateAsync({ data: { id: p.id, revision: p.revision, title: p.title, steps: list, note: "", fix: true } }); await wb.refresh(); toast.success("已固化。以后同类的事都照这一版做"); }
+    try { await mut.mutateAsync({ data: { id: p.id, revision: p.revision, title: p.title, steps: list, note: "", fix: true } }); await refresh(); toast.success("已固化。以后同类的事都照这一版做"); }
     catch (e) { toast.error(e instanceof Error ? e.message : "没有固化成功"); }
   };
   const draftFromFlow = async () => {
+    if (isReplayReadOnly) { toast.info(REPLAY_READONLY_TOAST); return; }
     if (drafting) return;
     setDrafting("AI 正在准备…");
     try {
@@ -177,26 +189,25 @@ function PlaybooksPage() {
     } catch (e) { toast.error(e instanceof Error ? e.message : "AI 这次没有拆成功"); }
     finally { setDrafting(""); }
   };
-  const copyDraft = (p: BuiltinPlaybook) => (wb.userId ? openNew(p.title, copySteps(p.steps), `从参考草稿「${p.title}」复制`, p.when) : wb.askLogin("登录后才能保存自己的 SOP"));
+  const copyDraft = (p: BuiltinPlaybook) => (userId ? openNew(p.title, copySteps(p.steps), `从参考草稿「${p.title}」复制`, p.when) : askLogin("登录后才能保存自己的 SOP"));
   const removeSop = async (id: string) => {
-    const ok = await wb.removePlaybook(id);
+    const ok = await removePlaybook(id);
     if (ok) { if (editing === id) setEditing(null); toast.success("已删除这套 SOP"); }
     return ok;
   };
-  const activePlaybook = editing && editing !== "new" ? (wb.playbooks.find((x) => x.id === editing) ?? null) : null;
+  const activePlaybook = editing && editing !== "new" ? (playbooks.find((x) => x.id === editing) ?? null) : null;
   const activeRuns = activePlaybook ? cleanRuns(states, activePlaybook.id, activePlaybook.current_version) : 0;
-  const activeVersions = activePlaybook ? wb.versions.filter((v) => v.playbook_id === activePlaybook.id) : [];
-  const pbById = new Map(wb.playbooks.map((p) => [p.id, p]));
-  const sysMap = wb.kb.systemDefaultSops;
+  const activeVersions = activePlaybook ? versions.filter((v) => v.playbook_id === activePlaybook.id) : [];
+  const pbById = new Map(playbooks.map((p) => [p.id, p]));
   const systemSopIds = new Set(Object.values(sysMap ?? {}).filter((id): id is string => !!id));
-  const ownPlaybooks = wb.playbooks.filter((p) => !systemSopIds.has(p.id));
+  const ownPlaybooks = playbooks.filter((p) => !systemSopIds.has(p.id));
   const sopMetaList: SopRowMeta[] = useMemo(() => ownPlaybooks.map((p) => {
     const list = stepsOf(p.id, p.current_version);
-    const verUpdated = wb.versions.find((v) => v.playbook_id === p.id && v.version === p.current_version)?.created_at;
+    const verUpdated = versions.find((v) => v.playbook_id === p.id && v.version === p.current_version)?.created_at;
     const relatedTasks = states.filter((s) => s.playbookId === p.id);
     const runs = cleanRuns(states, p.id, p.current_version);
     const activeTasks = relatedTasks.filter((s) => s.status !== "done").length;
-    const pendingTuning = wb.memories.filter((m) => m.status === "pending" && m.target === "sop" && (m.playbook_id === p.id || m.target_ref === p.id || m.playbook_title === p.title)).length;
+    const pendingTuning = memories.filter((m) => m.status === "pending" && m.target === "sop" && (m.playbook_id === p.id || m.target_ref === p.id || m.playbook_title === p.title)).length;
     const skillKeys: string[] = [];
     const skillNames: string[] = [];
     for (const st of list) {
@@ -223,12 +234,11 @@ function PlaybooksPage() {
       skillKeys: [...new Set(skillKeys)],
       skillNames: [...new Set(skillNames)],
     };
-  }), [wb.playbooks, wb.versions, wb.memories, states]);
+  }), [playbooks, versions, memories, states, sysMap]);
   const allSkillNames = useMemo(
     () => [...new Set(sopMetaList.flatMap((x) => x.skillNames))].sort((a, b) => a.localeCompare(b, "zh")),
     [sopMetaList],
   );
-  const filterCount = countSopFilters(filter);
   const filteredMeta = sortSops(filterSops(sopMetaList, filter), sortKey, sortDesc);
   const visiblePlaybooks = filteredMeta.map((m) => pbById.get(m.id)).filter((p): p is NonNullable<typeof p> => !!p);
   const groupedSections = groupDims.length > 0
@@ -238,45 +248,21 @@ function PlaybooksPage() {
         playbooks: g.items.map((m) => pbById.get(m.id)).filter((p): p is NonNullable<typeof p> => !!p),
       }))
     : null;
-  const currentRule: SingleSopViewRule = {
-    by: groupDims,
-    desc: groupDesc.filter((d) => groupDims.includes(d)),
-    sortKey,
-    sortDesc,
-    filter: normalizeSopFilter(filter),
-  };
-  const normalizedSaved: SingleSopViewRule | null = savedRule
-    ? { ...savedRule, desc: savedRule.desc.filter((d) => savedRule.by.includes(d)), filter: normalizeSopFilter(savedRule.filter ?? {}) }
-    : null;
-  const prefDirty = !normalizedSaved || JSON.stringify(currentRule) !== JSON.stringify(normalizedSaved);
-  const handleSaveView = async () => {
-    setSavingPref(true);
-    const nextPref = setSopViewRule(savedPref, view, currentRule);
-    const ok = await wb.saveViewPref("playbooks", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已保存业务 SOP「${BOARD_MODE_LABEL[view]}」规则（不影响其他视图）`);
-  };
-  const handleResetView = async () => {
-    setSavingPref(true);
-    const nextPref = setSopViewRule(savedPref, view, null);
-    const ok = await wb.saveViewPref("playbooks", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已清除业务 SOP「${BOARD_MODE_LABEL[view]}」的保存规则`);
-  };
-  const showDrafts = draftsOpen ?? wb.playbooks.length === 0;
+  const showDrafts = draftsOpen ?? ownPlaybooks.length === 0;
 
   const rollbackVersion = async (version: number, oldSteps: WorkflowStep[]) => {
+    if (isReplayReadOnly) { toast.info(REPLAY_READONLY_TOAST); return; }
     if (!activePlaybook) return;
     try {
       await mut.mutateAsync({ data: { id: activePlaybook.id, revision: activePlaybook.revision, title: activePlaybook.title, steps: oldSteps, note: "退回旧版本", rollback: version } });
-      await wb.refresh(); setEditing(null);
+      await refresh(); setEditing(null);
       toast.success("已退回这一版，状态回到“试跑中”");
     } catch (e) { toast.error(e instanceof Error ? e.message : "退回失败"); }
   };
 
   if (editing) {
     return (
-      <div className="mx-auto max-w-6xl px-4 pb-4 pt-1 md:px-6">
+      <div className="flex min-h-[calc(100dvh-3.5rem)] w-full flex-col">
         <SopEditor
           key={`${editing}-${activePlaybook?.current_version ?? 0}`}
           isNew={editing === "new"}
@@ -310,13 +296,13 @@ function PlaybooksPage() {
             };
           })() : undefined}
         />
-        {wb.userId && (
+        {userId && (
           <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
             <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} initialPlaybookId={activePlaybook?.id ?? null} />
           </ChatSide>
         )}
-        {wb.userId && !chatOpen && (
-          <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
+        {userId && !chatOpen && (
+          <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={assistant.busy} onClick={() => setChatOpen(true)} />
         )}
       </div>
     );
@@ -324,7 +310,16 @@ function PlaybooksPage() {
 
   return (
     <div className="mx-auto max-w-5xl px-3.5 pb-24 pt-4 sm:px-5 sm:pt-5 md:px-8">
-      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。" />
+      <PageHeader icon={BookOpen} title="业务 SOP" hint="一册一套标准做法：点开画册卡片逐步审定、试跑顺了再固化。">
+        {userId && !isReplayReadOnly && (
+          <Button asChild variant="outline" size="sm" data-testid="playbooks-replay-link">
+            <Link to="/replay" search={{ board: "playbooks" }}>
+              <History className="size-4" />
+              历史快照
+            </Link>
+          </Button>
+        )}
+      </PageHeader>
       <ol className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" aria-label="一套 SOP 是怎么定下来的">
         {STAGES.map(([name, text, Icon], i) => (
           <li key={name} title={text} className="inline-flex cursor-help items-center gap-1">
@@ -334,8 +329,9 @@ function PlaybooksPage() {
           </li>
         ))}
       </ol>
-      {wb.userId && <TuningCard target="sop" />}
-      {!wb.userId && <p className="mt-4 text-sm"><button type="button" onClick={() => wb.askLogin("登录后可以保存自己的 SOP 和版本")} className="text-primary hover:underline">登录</button>后可以保存自己的 SOP 和版本。</p>}
+      {userId && !isReplayReadOnly && <WorkbenchAuditBanner board="sop" />}
+      {userId && <TuningCard target="sop" />}
+      {!userId && <p className="mt-4 text-sm"><button type="button" onClick={() => askLogin("登录后可以保存自己的 SOP 和版本")} className="text-primary hover:underline">登录</button>后可以保存自己的 SOP 和版本。</p>}
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="inline-flex rounded-xl border border-border bg-card p-0.5 text-sm" role="tablist" aria-label="视图切换" data-testid="sop-view-switch">
@@ -343,7 +339,7 @@ function PlaybooksPage() {
           <button type="button" role="tab" aria-selected={view === "table"} onClick={() => switchView("table")} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${view === "table" ? "bg-primary-soft text-primary" : "text-muted-foreground hover:text-foreground"}`}><Table2 className="size-3.5" />表格</button>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          {wb.playbooks.length > 0 && (
+          {ownPlaybooks.length > 0 && (
             <>
               <SortControl
                 value={sortKey}
@@ -377,12 +373,12 @@ function PlaybooksPage() {
                 saving={savingPref}
                 viewLabel={BOARD_MODE_LABEL[view]}
                 testId="playbooks-save-view"
-                onSave={() => void handleSaveView()}
-                onReset={() => void handleResetView()}
+                onSave={() => void saveView()}
+                onReset={() => void resetView()}
               />
             </>
           )}
-          {wb.userId && (
+          {userId && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button size="sm" className="h-8 rounded-xl"><Plus className="size-4" />新建 SOP<ChevronDown className="size-3.5 opacity-75" /></Button>
@@ -396,7 +392,7 @@ function PlaybooksPage() {
         </div>
       </div>
 
-      {wb.playbooks.length > 0 && showFilters && (
+      {ownPlaybooks.length > 0 && showFilters && (
         <section aria-label="业务 SOP 筛选条件" data-testid="sop-filter-panel" className="mt-3 space-y-2.5 rounded-2xl border border-border bg-card/80 p-3.5 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <label className="relative w-full min-w-0 sm:min-w-48 sm:flex-1">
@@ -426,7 +422,7 @@ function PlaybooksPage() {
               仅看可固化
             </button>
             {filterCount > 0 && (
-              <button type="button" onClick={() => setFilter({})} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
+              <button type="button" onClick={resetFilter} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -467,7 +463,7 @@ function PlaybooksPage() {
         </section>
       )}
 
-      {wb.playbooks.length > 0 && (
+      {ownPlaybooks.length > 0 && (
         <div className="mt-3">
           <CascadeGroupBar
             dims={groupDims}
@@ -476,16 +472,16 @@ function PlaybooksPage() {
             labels={SOP_GROUP_LABEL}
             onChangeDims={setGroupDims}
             onChangeDesc={setGroupDesc}
-            right={<span className="text-xs text-muted-foreground">已固化 {wb.playbooks.filter((p) => p.status === "fixed").length} · 试跑中 {wb.playbooks.filter((p) => p.status !== "fixed").length}</span>}
+            right={<span className="text-xs text-muted-foreground">已固化 {ownPlaybooks.filter((p) => p.status === "fixed").length} · 试跑中 {ownPlaybooks.filter((p) => p.status !== "fixed").length}</span>}
           />
         </div>
       )}
 
-      {wb.userId && showCreateBox && (
+      {userId && showCreateBox && (
         <section className="mt-3 rounded-2xl border border-primary/40 bg-card p-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">粘贴做法，让 AI 拆成步骤草稿</h2>
-            <span className="text-xs text-muted-foreground">也可以直接在上面的对话框让 AI 起草</span>
+            <span className="text-xs text-muted-foreground">也可以直接在右侧的 AI 对话栏让 AI 起草</span>
           </div>
           <Textarea aria-label="粘贴流程" className="mt-2.5 min-h-20" value={flow} maxLength={20000} disabled={!!drafting} onChange={(e) => setFlow(e.target.value)} placeholder="例如：1. 先找 3 个对标账号，看他们最近的爆款 2. 挑出和我产品相关的选题……" />
           <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -509,7 +505,7 @@ function PlaybooksPage() {
               <>
                 <p>当前筛选条件下没有 SOP。</p>
                 {filterCount > 0 && (
-                  <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => setFilter({})}>清空筛选看全部</Button>
+                  <Button type="button" variant="outline" size="sm" className="mt-3" onClick={resetFilter}>清空筛选看全部</Button>
                 )}
               </>
             )}
@@ -533,13 +529,13 @@ function PlaybooksPage() {
         <SopTableView playbooks={visiblePlaybooks} states={states} stepsOf={stepsOf} onOpen={openExisting} onFix={(id) => void fix(id)} onDelete={removeSop} fixing={mut.isPending} />
       )}
 
-      {wb.userId && (
+      {userId && (
         <section className="mt-6" aria-label="工作台默认 SOP" data-testid="system-default-sops">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-base font-semibold">工作台默认 SOP（3）</h2>
-            <span className="text-xs text-muted-foreground">直接驱动三大板块右侧对话栏的整理规矩，支持微调、留版和恢复默认步骤</span>
+            <h2 className="text-base font-semibold">工作台默认 SOP（{SYSTEM_SOP_DEFS.length}）</h2>
+            <span className="text-xs text-muted-foreground">驱动三大板块整理对话栏与工作台健康自检修复闭环，支持微调、留版和恢复默认步骤</span>
           </div>
-          <div className="mt-3 grid gap-3 md:grid-cols-3">
+          <div className="mt-3 grid gap-3 md:grid-cols-2 lg:grid-cols-4">
             {SYSTEM_SOP_DEFS.map((def) => {
               const id = sysMap?.[def.key];
               const pb = id ? pbById.get(id) : undefined;
@@ -587,13 +583,13 @@ function PlaybooksPage() {
         </button>
         {showDrafts && <ReferenceDraftGrid drafts={BUILTIN_PLAYBOOKS} onCopy={copyDraft} />}
       </section>
-      {wb.userId && (
+      {userId && (
         <ChatSide open={chatOpen} onOpenChange={setChatOpen} title="和 AI 商量 SOP">
           <SopChat onClose={() => setChatOpen(false)} onOpen={() => setChatOpen(true)} />
         </ChatSide>
       )}
-      {wb.userId && !chatOpen && (
-        <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
+      {userId && !chatOpen && (
+        <ChatBubbleTrigger testId="sop-chat-open" label="和线索 AI 商量 SOP" busy={assistant.busy} onClick={() => setChatOpen(true)} />
       )}
     </div>
   );

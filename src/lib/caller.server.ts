@@ -2,12 +2,16 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getRequest, useSession } from '@tanstack/react-start/server';
 import type { Database } from '@/integrations/supabase/types';
-import { serverAuthMode } from './hosting';
-import { log } from './log.server';
+import { serverCapabilities } from './edition';
+import { PUBLIC_ORIGIN } from './hosting';
+import { log, setLogContextUser } from './log.server';
 import { PREVIEW_SESSION_HEADER } from './preview-session';
 
-export type Db = SupabaseClient<Database>;
-export interface Caller { db: Db; userId: string }
+// 基于 Supabase 自动生成的 Database 声明工作台唯一窄数据库契约；严禁虚构表上不存在的列（如 workbench_memories/remarks 的 deleted_at）。
+export type WorkbenchDatabase = Database;
+export type WorkbenchDb = SupabaseClient<WorkbenchDatabase>;
+export type Db = WorkbenchDb;
+export interface Caller { db: WorkbenchDb; userId: string }
 export const LOCAL_USER_ID = '00000000-0000-4000-8000-000000000001';
 const SESSION_COOKIE = 'xiansuo-work';
 const PREVIEW_ZONES = ['lovableproject.com', 'lovableproject-dev.com', 'lovable.app'];
@@ -42,7 +46,17 @@ function inLovableSandbox(): boolean {
   return v === '1' || v === 'true';
 }
 
+function configuredPublicOrigin(): string {
+  const raw = process.env['VITE_PUBLIC_URL']?.trim() || PUBLIC_ORIGIN;
+  return raw ? raw.replace(/\/+$/, '') : '';
+}
+
+function isNonPreviewProdHost(host: string): boolean {
+  return Boolean(host) && !isPreviewHost(host) && !LOOPBACK_HOSTS.has(host);
+}
+
 // 仅 Lovable 预览域名（内嵌在编辑器 iframe 中）需要 SameSite=None + Partitioned 才能保持登录态；正式域名保持严格 SameSite=Lax。
+// 生产域名配置存在时（且未显式设 ALLOW_PREVIEW_FORWARDED_HOST=1），严禁轻信伪造的 X-Forwarded-Host 启用预览模式或 x-xiansuo-session。
 export function isPreviewRequest(request: Request | null): boolean {
   if (!request) return false;
   const xfh = request.headers.get('x-forwarded-host');
@@ -50,13 +64,68 @@ export function isPreviewRequest(request: Request | null): boolean {
   let urlHost = '';
   let urlHostPort = '';
   try { const u = new URL(request.url); urlHost = u.hostname.toLowerCase(); urlHostPort = u.host.toLowerCase(); } catch { /* ignore */ }
-  if (isPreviewHost(xfh) || isPreviewHost(host) || isPreviewHost(urlHost)) return true;
-  const effectiveHost = extractHost(xfh || host || urlHost);
+
+  const allowForwarded = process.env['ALLOW_PREVIEW_FORWARDED_HOST'] === '1';
+  const prodHost = extractHost(configuredPublicOrigin());
+  const prodLocked = isNonPreviewProdHost(prodHost) && !allowForwarded;
+  const directHost = extractHost(host || urlHost);
+  const trustXfh = allowForwarded || (!prodLocked && !isNonPreviewProdHost(directHost));
+
+  if (trustXfh && isPreviewHost(xfh)) return true;
+  if (!prodLocked && (isPreviewHost(host) || isPreviewHost(urlHost))) return true;
+
+  const effectiveHost = extractHost((trustXfh ? xfh : null) || host || urlHost);
   if (LOOPBACK_HOSTS.has(effectiveHost)) {
+    if (prodLocked) return false;
     if (isPreviewHost(request.headers.get('origin')) || isPreviewHost(request.headers.get('referer'))) return true;
-    if (matchesConfiguredPreviewHost(xfh) || matchesConfiguredPreviewHost(host) || matchesConfiguredPreviewHost(urlHostPort)) return true;
+    if ((trustXfh && matchesConfiguredPreviewHost(xfh)) || matchesConfiguredPreviewHost(host) || matchesConfiguredPreviewHost(urlHostPort)) return true;
     return inLovableSandbox();
   }
+  return false;
+}
+
+// wechat 同站 Cookie 模式的 Origin CSRF 校验：当请求带 Origin 头时，必须与当前请求源或 VITE_PUBLIC_URL 一致（预览域名内嵌请求仅在非生产预览态放行）。
+export function wechatOriginAllowed(request: Request): boolean {
+  const rawOrigin = request.headers.get('origin')?.trim();
+  if (!rawOrigin) return true;
+  let origin: string;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    origin = parsed.origin.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  const allowed = new Set<string>();
+  let reqProto = '';
+  try {
+    const u = new URL(request.url);
+    allowed.add(u.origin.toLowerCase());
+    reqProto = u.protocol.toLowerCase();
+  } catch { /* ignore */ }
+
+  const pub = configuredPublicOrigin();
+  if (pub) {
+    try {
+      allowed.add(new URL(pub).origin.toLowerCase());
+    } catch { /* ignore */ }
+  }
+
+  const host = request.headers.get('host')?.split(',')[0]?.trim().toLowerCase();
+  if (host) {
+    const xfp = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    // 禁止通过伪造 x-forwarded-proto: http 对 https 请求做协议降级；仅允许反向代理把本地 http 升级为 https。
+    const proto = reqProto === 'https:' ? 'https:' : xfp === 'https' ? 'https:' : reqProto;
+    if (proto === 'http:' || proto === 'https:') {
+      try {
+        allowed.add(new URL(`${proto}//${host}`).origin.toLowerCase());
+      } catch { /* ignore */ }
+    }
+  }
+
+  if (allowed.has(origin)) return true;
+  if (isPreviewRequest(request) && isPreviewHost(origin)) return true;
   return false;
 }
 
@@ -150,7 +219,10 @@ export async function sessionUserId(request?: Request): Promise<string | null> {
     const userId = s.data.userId;
     if (typeof userId === 'string') {
       const ok = await checkAccountVersion(userId, typeof s.data.v === 'number' ? s.data.v : 1);
-      if (ok) return userId;
+      if (ok) {
+        setLogContextUser(userId);
+        return userId;
+      }
     }
   }
   // 仅预览环境且浏览器未回传有效 Cookie 时，回退校验短期 HMAC 通行证；正式域名完全忽略此请求头。
@@ -159,7 +231,10 @@ export async function sessionUserId(request?: Request): Promise<string | null> {
     if (headerToken) {
       const verified = await verifyPreviewToken(headerToken);
       if (!verified.ok) { log('warn', 'session.preview_rejected', { reason: verified.reason }); return null; }
-      if (await checkAccountVersion(verified.userId, verified.version)) return verified.userId;
+      if (await checkAccountVersion(verified.userId, verified.version)) {
+        setLogContextUser(verified.userId);
+        return verified.userId;
+      }
       log('warn', 'session.preview_rejected', { reason: 'revoked' });
     }
   }
@@ -200,21 +275,25 @@ export function localRequestAllowed(request: Request): boolean {
 }
 
 export async function resolveCaller(request: Request): Promise<Caller | null> {
-  const mode = serverAuthMode();
-  if (mode === 'local' && !localRequestAllowed(request)) return null;
-  if (mode === 'cloud') {
+  const caps = serverCapabilities();
+  if (caps.isLocal && !localRequestAllowed(request)) return null;
+  if (caps.isCloud) {
     const token = request.headers.get('authorization')?.replace(/^Bearer /, '');
     const url = process.env['SUPABASE_URL']; const key = process.env['SUPABASE_PUBLISHABLE_KEY'];
     if (!token || token.split('.').length !== 3 || !url || !key) return null;
-    const db = createClient<Database>(url, key, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } });
+    const db = createClient<WorkbenchDatabase>(url, key, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } });
     const claims = await db.auth.getClaims(token);
     const sub = claims.data?.claims.sub;
-    return claims.error || !sub ? null : { db, userId: sub };
+    if (claims.error || !sub) return null;
+    setLogContextUser(sub);
+    return { db, userId: sub };
   }
-  // 自己的服务器靠同站 Cookie 认人：挡掉别的网站发起的请求。
+  // 自己的服务器靠同站 Cookie 认人：挡掉别的网站发起的请求（同时校验 sec-fetch-site 与 Origin）。
   if (request.headers.get('sec-fetch-site') === 'cross-site') return null;
-  const userId = mode === 'local' ? LOCAL_USER_ID : await sessionUserId(request);
+  if (!caps.isLocal && !wechatOriginAllowed(request)) return null;
+  const userId = caps.isLocal ? LOCAL_USER_ID : await sessionUserId(request);
   if (!userId) return null;
+  setLogContextUser(userId);
   const { selfDb } = await import('./selfhost-db.server');
   return { db: selfDb(userId), userId };
 }
@@ -222,22 +301,26 @@ export async function resolveCaller(request: Request): Promise<Caller | null> {
 // 外部 Agent（经 /mcp 进来）的身份：令牌已由接入层验过签名，这里再确认授权没被撤销，并给出只能读写这个人数据的入口。
 interface AgentAuth { getUserId(): string | undefined; getToken(): string | undefined; getClaims(): Record<string, unknown> | undefined }
 export async function agentCaller(auth: AgentAuth): Promise<Caller | null> {
-  const mode = serverAuthMode();
-  if (mode === 'local') {
+  const caps = serverCapabilities();
+  if (!caps.mcpAllowed) return null;
+  if (caps.isLocal) {
     let request: Request; try { request = getRequest(); } catch { return null; }
     if (!localRequestAllowed(request)) return null;
+    setLogContextUser(LOCAL_USER_ID);
     const { selfDb } = await import('./selfhost-db.server'); return { db: selfDb(LOCAL_USER_ID), userId: LOCAL_USER_ID };
   }
   const userId = auth.getUserId(); const token = auth.getToken();
   if (!userId || !token) return null;
-  if (mode === 'cloud') {
+  if (caps.isCloud) {
     const url = process.env['SUPABASE_URL']; const key = process.env['SUPABASE_PUBLISHABLE_KEY'];
     if (!url || !key) return null;
-    return { db: createClient<Database>(url, key, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } }), userId };
+    setLogContextUser(userId);
+    return { db: createClient<WorkbenchDatabase>(url, key, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } }), userId };
   }
   const gid = auth.getClaims()?.['gid'];
   const { grantIsLive } = await import('@/cloud/oauth-server.server');
   if (typeof gid !== 'string' || !(await grantIsLive(userId, gid))) return null;
+  setLogContextUser(userId);
   const { selfDb } = await import('./selfhost-db.server');
   return { db: selfDb(userId), userId };
 }

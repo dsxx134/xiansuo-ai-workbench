@@ -1,7 +1,19 @@
 // SOP 与 Skill 分层纯规则：泛化命名清洗、多 Skill 合并、SOP 转 Skill Markdown、以及 L1→L2 扇出草稿构造与严格日期提取。
 // 零副作用、不依赖浏览器或服务端。
 import { skillRefKey, type SkillRef } from './skills';
-import { addDaysIso, datePartOf, todayIso } from './task-tree';
+import { normalizeTaskTitle } from './task-naming';
+import {
+  addDaysIso,
+  datePartOf,
+  isTerminalWorkflowStatus,
+  resolveWorkflowStatus,
+  scheduleBucketOf,
+  scheduleSortKeyOf,
+  todayIso,
+  type DateBucket,
+  type Stage,
+  type WorkflowStatus,
+} from './task-schedule';
 
 const DATE_PREFIX_RE = /^(?:【[^】]*】\s*)*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}[-/.月]\d{1,2}日?|Day\s*\d+|D\d+|第\s*\d+\s*[天周场期轮]|今天|明天|本周|下周)\s*[｜|:：\-—·]*\s*/iu;
 const BRACKET_DATE_PREFIX_RE = /^【[^】]*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}[/.\-月]\d{1,2}日?|Day\s*\d+|D\d+|第\s*[0-9一二三四五六七八九十]+\s*[天周场期轮次]|今天|明天|本周|下周)[^】]*】\s*/iu;
@@ -197,13 +209,181 @@ export function buildFanOutDrafts(input: {
     const cleanTitle = it.title.trim();
     const matchedId = byOriginKey.get(key) ?? byTitle.get(cleanTitle.slice(0, 40));
     const extracted = input.extractSchedule ? extractCardScheduleDate(cleanTitle, it.body, today) : null;
+    const normalizedDraftTitle =
+      normalizeTaskTitle(cleanTitle, {
+        startAt: extracted ? `${extracted}T09:00` : null,
+        now: new Date(`${today}T12:00:00Z`),
+      }).title || cleanTitle;
     return {
       itemId: it.id,
-      title: cleanTitle.slice(0, 120) || '未命名子任务',
+      title: normalizedDraftTitle.slice(0, 120) || '未命名子任务',
       body: it.body,
       scheduleDate: extracted ?? '',
       alreadyDispatched: !!matchedId,
       ...(matchedId ? { existingChildId: matchedId } : {}),
     };
   });
+}
+
+export interface FanOutChildInput {
+  id: string;
+  stage: Stage;
+  workflowStatus?: WorkflowStatus | null | undefined;
+  startAt?: string | null | undefined;
+  dueDate?: string | null | undefined;
+  updatedAt: string;
+  title?: string | undefined;
+}
+
+export interface PartitionedFanOutChildren<T extends FanOutChildInput> {
+  actionableNow: T[];
+  todayOrOverdue: T[];
+  upcoming: T[];
+  done: T[];
+  primaryActionTask: T | null;
+  primaryActionBucket: DateBucket | null;
+  upcomingDateSpan: string;
+}
+
+const ACTIONABLE_BUCKET_RANK: Record<DateBucket, number> = {
+  overdue: 0,
+  today: 1,
+  past: 2,
+  tomorrow: 3,
+  week: 4,
+  later: 5,
+  none: 6,
+};
+
+const formatMd = (iso: string): string => {
+  const d = datePartOf(iso);
+  if (!d) return '';
+  return `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
+};
+
+// 母任务名下 L2 子任务按日聚焦分桶：
+// 1. 已完成/已取消统一收入 done（默认折叠）；
+// 2. 已逾期、今天、未排期，以及虽排在未来但已进入执行或被手动标为活跃态的子任务归入 actionableNow（置顶展开）；
+// 3. todayOrOverdue 严格只包含已逾期与今天，用于约束「批量开工今日」绝不误启未排期或未来任务；
+// 4. 尚未开工的未来排期归入 upcoming（默认折叠，按最早排期升序排列并生成日期区间摘要）。
+export function partitionFanOutChildren<T extends FanOutChildInput>(
+  children: readonly T[],
+  today = todayIso(),
+): PartitionedFanOutChildren<T> {
+  const actionableNow: T[] = [];
+  const todayOrOverdue: T[] = [];
+  const upcoming: T[] = [];
+  const done: T[] = [];
+  const bucketMap = new Map<string, DateBucket>();
+
+  for (const ch of children) {
+    const ws = resolveWorkflowStatus(ch.workflowStatus, ch.stage, { startAt: ch.startAt, dueDate: ch.dueDate }, today);
+    if (isTerminalWorkflowStatus(ws)) {
+      done.push(ch);
+      continue;
+    }
+    const bucket = scheduleBucketOf(ch, today);
+    bucketMap.set(ch.id, bucket);
+    const isFuture = bucket === 'tomorrow' || bucket === 'week' || bucket === 'later';
+    const manuallyActive =
+      ch.workflowStatus === 'in_progress' || ch.workflowStatus === 'testing' || ch.workflowStatus === 'review';
+    if (isFuture && ch.stage === 'confirm' && !manuallyActive) {
+      upcoming.push(ch);
+    } else {
+      actionableNow.push(ch);
+      if (bucket === 'overdue' || bucket === 'today') {
+        todayOrOverdue.push(ch);
+      }
+    }
+  }
+
+  const cmpBySchedule = (a: T, b: T): number => {
+    const ka = scheduleSortKeyOf(a);
+    const kb = scheduleSortKeyOf(b);
+    if (ka && kb && ka !== kb) return ka.localeCompare(kb);
+    if (ka && !kb) return -1;
+    if (!ka && kb) return 1;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  };
+
+  actionableNow.sort((a, b) => {
+    const ba = ACTIONABLE_BUCKET_RANK[bucketMap.get(a.id) ?? 'none'];
+    const bb = ACTIONABLE_BUCKET_RANK[bucketMap.get(b.id) ?? 'none'];
+    if (ba !== bb) return ba - bb;
+    return cmpBySchedule(a, b);
+  });
+
+  todayOrOverdue.sort((a, b) => {
+    const ba = ACTIONABLE_BUCKET_RANK[bucketMap.get(a.id) ?? 'none'];
+    const bb = ACTIONABLE_BUCKET_RANK[bucketMap.get(b.id) ?? 'none'];
+    if (ba !== bb) return ba - bb;
+    return cmpBySchedule(a, b);
+  });
+
+  upcoming.sort(cmpBySchedule);
+  done.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const upcomingDates = upcoming
+    .map((u) => datePartOf(u.startAt) || datePartOf(u.dueDate))
+    .filter(Boolean)
+    .sort();
+  const firstMd = upcomingDates[0] ? formatMd(upcomingDates[0]) : '';
+  const lastMd = upcomingDates.length > 1 ? formatMd(upcomingDates[upcomingDates.length - 1]!) : '';
+  const upcomingDateSpan = firstMd && lastMd && firstMd !== lastMd ? `${firstMd} – ${lastMd}` : firstMd;
+
+  const primaryActionTask = actionableNow[0] ?? null;
+  const primaryActionBucket = primaryActionTask ? (bucketMap.get(primaryActionTask.id) ?? 'none') : null;
+
+  return {
+    actionableNow,
+    todayOrOverdue,
+    upcoming,
+    done,
+    primaryActionTask,
+    primaryActionBucket,
+    upcomingDateSpan,
+  };
+}
+
+// 只要所有扇出草稿卡片都已派发（无待派项），自动隐藏扇出预览卡，避免与下方的「名下 L2 子任务」联动条双份重复展示。
+export function shouldShowFanOutDispatchCard<T extends Pick<FanOutDraftItem, 'alreadyDispatched'>>(drafts: readonly T[]): boolean {
+  return drafts.some((d) => !d.alreadyDispatched);
+}
+
+export interface InheritedBrief {
+  parentTitle: string;
+  topicTitle: string;
+  body: string;
+}
+
+const INHERITED_HEADER_RE = /^【来自母任务「(.{1,120})」派发】\s*(?:\r?\n|$)(?:主题[：:]\s*([^\r\n]{1,160})\s*(?:\r?\n|$))?([\s\S]*)$/;
+
+// 解析由母任务扇出写入 L2 的标准前置交接说明，供第 0 步对齐理解页收成可展开卡片。
+export function extractInheritedBrief(input: string): InheritedBrief | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const m = INHERITED_HEADER_RE.exec(trimmed);
+  if (!m) return null;
+  const parentTitle = (m[1] ?? '').trim();
+  const topicTitle = (m[2] ?? '').trim();
+  const body = (m[3] ?? '').trim();
+  if (!parentTitle) return null;
+  return { parentTitle, topicTitle, body };
+}
+
+// 统一解析 L2 任务第 0 步展示的「来自母任务交接内容」：仅对含标准派发头或显式 fanOutOrigin 的子任务启用，
+// 绝不把普通手动挂靠子任务误标成扇出交接，也不会在正文为空时泄露原始派发头标记。
+export function resolveInheritedBrief(
+  input: string,
+  opts?: { parentTitle?: string | undefined; isFanOut?: boolean | undefined },
+): InheritedBrief | null {
+  const parsed = extractInheritedBrief(input);
+  if (parsed) {
+    return parsed.body || parsed.topicTitle ? parsed : null;
+  }
+  const body = input.trim();
+  if (opts?.isFanOut && body) {
+    return { parentTitle: opts.parentTitle?.trim() || '母任务', topicTitle: '', body };
+  }
+  return null;
 }

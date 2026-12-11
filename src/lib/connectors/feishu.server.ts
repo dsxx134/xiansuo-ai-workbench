@@ -1,6 +1,7 @@
 // 飞书连接器的服务端读法：全部经 cli-runner 的开放动作执行，只读。返回值的字段名以真跑结果为准，取不到就按「没读成」处理，不猜。
-import { FEISHU, FAIL_TEXT, FEISHU_DOMAINS, actionOf, areaStatus, buildArgs, parseFeishuUrl, sourceKey, tableToText, TYPE_LABEL, type Failure, type FeishuRef, type FeishuType } from './connector';
+import { ConnectorError, FEISHU, FAIL_TEXT, FEISHU_DOMAINS, actionOf, areaStatus, buildArgs, parseFeishuUrl, sourceKey, tableToText, TYPE_LABEL, type Failure, type FeishuRef, type FeishuType } from './connector';
 import { childEnv, resolveExe, runAction, type CliResult } from './cli-runner.server';
+import { KnowledgeRepository } from '../knowledge-store.server';
 import type { Db } from '../caller.server';
 
 type Obj = Record<string, unknown>;
@@ -10,8 +11,17 @@ const dataOf = (r: CliResult): Obj => { const j = parse(r.stdout); if (!isObj(j)
 const str = (o: Obj, ...keys: string[]): string => { for (const k of keys) { const v = o[k]; if (typeof v === 'string' && v) return v; if (typeof v === 'number') return String(v); } return ''; };
 const list = (o: Obj, ...keys: string[]): Obj[] => { for (const k of keys) { const v = o[k]; if (Array.isArray(v)) return v.filter(isObj); } return []; };
 
-export class FeishuError extends Error {
-  constructor(public failure: Failure) { super(failure.kind === 'scope' && failure.scopes.length ? `${FAIL_TEXT.scope}（缺：${failure.scopes.slice(0, 5).join('、')}）` : FAIL_TEXT[failure.kind]); }
+export class FeishuError extends ConnectorError {
+  constructor(public failure: Failure) {
+    super(
+      'feishu',
+      failure.kind,
+      failure.kind === 'scope' && failure.scopes.length
+        ? `${FAIL_TEXT.scope}（缺：${failure.scopes.slice(0, 5).join('、')}）`
+        : FAIL_TEXT[failure.kind],
+      failure.scopes,
+    );
+  }
 }
 async function run(actionId: string, params: Record<string, string> = {}, limit?: number): Promise<CliResult> {
   const r = await runAction(FEISHU, actionId, params, limit ? { limit } : {});
@@ -188,20 +198,26 @@ export async function readFeishu(ref: FeishuRef, hintTitle = '', part = ''): Pro
 export interface SavedFeishu { id: string; title: string; truncated: boolean; updated: boolean }
 // 同一来源以前读过就更新那一份（分类不动），没读过才新建。
 export async function saveFeishuDocs(db: Db, userId: string, docs: FeishuDoc[], category: string): Promise<SavedFeishu[]> {
-  const out: SavedFeishu[] = [];
-  for (const d of docs) {
-    const old = await db.from('workbench_materials').select('id').eq('kind', 'knowledge').eq('source', d.source).is('deleted_at' as never, null).limit(1);
-    const id = (old.data as { id: string }[] | null)?.[0]?.id;
-    if (id) {
-      const r = await db.from('workbench_materials').update({ title: d.title, content: d.content, updated_at: new Date().toISOString() }).eq('id', id);
-      if (r.error) throw new Error('资料没有保存成功，请重试');
-      out.push({ id, title: d.title, truncated: d.truncated, updated: true });
-    } else {
-      const r = await db.from('workbench_materials').insert({ owner_id: userId, kind: 'knowledge', category, title: d.title, content: d.content, source: d.source, path: '' }).select('id').single();
-      if (r.error) throw new Error('资料没有保存成功，请重试');
-      out.push({ id: (r.data as { id: string }).id, title: d.title, truncated: d.truncated, updated: false });
-    }
-  }
-  return out;
+  if (!docs.length) return [];
+  const truncatedBySource = new Map(docs.map((d) => [d.source, d.truncated]));
+  const saved = await KnowledgeRepository.saveBatch(
+    db,
+    userId,
+    docs.map((d) => ({
+      kind: 'knowledge' as const,
+      category,
+      title: d.title,
+      content: d.content,
+      source: d.source,
+      path: '',
+    })),
+    { dedupeBySource: true },
+  );
+  return saved.items.map((item) => ({
+    id: item.id,
+    title: item.title,
+    truncated: truncatedBySource.get(item.source) ?? false,
+    updated: item.updated,
+  }));
 }
 

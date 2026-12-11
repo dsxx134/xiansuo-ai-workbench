@@ -20,10 +20,29 @@ export function composeAnswers(groups: QuestionGroup[], answers: Record<string, 
   return [head, extra.trim()].filter(Boolean).join('\n\n').slice(0, max);
 }
 
-// 卡片打开时每个回答框里先放什么：提问关卡有答案的先填上（机主可以改、可以清空），其余留空。
+// 卡片打开时每个回答框里先放什么：提问关卡有答案或推荐建议的先填上（机主可以改、可以清空），其余留空。
 export function prefill(groups: QuestionGroup[]): Record<string, string> {
   const out: Record<string, string> = {};
   groups.forEach((g, gi) => g.questions.forEach((_q, qi) => { const s = g.settled?.[String(qi)]; if (s?.answer) out[answerKey(gi, qi)] = s.answer; }));
+  return out;
+}
+
+// 卡片打开时每个问题默认预挂的推荐引用资料：优先使用 recommendedMaterialIds，兜底回退到单份 materialId。
+export function prefillMaterials(groups: QuestionGroup[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  groups.forEach((g, gi) =>
+    g.questions.forEach((_q, qi) => {
+      const s = g.settled?.[String(qi)];
+      if (!s) return;
+      const raw = s.recommendedMaterialIds?.length
+        ? s.recommendedMaterialIds
+        : s.materialId
+          ? [s.materialId]
+          : [];
+      const unique = [...new Set(raw.filter(Boolean))];
+      if (unique.length) out[answerKey(gi, qi)] = unique;
+    }),
+  );
   return out;
 }
 
@@ -35,7 +54,14 @@ export function answerRemarks(groups: QuestionGroup[], answers: Record<string, s
     const said = (answers[k] ?? '').trim() || (mats.length || imgs ? ATTACHED_ONLY : '');
     if (!said) return;
     const s = g.settled?.[String(qi)];
-    out.push({ kind: 'answer', said: said.slice(0, 2000), asked: q.trim().slice(0, 600), stepId: g.stepId ?? opts.stepId, about: { ...(mats.length ? { materialIds: mats.slice(0, 20) } : {}), ...(imgs ? { images: imgs } : {}), ...(s && s.answer === said ? { excerpt: `${s.from === 'material' ? `按资料《${s.title ?? ''}》` : '沿用上次的回答'}：${s.quote}`.slice(0, 400) } : {}) } });
+    const sourceLabel = s
+      ? s.from === 'material'
+        ? `按资料《${s.title ?? ''}》`
+        : s.from === 'suggested'
+          ? `按知识库建议《${s.recommendedTitles?.[0] ?? s.title ?? ''}》`
+          : '沿用上次的回答'
+      : '';
+    out.push({ kind: 'answer', said: said.slice(0, 2000), asked: q.trim().slice(0, 600), stepId: g.stepId ?? opts.stepId, about: { ...(mats.length ? { materialIds: mats.slice(0, 20) } : {}), ...(imgs ? { images: imgs } : {}), ...(s && s.answer === said ? { excerpt: `${sourceLabel}：${s.quote}`.slice(0, 400) } : {}) } });
   }));
   if (extra.trim()) out.push({ kind: opts.extraKind, said: extra.trim().slice(0, 2000), asked: '', stepId: opts.stepId, about: {} });
   return out.slice(0, 12);

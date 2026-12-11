@@ -1,8 +1,8 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { ArrowUpRight, Calendar, CalendarRange, ChartGantt, Check, ChevronRight, FileText, Flag, Folder, FolderInput, History, Inbox, LayoutGrid, List, ListTree, Loader2, Pencil, Plus, Search, SlidersHorizontal, Sparkles, Table2, Timer, Trash2, X } from "lucide-react";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -10,25 +10,37 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { PageHeader, StageIcon, StepBar, WorkflowStatusPicker } from "@/components/workbench/bits";
 import { FilterSelect, SaveViewButton, SortControl } from "@/components/workbench/BoardToolbar";
+import { useBoardView } from "@/hooks/use-board-view";
+import { createBoardViewPref } from "@/lib/board-filters";
 import { TaskCardSheet, TaskTitleHover, type TaskCardNode } from "@/components/workbench/TaskCardSheet";
 import { ResultTools, TaskListTools } from "@/components/workbench/PageTools";
 import { TaskListChat } from "@/components/workbench/TaskListChat";
 import { TaskGantt } from "@/components/workbench/TaskGantt";
 import { TodayDueBanner } from "@/components/workbench/TodayDueBanner";
+import { WorkbenchAuditBanner } from "@/components/workbench/WorkbenchAuditCard";
 import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
+import { useIsReplayReadOnly } from "@/components/workbench/ReplayWorkbenchProvider";
 import {
-  DATE_FILTERS, DATE_FILTER_LABEL, DEFAULT_TASK_VIEW_RULE, HORIZON_LABEL, HORIZONS, HOURS, MAX_TASK_DEPTH, PRIORITIES, PRIORITY_LABEL,
+  DATE_FILTERS, DATE_FILTER_LABEL, DEFAULT_ATOMIC_SCHEDULE_HOURS, DEFAULT_TASK_VIEW_RULE, HORIZON_LABEL, HORIZONS, HOURS, MAX_ATOMIC_SCHEDULE_HOURS, MAX_TASK_DEPTH, PRIORITIES, PRIORITY_LABEL,
   SORT_KEYS, SORT_LABEL, TABLE_COLS, TABLE_COL_LABEL, TASK_VIEW_LABEL, TURNS, TURN_LABEL, UNGROUPED, UNGROUPED_FILTER, VIEWS,
-  WORKFLOW_STATUS_LABEL, WORKFLOW_STATUSES, addDaysIso, addHoursIso, ancestorPath, applyChanges, buildTaskForest,
-  canReparent, changedIds, cleanProject, countActiveFilters, datePartOf, filterTasks, flattenGroups,
-  formatScheduleLabel, getTaskViewRule, groupByTurn, groupNested, groupResultsByStep, hourPartOf, nextHourIso, nowHourIso, parentRollupOf, parseCol, parseDims, parseMode,
-  partitionTreesByDone, scheduleBucketOf, scheduleKeyOf, setTaskViewRule, sopProgressSummary, sortRows, sortTasksBy, stageOf, todayDueTasks, todayIso,
+  WORKFLOW_STATUS_LABEL, WORKFLOW_STATUSES, addHoursIso, ancestorPath, applyChanges, assessTaskScheduleGranularity, buildHourlyPresets, buildTaskForest,
+  canReparent, changedIds, cleanProject, countActiveFilters, datePartOf, detectScheduleOverlaps, filterTasks, flattenGroups,
+  formatScheduleLabel, getTaskViewRule, groupByTurn, groupNested, groupResultsByStep, hourPartOf, nowHourIso, parentRollupOf, parseCol, parseDims, parseMode,
+  partitionTreesByDone, scheduleBucketOf, scheduleDurationHours, scheduleKeyOf, setTaskViewRule, sopProgressSummary, sortRows, sortTasksBy, stageOf, todayDueTasks, todayIso,
   type Horizon, type Layout, type LayoutChange, type Mode, type NestedGroup, type Priority, type SingleTaskViewRule, type SortKey,
-  type TableCol, type TaskBranch, type TaskFilter, type TaskViewKind, type Turn, type View,
+  type TableCol, type TaskBranch, type TaskFilter, type TaskViewKind, type TaskViewPref, type Turn, type View,
   type WorkflowStatus,
 } from "@/lib/task-tree";
 import { listLayoutBackups, restoreLayout } from "@/lib/workbench.functions";
-import { layoutOf, stateOf, useWorkbench } from "@/lib/workbench-store";
+import {
+  layoutOf,
+  stateOf,
+  useKnowledgeStore,
+  useSessionStore,
+  useTasksStore,
+  useUiPanelStore,
+  type TasksContextValue,
+} from "@/lib/workbench-store";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -69,68 +81,141 @@ type Node = TaskCardNode & {
   changed: boolean;
 };
 
-const Picking = createContext<{ on: boolean; picked: Set<string>; toggle: (id: string) => void; ask: (ids: string[]) => void }>({ on: false, picked: new Set(), toggle: () => undefined, ask: () => undefined });
+type AutoActivateBadgeInfo = {
+  label: string;
+  tone: string;
+  title: string;
+};
 
-function normalizeTaskFilter(f: TaskFilter): TaskFilter {
-  const out: TaskFilter = {};
-  if (f.q?.trim()) out.q = f.q.trim();
-  if (f.date && f.date !== "all") out.date = f.date;
-  if (f.turn && f.turn !== "all") out.turn = f.turn;
-  if (f.workflowStatus && f.workflowStatus !== "all") out.workflowStatus = f.workflowStatus;
-  if (f.hideDone) out.hideDone = true;
-  if (f.project) out.project = f.project;
-  if (f.priority && f.priority !== "all") out.priority = f.priority;
-  if (f.horizon && f.horizon !== "all") out.horizon = f.horizon;
-  if (f.sop) out.sop = f.sop;
-  if (f.level && f.level !== "all") out.level = f.level;
-  return out;
+function pickLatestByAt<T extends { at?: string }>(items: readonly T[]): T | null {
+  let best: T | null = null;
+  let bestTs = -Infinity;
+  for (const item of items) {
+    const ts = item.at ? Date.parse(item.at) : NaN;
+    const score = Number.isFinite(ts) ? ts : 0;
+    if (!best || score > bestTs) {
+      best = item;
+      bestTs = score;
+    }
+  }
+  return best;
+}
+
+function startTimeLabelOf(startAt?: string | null): string {
+  if (!startAt) return "";
+  const m = /T(\d{2}:\d{2})/.exec(startAt);
+  if (m) return m[1]!;
+  const h = hourPartOf(startAt);
+  return h ? `${h}:00` : "";
+}
+
+const Picking = createContext<{ on: boolean; picked: Set<string>; toggle: (id: string) => void; ask: (ids: string[]) => void }>({ on: false, picked: new Set(), toggle: () => undefined, ask: () => undefined });
+const ScheduleHealthCtx = createContext<{
+  parentIds: ReadonlySet<string>;
+  overlapByTaskId: ReadonlyMap<string, string>;
+  autoActivateByTaskId: ReadonlyMap<string, AutoActivateBadgeInfo>;
+}>({
+  parentIds: new Set(),
+  overlapByTaskId: new Map(),
+  autoActivateByTaskId: new Map(),
+});
+
+const TASKS_BOARD_VIEW_PREF = createBoardViewPref<TaskFilter, TaskViewKind, SingleTaskViewRule, TaskViewPref>("tasks", {
+  defaultMode: "list",
+  defaultRule: DEFAULT_TASK_VIEW_RULE,
+  countFilters: countActiveFilters,
+  getRule: getTaskViewRule,
+  setRule: setTaskViewRule,
+});
+
+function viewSearchParams(savedPref: TaskViewPref | null | undefined, kind: TaskViewKind) {
+  if (kind === "list") return {};
+  const r = getTaskViewRule(savedPref, kind);
+  const rDims = kind === "tree" ? (r?.by ?? ["project"]) : r?.by;
+  const rDesc = rDims ? (r?.desc?.filter((x) => rDims.includes(x)) ?? []) : [];
+  return {
+    ...(rDims ? { by: rDims.join(","), ...(rDesc.length ? { desc: rDesc.join(",") } : {}) } : {}),
+    ...(kind === "table" && r?.tableSort ? { sort: r.tableSort, ...(r.tableDir === "desc" ? { dir: "desc" as const } : {}) } : {}),
+    ...(kind !== "tree" ? { mode: kind } : {}),
+  };
 }
 
 function TasksPage() {
-  const wb = useWorkbench();
-  const navigate = useNavigate();
   const search = Route.useSearch();
-  const proposal = wb.layoutProposal;
+  return <TasksPageContent searchOverride={search} />;
+}
+
+export function TasksPageContent({ searchOverride }: { searchOverride?: ReturnType<typeof Route.useSearch> }) {
+  const { userId, mask, refresh, kb } = useSessionStore();
+  const isReplayReadOnly = useIsReplayReadOnly();
+  const { tasks, results, taskMeta, busy, hasMore, submit, removeTasks, changeLayout, loadMore } = useTasksStore();
+  const { materials } = useKnowledgeStore();
+  const { assistant, ask, layoutProposal: proposal, setLayoutProposal, taskPlan: plan, setTaskPlan, viewPrefs, saveViewPref } = useUiPanelStore();
+  const search = searchOverride ?? {};
   const mode = proposal ? undefined : search.mode;
   const currentViewKind: TaskViewKind = mode ?? (search.by ? "tree" : "list");
-  const savedPref = wb.kb.viewPrefs?.tasks;
+  const savedPref = viewPrefs?.tasks;
   const savedRule = getTaskViewRule(savedPref, currentViewKind);
   const dims = search.by ? parseDims(search.by) : (savedRule?.by ?? ["project"]);
   const desc = search.by ? (search.desc ? parseDims(search.desc) : []) : (savedRule?.desc ?? []);
   const view: View = dims[0] ?? "project";
-  const keep = { ...(mode ? { mode } : {}), ...(mode === "table" && search.sort ? { sort: search.sort, ...(search.dir ? { dir: search.dir } : {}) } : {}) };
+  const keep = { ...(mode ? { mode } : {}), ...(mode === "table" && search.sort ? { sort: search.sort, ...(search.dir ? { dir: "desc" as const } : {}) } : {}) };
   const searchFor = (nextDims: View[], nextDesc: View[]) => { const d = nextDesc.filter((x) => nextDims.includes(x)); return { by: nextDims.join(","), ...(d.length ? { desc: d.join(",") } : {}), ...keep }; };
   const organize = (!!search.by && !mode) || !!proposal;
   const grouped = organize || !!mode;
   const [chatOpen, setChatOpen] = useChatOpen(false);
-  const canChat = !!wb.userId;
-  const plan = wb.taskPlan;
+  const canChat = !!userId;
   const [creating, setCreating] = useState("");
-  const [sortKey, setSortKey] = useState<SortKey>(() => savedRule?.sortKey ?? "smart");
-  const [sortDesc, setSortDesc] = useState(() => savedRule?.sortDesc ?? false);
-  const [showFilters, setShowFilters] = useState(() => Boolean(search.p) || countActiveFilters(savedRule?.filter ?? {}) > 0);
-  const [filter, setFilter] = useState<TaskFilter>(() => (search.p ? { project: search.p } : (savedRule?.filter ?? {})));
-  const [savingPref, setSavingPref] = useState(false);
   const [activeCardId, setActiveCardId] = useState<string | null>(() => search.card ?? null);
   useEffect(() => {
     if (search.card) setActiveCardId(search.card);
   }, [search.card]);
-  const lastViewRef = useRef<TaskViewKind>(currentViewKind);
-  const hydratedViewsRef = useRef<Set<TaskViewKind>>(new Set(savedPref ? [currentViewKind] : []));
-  useEffect(() => {
-    const viewChanged = lastViewRef.current !== currentViewKind;
-    const shouldHydrate = savedPref !== undefined && !hydratedViewsRef.current.has(currentViewKind);
-    if (!viewChanged && !shouldHydrate) return;
-    lastViewRef.current = currentViewKind;
-    if (savedPref !== undefined) hydratedViewsRef.current.add(currentViewKind);
-    const rule = savedRule ?? DEFAULT_TASK_VIEW_RULE;
-    setSortKey(rule.sortKey);
-    setSortDesc(rule.sortDesc);
-    if (!search.p) {
-      setFilter(rule.filter ?? {});
-      setShowFilters(countActiveFilters(rule.filter ?? {}) > 0);
-    }
-  }, [currentViewKind, savedPref, savedRule, search.p]);
+
+  const bv = useBoardView(TASKS_BOARD_VIEW_PREF, {
+    savedPref,
+    controlledMode: currentViewKind,
+    initialFilter: search.p ? { project: search.p } : undefined,
+    suppressSavedFilterHydration: Boolean(search.p),
+    normalizeSavedRule: (saved) => ({
+      ...saved,
+      desc: saved.desc.filter((x) => saved.by.includes(x)),
+      filter: TASKS_BOARD_VIEW_PREF.normalizeFilter(saved.filter ?? {}),
+      ...(saved.tableSort ? { tableSort: saved.tableSort, tableDir: saved.tableDir ?? "asc" } : {}),
+    }),
+    buildRule: (base) => ({
+      ...base,
+      by: currentViewKind === "list" ? (["project"] as View[]) : dims,
+      desc: currentViewKind === "list" ? [] : desc.filter((x) => dims.includes(x)),
+      filter: !base.filter.project && search.p
+        ? TASKS_BOARD_VIEW_PREF.normalizeFilter({ ...base.filter, project: search.p })
+        : base.filter,
+      ...(currentViewKind === "table" && search.sort
+        ? { tableSort: search.sort, tableDir: search.dir === "desc" ? "desc" as const : "asc" as const }
+        : {}),
+    }),
+    onSavePref: (nextPref) => saveViewPref("tasks", nextPref),
+    onSaved: (vk) => toast.success(`已保存「${TASK_VIEW_LABEL[vk]}」视图规则（不影响其他视图）`),
+    onReset: (vk) => toast.success(`已清除「${TASK_VIEW_LABEL[vk]}」视图的保存规则`),
+  });
+  const {
+    sortKey,
+    setSortKey,
+    sortDesc,
+    setSortDesc,
+    showFilters,
+    setShowFilters,
+    filter,
+    setFilter,
+    resetFilter,
+    savingPref,
+    normalizedSaved,
+    prefDirty,
+    saveView,
+    resetView,
+  } = bv;
+  const activeFilter: TaskFilter = !filter.project && search.p ? { ...filter, project: search.p } : filter;
+  const filterCount = countActiveFilters(activeFilter);
+
   // 实时时钟：跨分钟/跨天或切回标签页时自动刷新今天日期，保证日期分桶与自动工作流状态实时推进。
   const [clock, setClock] = useState(() => ({ today: todayIso(), nowIso: nowHourIso() }));
   useEffect(() => {
@@ -150,12 +235,12 @@ function TasksPage() {
   }, []);
   const { today, nowIso } = clock;
 
-  const base = wb.tasks.map((t) => layoutOf(t, wb.kb.taskMeta));
+  const base = tasks.map((t) => layoutOf(t, taskMeta));
   const shown = proposal ? applyChanges(base, proposal) : base;
   const changed = new Set(proposal ? changedIds(base, shown) : []);
   const byId = new Map(shown.map((l) => [l.id, l]));
-  const allNodes: Node[] = wb.tasks.map((t) => {
-    const st = stateOf(t); const was = layoutOf(t, wb.kb.taskMeta);
+  const allNodes: Node[] = tasks.map((t) => {
+    const st = stateOf(t); const was = layoutOf(t, taskMeta);
     return {
       ...(byId.get(t.id) ?? was),
       sop: st.sample ? "" : st.playbookTitle,
@@ -174,47 +259,73 @@ function TasksPage() {
     };
   });
   const allById = new Map(allNodes.map((n) => [n.id, n]));
-  const activeFilter: TaskFilter = !filter.project && search.p ? { ...filter, project: search.p } : filter;
-  const currentRule: SingleTaskViewRule = {
-    by: currentViewKind === "list" ? ["project"] : dims,
-    desc: currentViewKind === "list" ? [] : desc.filter((x) => dims.includes(x)),
-    sortKey,
-    sortDesc,
-    filter: normalizeTaskFilter(activeFilter),
-    ...(currentViewKind === "table" && search.sort ? { tableSort: search.sort, tableDir: search.dir === "desc" ? "desc" as const : "asc" as const } : {}),
-  };
-  const normalizedSaved: SingleTaskViewRule | null = savedRule
-    ? {
-        ...savedRule,
-        desc: savedRule.desc.filter((x) => savedRule.by.includes(x)),
-        filter: normalizeTaskFilter(savedRule.filter ?? {}),
-        ...(savedRule.tableSort ? { tableSort: savedRule.tableSort, tableDir: savedRule.tableDir ?? "asc" } : {}),
+  const scheduleHealth = useMemo(() => {
+    const parentIds = new Set<string>();
+    for (const node of allNodes) {
+      if (node.parentId && node.stage !== "done" && node.workflowStatus !== "done" && node.workflowStatus !== "canceled") {
+        parentIds.add(node.parentId);
       }
-    : null;
-  const prefDirty = !normalizedSaved || JSON.stringify(currentRule) !== JSON.stringify(normalizedSaved);
-  const handleSaveView = async () => {
-    setSavingPref(true);
-    const nextPref = setTaskViewRule(savedPref, currentViewKind, currentRule);
-    const ok = await wb.saveViewPref("tasks", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已保存「${TASK_VIEW_LABEL[currentViewKind]}」视图规则（不影响其他视图）`);
-  };
-  const handleResetView = async () => {
-    setSavingPref(true);
-    const nextPref = setTaskViewRule(savedPref, currentViewKind, null);
-    const ok = await wb.saveViewPref("tasks", nextPref);
-    setSavingPref(false);
-    if (ok) toast.success(`已清除「${TASK_VIEW_LABEL[currentViewKind]}」视图的保存规则`);
-  };
+    }
+    const overlapByTaskId = new Map<string, string>();
+    for (const ov of detectScheduleOverlaps(
+      allNodes.map((n) => ({
+        id: n.id,
+        title: n.title,
+        status: n.stage === "done" ? "done" : "running",
+        workflowStatus: n.workflowStatus ?? null,
+        parentId: n.parentId ?? null,
+        startAt: n.startAt ?? null,
+        dueDate: n.dueDate ?? null,
+        isSample: n.sample,
+      })),
+    )) {
+      if (!overlapByTaskId.has(ov.a.id)) overlapByTaskId.set(ov.a.id, `与「${ov.b.title.slice(0, 14)}」在 ${ov.overlapWindow} 撞车`);
+      if (!overlapByTaskId.has(ov.b.id)) overlapByTaskId.set(ov.b.id, `与「${ov.a.title.slice(0, 14)}」在 ${ov.overlapWindow} 撞车`);
+    }
+    const autoRuns = kb?.autoActivation?.runs ?? [];
+    const notifyLogs = kb?.ownerNotify?.logs ?? [];
+    const autoActivateByTaskId = new Map<string, AutoActivateBadgeInfo>();
+    const autoActivateTaskIds = new Set<string>();
+    for (const t of tasks) {
+      const st = stateOf(t);
+      const layout = byId.get(t.id) ?? layoutOf(t, taskMeta);
+      const enabled = Boolean(taskMeta?.[t.id]?.autoActivate?.enabled || st.autoActivate?.enabled);
+      const active = !st.sample && st.status !== "done" && layout.workflowStatus !== "done" && layout.workflowStatus !== "canceled";
+      if (!enabled || !active) continue;
+      autoActivateTaskIds.add(t.id);
+      const latestRun = pickLatestByAt(autoRuns.filter((r) => r.taskId === t.id));
+      const latestNotify = pickLatestByAt(notifyLogs.filter((l) => l.taskId === t.id));
+      if (latestRun?.status === "failed") {
+        autoActivateByTaskId.set(t.id, {
+          label: "⚠️ 自动激活受阻",
+          tone: "bg-destructive/10 text-destructive",
+          title: latestRun.reason || "到点自动激活受阻，请点开查看原因",
+        });
+      } else if (latestNotify?.status === "sent" && st.status === "waiting") {
+        autoActivateByTaskId.set(t.id, {
+          label: "🔔 已推通知待验收",
+          tone: "bg-attention-soft text-attention-foreground",
+          title: latestNotify.title || "已推送待验收通知，等待你确认",
+        });
+      } else {
+        const timePart = startTimeLabelOf(layout.startAt);
+        autoActivateByTaskId.set(t.id, {
+          label: `⏰ ${timePart || "到点"} 自动激活`,
+          tone: "bg-primary-soft text-primary",
+          title: "已开启到点自动激活（仅自动跑只读采集/起草，高风险必停）",
+        });
+      }
+    }
+    return { parentIds, overlapByTaskId, autoActivateByTaskId, autoActivateTaskIds };
+  }, [allNodes, tasks, taskMeta, kb?.autoActivation?.runs, kb?.ownerNotify?.logs, byId]);
   const filteredNodes = sortTasksBy(filterTasks(allNodes, activeFilter, today, nowIso), sortKey, sortDesc, today, nowIso);
-  const filterCount = countActiveFilters(activeFilter);
   const dueToday = todayDueTasks(allNodes, today, nowIso);
 
   const groups = groupNested(filteredNodes, dims, desc, today, nowIso);
   const projects = [...new Set(allNodes.map((n) => n.project).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh"));
   const sops = [...new Set(allNodes.map((n) => n.sop).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh"));
-  const locked = !!proposal || wb.assistant.busy;
-  const orphans = wb.hasMore ? [] : wb.results.filter((r) => !wb.tasks.some((t) => t.id === r.taskId));
+  const locked = !!proposal || assistant.busy;
+  const orphans = hasMore ? [] : results.filter((r) => !tasks.some((t) => t.id === r.taskId));
   const waiting = filteredNodes.filter((n) => n.stage === "confirm" || n.stage === "decide").length;
   const finished = filteredNodes.filter((n) => n.stage === "done").length;
 
@@ -224,82 +335,78 @@ function TasksPage() {
   const [withFiles, setWithFiles] = useState(false);
   const toggle = (id: string) => setPicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const doomedTasks = (doomed ?? []).map((id) => allNodes.find((n) => n.id === id)).filter((n): n is Node => !!n);
-  const doomedResults = wb.results.filter((r) => doomed?.includes(r.taskId)).length;
-  const doomedFiles = wb.materials.filter((m) => m.task_id && doomed?.includes(m.task_id)).length;
-  const move = (change: LayoutChange): Promise<boolean> => (locked ? Promise.resolve(false) : wb.changeLayout([change]));
+  const doomedResults = results.filter((r) => doomed?.includes(r.taskId)).length;
+  const doomedFiles = materials.filter((m) => m.task_id && doomed?.includes(m.task_id)).length;
+  const move = (change: LayoutChange): Promise<boolean> => (locked ? Promise.resolve(false) : changeLayout([change]));
   const addChildTask = async (parent: Node, title: string): Promise<boolean> => {
     const clean = title.trim();
     if (!clean || locked) return false;
-    const newId = await wb.submit(clean);
+    const newId = await submit(clean);
     if (!newId) return false;
-    await wb.changeLayout([{
+    const parentStart = parent.startAt ?? null;
+    const parentDur = scheduleDurationHours(parent.startAt, parent.dueDate);
+    const childStartAt = parentStart
+      ? (hourPartOf(parentStart) ? parentStart : `${datePartOf(parentStart)}T09:00`)
+      : null;
+    const childDueDate = childStartAt
+      ? (parent.dueDate && parentDur !== null && parentDur > 0 && parentDur <= MAX_ATOMIC_SCHEDULE_HOURS
+          ? parent.dueDate
+          : addHoursIso(childStartAt, DEFAULT_ATOMIC_SCHEDULE_HOURS))
+      : null;
+    await changeLayout([{
       id: newId,
       project: parent.project,
       priority: parent.priority,
       horizon: parent.horizon,
       parentId: parent.id,
-      ...(parent.startAt ? { startAt: parent.startAt } : {}),
-      ...(parent.dueDate ? { dueDate: parent.dueDate } : {}),
+      ...(childStartAt ? { startAt: childStartAt } : {}),
+      ...(childDueDate ? { dueDate: childDueDate } : {}),
     }]);
     toast.success(`已添加子任务「${clean.slice(0, 20)}」`);
     return true;
   };
-  const adopt = async () => { if (!proposal) return; const n = proposal.length; if (await wb.changeLayout(proposal, "AI 整理之前")) { wb.setLayoutProposal(null); toast.success(`已调整 ${n} 件。改动前的结构已备份，可在“还原”里找回`); } };
+  const adopt = async () => { if (!proposal) return; const n = proposal.length; if (await changeLayout(proposal, "AI 整理之前")) { setLayoutProposal(null); toast.success(`已调整 ${n} 件。改动前的结构已备份，可在“还原”里找回`); } };
 
   return (
     <div className={`mx-auto w-full px-3.5 pb-24 pt-4 sm:px-5 sm:pt-6 md:px-8 ${mode === "table" || mode === "gantt" ? "max-w-6xl" : "max-w-4xl"}`}>
-      <TaskListTools tasks={wb.tasks} /><ResultTools results={wb.results} />
-      <ConfirmDelete open={!!doomed} onOpenChange={(o) => { if (!o) setDoomed(null); }} title={doomedTasks.length === 1 ? `删除「${wb.mask(doomedTasks[0]?.title ?? "")}」？` : `删除这 ${doomedTasks.length} 件任务？`}
-        onConfirm={async () => { const n = doomedTasks.length; const ok = await wb.removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); if (plan) wb.setTaskPlan({ create: plan.create, remove: [] }); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
+      <TaskListTools tasks={tasks} /><ResultTools results={results} />
+      <ConfirmDelete open={!!doomed} onOpenChange={(o) => { if (!o) setDoomed(null); }} title={doomedTasks.length === 1 ? `删除「${mask(doomedTasks[0]?.title ?? "")}」？` : `删除这 ${doomedTasks.length} 件任务？`}
+        onConfirm={async () => { const n = doomedTasks.length; const ok = await removeTasks(doomedTasks.map((t) => t.id), withFiles); if (ok) { setPicked(new Set()); setPicking(false); if (plan) setTaskPlan({ create: plan.create, remove: [] }); toast.success(`已删除 ${n} 件任务`); } return ok; }}>
         <p>会一起删掉：这{doomedTasks.length > 1 ? "些" : "件"}任务的步骤进度和过程记录{doomedResults ? `、名下的 ${doomedResults} 份成果` : ""}。删除后不能恢复。</p>
         <p>会保留：所用的 SOP、知识库里的资料。</p>
         {doomedFiles > 0 && <label className="flex items-start gap-2 text-foreground"><input type="checkbox" className="mt-1" checked={withFiles} onChange={(e) => setWithFiles(e.target.checked)} /><span>同时删除它归档到知识库的 {doomedFiles} 份产出文件（不勾就留在知识库里）</span></label>}
         {doomedTasks.some((t) => t.stage === "running") && <p className="text-attention-foreground">其中有 AI 正在做的任务，没做完的那份结果会作废。</p>}
       </ConfirmDelete>
+      <ScheduleHealthCtx.Provider value={scheduleHealth}>
       <Picking.Provider value={{ on: picking, picked, toggle, ask: (ids) => { setWithFiles(false); setDoomed(ids); } }}>
       <PageHeader icon={ListTree} title="任务清单" hint={organize ? "任务树：按项目、状态、优先级、长短期与日期归类，支持 6 层母子任务。" : mode ? "换个看法：分组、排序和筛选照旧，点任何一件直接去处理。" : "先处理等你的事，其余 AI 在做；可切换工作流状态、挂接子任务与计划日期。"}>
         {allNodes.length > 0 && (picking
           ? <><Button size="sm" variant="destructive" disabled={!picked.size || locked} onClick={() => { setWithFiles(false); setDoomed([...picked]); }}><Trash2 className="size-4" />删除所选（{picked.size}）</Button><Button size="sm" variant="ghost" onClick={() => { setPicking(false); setPicked(new Set()); }}>取消</Button></>
           : <Button size="sm" variant="ghost" onClick={() => setPicking(true)}>选择</Button>)}
-        {organize && wb.userId && <Backups disabled={locked} />}
+        {organize && userId && <Backups disabled={locked} onRestored={refresh} />}
+        {userId && !isReplayReadOnly && (
+          <Button asChild variant="outline" size="sm" data-testid="tasks-replay-link">
+            <Link to="/replay" search={{ board: "tasks" }}>
+              <History className="size-4" />
+              历史快照
+            </Link>
+          </Button>
+        )}
       </PageHeader>
+      {userId && <WorkbenchAuditBanner board="tasks" />}
 
       {allNodes.length > 0 && !proposal && (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
           <div role="group" aria-label="换个看法" data-testid="view-switch" className="inline-flex max-w-full overflow-x-auto rounded-xl border border-border bg-card p-0.5 text-sm">
             {([
-              ["list", "清单", List, {}],
-              ["tree", "任务树", FolderInput, (() => {
-                const r = getTaskViewRule(savedPref, "tree");
-                const rDims = r?.by ?? ["project"];
-                const rDesc = r?.desc?.filter((x) => rDims.includes(x)) ?? [];
-                return { by: rDims.join(","), ...(rDesc.length ? { desc: rDesc.join(",") } : {}) };
-              })()],
-              ["gallery", "画册", LayoutGrid, (() => {
-                const r = getTaskViewRule(savedPref, "gallery");
-                const rDims = r?.by;
-                const rDesc = rDims ? (r?.desc?.filter((x) => rDims.includes(x)) ?? []) : [];
-                return { ...(rDims ? { by: rDims.join(","), ...(rDesc.length ? { desc: rDesc.join(",") } : {}) } : {}), mode: "gallery" as const };
-              })()],
-              ["table", "表格", Table2, (() => {
-                const r = getTaskViewRule(savedPref, "table");
-                const rDims = r?.by;
-                const rDesc = rDims ? (r?.desc?.filter((x) => rDims.includes(x)) ?? []) : [];
-                return {
-                  ...(rDims ? { by: rDims.join(","), ...(rDesc.length ? { desc: rDesc.join(",") } : {}) } : {}),
-                  ...(r?.tableSort ? { sort: r.tableSort, ...(r.tableDir === "desc" ? { dir: "desc" as const } : {}) } : {}),
-                  mode: "table" as const,
-                };
-              })()],
-              ["gantt", "甘特", ChartGantt, (() => {
-                const r = getTaskViewRule(savedPref, "gantt");
-                const rDims = r?.by;
-                const rDesc = rDims ? (r?.desc?.filter((x) => rDims.includes(x)) ?? []) : [];
-                return { ...(rDims ? { by: rDims.join(","), ...(rDesc.length ? { desc: rDesc.join(",") } : {}) } : {}), mode: "gantt" as const };
-              })()],
-            ] as const).map(([k, label, Icon, to]) => {
+              ["list", "清单", List],
+              ["tree", "任务树", FolderInput],
+              ["gallery", "画册", LayoutGrid],
+              ["table", "表格", Table2],
+              ["gantt", "甘特", ChartGantt],
+            ] as const).map(([k, label, Icon]) => {
               const on = k === "list" ? !grouped : k === "tree" ? organize : mode === k;
-              return <Link key={k} to="/tasks" search={to} aria-pressed={on} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs transition-colors sm:px-3 sm:text-sm ${on ? "bg-primary-soft font-medium text-primary" : "text-muted-foreground hover:text-foreground"}`}><Icon className="size-3.5" />{label}</Link>;
+              return <Link key={k} to="/tasks" search={viewSearchParams(savedPref, k)} aria-pressed={on} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs transition-colors sm:px-3 sm:text-sm ${on ? "bg-primary-soft font-medium text-primary" : "text-muted-foreground hover:text-foreground"}`}><Icon className="size-3.5" />{label}</Link>;
             })}
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -324,8 +431,8 @@ function TasksPage() {
               saving={savingPref}
               viewLabel={TASK_VIEW_LABEL[currentViewKind]}
               testId="tasks-save-view"
-              onSave={() => void handleSaveView()}
-              onReset={() => void handleResetView()}
+              onSave={() => void saveView()}
+              onReset={() => void resetView()}
             />
           </div>
         </div>
@@ -345,7 +452,7 @@ function TasksPage() {
               options={[{ value: "all", label: "全部层级" }, { value: "root", label: "只看顶层母任务" }]}
             />
             {filterCount > 0 && (
-              <button type="button" onClick={() => setFilter({})} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
+              <button type="button" onClick={resetFilter} className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="size-3.5" />清空筛选</button>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按日期筛选">
@@ -419,15 +526,15 @@ function TasksPage() {
         <section aria-label="AI 提的新建和删除" data-testid="task-plan" className="mt-4 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm">
           <div className="flex items-start justify-between gap-3">
             <p className="text-attention-foreground"><span className="font-medium">这是 AI 列的方案，还没有做。</span>逐项点了才生效。</p>
-            <button type="button" aria-label="收起这份方案" onClick={() => wb.setTaskPlan(null)} className="rounded-md p-1 text-attention-foreground hover:bg-card"><X className="size-4" /></button>
+            <button type="button" aria-label="收起这份方案" onClick={() => setTaskPlan(null)} className="rounded-md p-1 text-attention-foreground hover:bg-card"><X className="size-4" /></button>
           </div>
           {plan.create.length > 0 && (
             <ul className="mt-3 space-y-2" aria-label="建议新建">
               {plan.create.map((text) => (
                 <li key={text} className="flex items-start gap-3 rounded-xl border border-border bg-card px-3 py-2">
                   <Plus className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <span className="min-w-0 flex-1 whitespace-pre-wrap leading-relaxed">{wb.mask(text)}<span className="mt-0.5 block text-xs text-muted-foreground">新建后先等你确认 AI 的理解，不会自己开跑。</span></span>
-                  <Button size="sm" disabled={!!creating || wb.busy} data-testid="plan-create" onClick={async () => { setCreating(text); const id = await wb.submit(text); setCreating(""); if (id) { wb.setTaskPlan({ create: plan.create.filter((x) => x !== text), remove: plan.remove }); toast.success("已新建，在「等我处理」里"); } }}>{creating === text ? <Loader2 className="size-3.5 animate-spin" /> : null}新建这件事</Button>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap leading-relaxed">{mask(text)}<span className="mt-0.5 block text-xs text-muted-foreground">新建后先等你确认 AI 的理解，不会自己开跑。</span></span>
+                  <Button size="sm" disabled={!!creating || busy} data-testid="plan-create" onClick={async () => { setCreating(text); const id = await submit(text); setCreating(""); if (id) { setTaskPlan({ create: plan.create.filter((x) => x !== text), remove: plan.remove }); toast.success("已新建，在「等我处理」里"); } }}>{creating === text ? <Loader2 className="size-3.5 animate-spin" /> : null}新建这件事</Button>
                 </li>
               ))}
             </ul>
@@ -435,7 +542,7 @@ function TasksPage() {
           {plan.remove.some((id) => allNodes.some((n) => n.id === id)) && (
             <div className="mt-3 rounded-xl border border-destructive/30 bg-card px-3 py-2" aria-label="建议删除">
               <p className="font-medium">AI 认为你想删掉这 {plan.remove.filter((id) => allNodes.some((n) => n.id === id)).length} 件：</p>
-              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">{plan.remove.flatMap((id) => { const n = allNodes.find((x) => x.id === id); return n ? [<li key={id}>{wb.mask(n.title)}</li>] : []; })}</ul>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">{plan.remove.flatMap((id) => { const n = allNodes.find((x) => x.id === id); return n ? [<li key={id}>{mask(n.title)}</li>] : []; })}</ul>
               <div className="mt-2 flex justify-end"><Button size="sm" variant="outline" className="border-destructive/40 text-destructive hover:bg-destructive/10" data-testid="plan-delete" onClick={() => { setWithFiles(false); setDoomed(plan.remove.filter((id) => allNodes.some((n) => n.id === id))); }}><Trash2 className="size-3.5" />核对后删除…</Button></div>
             </div>
           )}
@@ -463,23 +570,23 @@ function TasksPage() {
         </div>
       )}
 
-      {(proposal || (wb.assistant.busy && wb.assistant.pending)) && (
+      {(proposal || (assistant.busy && assistant.pending)) && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-attention/50 bg-attention-soft p-4 text-sm text-attention-foreground" role="status">
           {proposal
-            ? <><span><span className="font-medium">这是 AI 提的方案，还没有生效。</span> {changed.size} 件任务会调整，已用边框标出；任务和成果一件都不会少。</span><span className="flex gap-2"><Button size="sm" onClick={() => void adopt()}><Check className="size-3.5" />就这么定</Button><Button size="sm" variant="outline" className="bg-card" onClick={() => wb.setLayoutProposal(null)}><X className="size-3.5" />不采用</Button></span></>
-            : <span className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />{wb.assistant.status || "AI 正在想…"}</span>}
+            ? <><span><span className="font-medium">这是 AI 提的方案，还没有生效。</span> {changed.size} 件任务会调整，已用边框标出；任务和成果一件都不会少。</span><span className="flex gap-2"><Button size="sm" onClick={() => void adopt()}><Check className="size-3.5" />就这么定</Button><Button size="sm" variant="outline" className="bg-card" onClick={() => setLayoutProposal(null)}><X className="size-3.5" />不采用</Button></span></>
+            : <span className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />{assistant.status || "AI 正在想…"}</span>}
         </div>
       )}
 
       {allNodes.length > 0 && filteredNodes.length === 0 && (
         <div className="mt-6 flex flex-col items-center rounded-2xl border border-dashed border-border px-6 py-10 text-center text-sm">
           <p className="font-medium text-foreground">没有符合当前筛选条件的任务</p>
-          <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => setFilter({})}>清空筛选看全部</Button>
+          <Button type="button" variant="outline" size="sm" className="mt-3" onClick={resetFilter}>清空筛选看全部</Button>
         </div>
       )}
 
       <div className={organize ? "mt-4 space-y-3" : "hidden"}>
-        {organize && groups.map((g) => <GroupCard key={`${dims.join()}-${g.key}`} group={g} view={view} projects={projects} allNodes={allNodes} allById={allById} today={today} nowIso={nowIso} locked={locked} sortKey={sortKey} sortDesc={sortDesc} onMove={move} onAddChild={addChildTask} onOpenCard={setActiveCardId} />)}
+        {organize && groups.map((g) => <GroupCard key={`${dims.join()}-${g.key}`} group={g} view={view} projects={projects} allNodes={allNodes} allById={allById} today={today} nowIso={nowIso} locked={locked} sortKey={sortKey} sortDesc={sortDesc} onMove={move} onAddChild={addChildTask} onOpenCard={setActiveCardId} onAskGroup={() => void ask("tasks", "请把未归类的任务归到合适的项目里，并判断它们的优先级和长期短期。")} />)}
       </div>
       {mode === "gallery" && filteredNodes.length > 0 && <Gallery groups={flattenGroups(groups)} allById={allById} today={today} sortKey={sortKey} sortDesc={sortDesc} locked={locked} onMove={move} onOpenCard={setActiveCardId} />}
       {mode === "table" && filteredNodes.length > 0 && <TaskTable groups={flattenGroups(groups)} allById={allById} today={today} sort={search.sort} desc={search.dir === "desc"} sortKey={sortKey} sortDesc={sortDesc} base={{ by: dims.join(","), ...(desc.length ? { desc: desc.join(",") } : {}) }} locked={locked} onMove={move} onOpenCard={setActiveCardId} />}
@@ -491,17 +598,9 @@ function TasksPage() {
           nowIso={nowIso}
           sortKey={sortKey}
           sortDesc={sortDesc}
+          autoActivateTaskIds={scheduleHealth.autoActivateTaskIds}
           onOpenCard={setActiveCardId}
-          renderStatusControl={(t) => {
-            const rollup = parentRollupOf(allNodes, t.id, today);
-            const derivedOverride = rollup.state === "active" || rollup.state === "ready_to_close" ? rollup.effectiveStatus : undefined;
-            const derivedHint = rollup.state === "active"
-              ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
-              : rollup.state === "ready_to_close"
-                ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
-                : undefined;
-            return <WorkflowStatusPicker compact status={t.workflowStatus} stage={t.stage} schedule={{ startAt: t.startAt, dueDate: t.dueDate }} today={today} derivedOverride={derivedOverride} derivedHint={derivedHint} disabled={locked} onChange={(ws) => move({ id: t.id, workflowStatus: ws })} />;
-          }}
+          renderStatusControl={(t) => <TaskStatusControl t={t} allNodes={allNodes} today={today} locked={locked} onMove={move} />}
           renderDateControl={(t) => <DatePickerPill t={t} today={today} nowIso={nowIso} locked={locked} onMove={move} />}
           {...(picking ? { renderPicker: (t) => <input type="checkbox" aria-label={`选中「${t.title}」`} checked={picked.has(t.id)} onChange={() => toggle(t.id)} className="size-3.5 shrink-0" /> } : {})}
         />
@@ -509,10 +608,10 @@ function TasksPage() {
       {orphans.length > 0 && (
         <section aria-label="其他成果" className="mt-3 rounded-2xl border border-border bg-card p-3">
           <p className="px-2 text-sm font-semibold">其他成果<span className="ml-2 rounded-full bg-muted px-1.5 text-xs font-normal text-muted-foreground">{orphans.length}</span></p>
-          <ul className="mt-1">{orphans.map((r) => <li key={r.id}><Link to="/results/$id" params={{ id: r.id }} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm hover:bg-muted"><FileText className="size-4 shrink-0 text-primary" /><span className="min-w-0 flex-1 truncate">{wb.mask(r.title)}</span><span className="shrink-0 text-xs text-muted-foreground">{r.kind}{r.sample ? " · 示例" : ""}</span></Link></li>)}</ul>
+          <ul className="mt-1">{orphans.map((r) => <ResultLinkItem key={r.id} result={r} mask={mask} size="md" />)}</ul>
         </section>
       )}
-      {wb.hasMore && <button className="mt-4 text-sm text-primary" onClick={() => void wb.loadMore()}>加载更多</button>}
+      {hasMore && <button className="mt-4 text-sm text-primary" onClick={() => void loadMore()}>加载更多</button>}
       {allNodes.length === 0 && orphans.length === 0 && (
         <div className="mt-10 flex flex-col items-center rounded-3xl border border-dashed border-border px-6 py-14 text-center">
           <span className="flex size-14 items-center justify-center rounded-2xl bg-primary-soft text-primary"><Inbox className="size-6" /></span>
@@ -521,6 +620,7 @@ function TasksPage() {
         </div>
       )}
       </Picking.Provider>
+      </ScheduleHealthCtx.Provider>
       <TaskCardSheet
         task={activeCardId ? (allById.get(activeCardId) ?? null) : null}
         allNodes={allNodes}
@@ -544,63 +644,128 @@ function TasksPage() {
         </ChatSide>
       )}
       {canChat && !chatOpen && (
-        <ChatBubbleTrigger testId="tasks-chat-open" label="和线索 AI 说任务" busy={wb.assistant.busy} onClick={() => setChatOpen(true)} />
+        <ChatBubbleTrigger testId="tasks-chat-open" label="和线索 AI 说任务" busy={assistant.busy} onClick={() => setChatOpen(true)} />
       )}
     </div>
   );
 }
 
-function DateBadge({ startAt, dueDate, stage, workflowStatus, today, nowIso }: { startAt?: string | null | undefined; dueDate?: string | null | undefined; stage: Node["stage"]; workflowStatus?: WorkflowStatus | null | undefined; today: string; nowIso?: string }) {
+function AutoActivateBadge({ taskId }: { taskId: string }) {
+  const { autoActivateByTaskId } = useContext(ScheduleHealthCtx);
+  const info = autoActivateByTaskId.get(taskId);
+  if (!info) return null;
+  return (
+    <span
+      data-testid="auto-activate-badge"
+      title={info.title}
+      className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${info.tone}`}
+    >
+      {info.label}
+    </span>
+  );
+}
+
+function DateBadge({ taskId, startAt, dueDate, stage, workflowStatus, today, nowIso, isSample }: { taskId?: string | undefined; startAt?: string | null | undefined; dueDate?: string | null | undefined; stage: Node["stage"]; workflowStatus?: WorkflowStatus | null | undefined; today: string; nowIso?: string; isSample?: boolean | undefined }) {
+  const { parentIds, overlapByTaskId } = useContext(ScheduleHealthCtx);
   const target = dueDate || startAt;
   if (!target) return null;
   const now = nowIso ?? nowHourIso();
   const b = scheduleBucketOf({ startAt: startAt ?? null, dueDate: dueDate ?? null, stage, workflowStatus: workflowStatus ?? null }, today, now);
   const label = formatScheduleLabel(startAt, dueDate, today, now, stage);
+  const hasChildren = Boolean(taskId && parentIds.has(taskId));
+  const gran = assessTaskScheduleGranularity(
+    { startAt: startAt ?? null, dueDate: dueDate ?? null, workflowStatus: workflowStatus ?? null, status: stage === "done" ? "done" : "running", isSample },
+    { hasChildren },
+  );
+  const overlapHint = taskId ? overlapByTaskId.get(taskId) : undefined;
+  const warnText = overlapHint
+    ? "撞车"
+    : !gran.ok
+      ? (gran.issue === "too_broad" && gran.durationHours ? `${gran.durationHours}h太泛` : "缺小时")
+      : "";
   const cls = b === "overdue"
     ? "bg-destructive/10 text-destructive"
-    : b === "today"
-      ? "bg-attention-soft text-attention-foreground"
-      : b === "tomorrow"
-        ? "bg-primary-soft text-primary"
-        : "bg-muted text-muted-foreground";
-  return <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}><Calendar className="size-3" />{label}</span>;
+    : warnText
+      ? "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+      : b === "today"
+        ? "bg-attention-soft text-attention-foreground"
+        : b === "tomorrow"
+          ? "bg-primary-soft text-primary"
+          : "bg-muted text-muted-foreground";
+  return (
+    <span
+      title={overlapHint || (!gran.ok ? gran.reasonText : undefined)}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}
+    >
+      <Calendar className="size-3" />
+      {label}
+      {warnText && <span className="rounded bg-amber-500/20 px-1 text-[10px] font-semibold">· {warnText}</span>}
+    </span>
+  );
 }
 
 function DatePickerPill({ t, today, nowIso: passedNowIso, locked, onMove }: { t: Node; today: string; nowIso?: string; locked: boolean; onMove: (c: LayoutChange) => void }) {
+  const { parentIds, overlapByTaskId } = useContext(ScheduleHealthCtx);
   const [open, setOpen] = useState(false);
   const [sd, setSd] = useState(() => datePartOf(t.startAt));
   const [sh, setSh] = useState(() => hourPartOf(t.startAt) || (t.startAt ? "09" : ""));
   const [dd, setDd] = useState(() => datePartOf(t.dueDate));
-  const [dh, setDh] = useState(() => hourPartOf(t.dueDate) || (t.dueDate ? "18" : ""));
+  const [dh, setDh] = useState(() => hourPartOf(t.dueDate) || (t.dueDate ? "11" : ""));
   const nowIso = passedNowIso ?? nowHourIso();
   const target = scheduleKeyOf(t);
   const b = scheduleBucketOf(t, today, nowIso);
+  const hasChildren = parentIds.has(t.id);
+  const gran = assessTaskScheduleGranularity(
+    { startAt: t.startAt ?? null, dueDate: t.dueDate ?? null, workflowStatus: t.workflowStatus ?? null, status: t.stage === "done" ? "done" : "running", isSample: t.sample },
+    { hasChildren },
+  );
+  const overlapHint = overlapByTaskId.get(t.id);
+  const warnText = overlapHint
+    ? "撞车"
+    : !gran.ok
+      ? (gran.issue === "too_broad" && gran.durationHours ? `${gran.durationHours}h太泛` : "缺小时")
+      : "";
   const label = target ? formatScheduleLabel(t.startAt, t.dueDate, today, nowIso, t.stage) : "设时间";
   const cls = !target
     ? "border border-dashed border-border/80 bg-transparent text-muted-foreground hover:border-border hover:bg-muted"
     : b === "overdue"
       ? "bg-destructive/10 text-destructive"
-      : b === "today"
-        ? "bg-attention-soft font-medium text-attention-foreground"
-        : b === "tomorrow"
-          ? "bg-primary-soft text-primary"
-          : "bg-muted text-muted-foreground";
+      : warnText
+        ? "bg-amber-500/15 font-medium text-amber-800 dark:text-amber-200"
+        : b === "today"
+          ? "bg-attention-soft font-medium text-attention-foreground"
+          : b === "tomorrow"
+            ? "bg-primary-soft text-primary"
+            : "bg-muted text-muted-foreground";
 
   const resetDraft = () => {
-    setSd(datePartOf(t.startAt));
-    setSh(hourPartOf(t.startAt) || (t.startAt ? "09" : ""));
+    const startDate = datePartOf(t.startAt);
+    const startHour = hourPartOf(t.startAt) || (t.startAt ? "09" : "");
+    setSd(startDate);
+    setSh(startHour);
     setDd(datePartOf(t.dueDate));
-    setDh(hourPartOf(t.dueDate) || (t.dueDate ? "18" : ""));
+    setDh(hourPartOf(t.dueDate) || (t.dueDate ? String(Math.min(23, Number(startHour || "09") + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, "0") : ""));
   };
   const applyPreset = (startAt: string | null, dueDate: string | null) => {
     onMove({ id: t.id, startAt, dueDate });
     setOpen(false);
   };
+  const applyDuration = (hours: number) => {
+    const baseDate = sd || today;
+    const baseHour = sh || "09";
+    const s = `${baseDate}T${baseHour}:00`;
+    const nextDue = addHoursIso(s, hours);
+    setSd(baseDate);
+    setSh(baseHour);
+    setDd(datePartOf(nextDue));
+    setDh(hourPartOf(nextDue));
+  };
   const saveDraft = () => {
     const startAt = sd ? `${sd}T${sh || "09"}:00` : null;
-    let dueDate = dd ? `${dd}T${dh || "18"}:00` : null;
+    const fallbackDueHour = String(Math.min(23, Number(sh || "09") + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, "0");
+    let dueDate = dd ? `${dd}T${dh || fallbackDueHour}:00` : null;
     if (startAt && (!dueDate || dueDate <= startAt)) {
-      dueDate = addHoursIso(startAt, 1);
+      dueDate = addHoursIso(startAt, DEFAULT_ATOMIC_SCHEDULE_HOURS);
     }
     onMove({ id: t.id, startAt, dueDate });
     setOpen(false);
@@ -610,28 +775,46 @@ function DatePickerPill({ t, today, nowIso: passedNowIso, locked, onMove }: { t:
     setSh(nextHour);
     if (!nextDate) return;
     const s = `${nextDate}T${nextHour || "09"}:00`;
-    const curD = dd ? `${dd}T${dh || "18"}:00` : "";
-    if (!curD || curD <= s) {
-      const bumped = addHoursIso(s, 1);
+    const curD = dd && dh ? `${dd}T${dh}:00` : "";
+    const curDur = curD ? scheduleDurationHours(s, curD) : null;
+    if (!curD || curD <= s || (curDur !== null && curDur > MAX_ATOMIC_SCHEDULE_HOURS && !hasChildren)) {
+      const bumped = addHoursIso(s, DEFAULT_ATOMIC_SCHEDULE_HOURS);
       setDd(datePartOf(bumped));
       setDh(hourPartOf(bumped));
     }
   };
-  const tomorrow = addDaysIso(today, 1);
+  const draftStart = sd && sh ? `${sd}T${sh}:00` : null;
+  const draftDue = dd && dh ? `${dd}T${dh}:00` : null;
+  const draftCheck = assessTaskScheduleGranularity(
+    { startAt: draftStart, dueDate: draftDue, workflowStatus: t.workflowStatus ?? null, status: "running", isSample: t.sample },
+    { hasChildren },
+  );
+  const presets = buildHourlyPresets(today);
   return (
     <Popover open={open} onOpenChange={(v) => { if (v) resetDraft(); setOpen(v); }}>
       <PopoverTrigger asChild>
-        <button type="button" disabled={locked} title={target ? `起止时间：${t.startAt || "未设"} → ${t.dueDate || "未设"}，点一下修改` : "设置开始与截止时间（精确到小时）"} aria-label={`计划时间：${label}`} className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs transition-colors ${cls}`}>
-          <Calendar className="size-3" />{label}
+        <button
+          type="button"
+          disabled={locked}
+          title={overlapHint || (!gran.ok ? gran.reasonText : (target ? `起止时间：${t.startAt || "未设"} → ${t.dueDate || "未设"}，点一下修改` : "设置精确到小时的起止时间（建议 1–2 小时）"))}
+          aria-label={`计划时间：${label}`}
+          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs transition-colors ${cls}`}
+        >
+          <Calendar className="size-3" />
+          {label}
+          {warnText && <span className="rounded bg-amber-500/20 px-1 text-[10px] font-semibold">· {warnText}</span>}
         </button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(18rem,calc(100vw-1.5rem))] p-3 text-xs">
-        <p className="mb-2 font-medium text-muted-foreground">设置起止时间（默认精确到小时）</p>
+      <PopoverContent align="end" className="w-[min(20rem,calc(100vw-1.5rem))] p-3 text-xs">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <p className="font-medium text-muted-foreground">小时排期（建议 1–2h，单卡 ≤ {MAX_ATOMIC_SCHEDULE_HOURS}h）</p>
+        </div>
         <div className="grid grid-cols-2 gap-1.5">
-          <button type="button" onClick={() => applyPreset(nextHourIso(new Date(), 0), nextHourIso(new Date(), 1))} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">现在起 1 小时</button>
-          <button type="button" onClick={() => applyPreset(`${today}T20:00`, `${today}T22:00`)} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">今晚 20–22 点</button>
-          <button type="button" onClick={() => applyPreset(`${tomorrow}T09:00`, `${tomorrow}T12:00`)} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">明天上午 9–12</button>
-          <button type="button" onClick={() => applyPreset(`${tomorrow}T14:00`, `${tomorrow}T18:00`)} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">明天下午 14–18</button>
+          {presets.map((p) => (
+            <button key={p.id} type="button" onClick={() => applyPreset(p.startAt, p.dueDate)} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">
+              {p.label}
+            </button>
+          ))}
         </div>
         <div className="mt-2.5 space-y-2 border-t border-border pt-2.5">
           <div className="flex items-center gap-1.5">
@@ -644,12 +827,28 @@ function DatePickerPill({ t, today, nowIso: passedNowIso, locked, onMove }: { t:
           </div>
           <div className="flex items-center gap-1.5">
             <span className="w-8 shrink-0 text-muted-foreground">截止</span>
-            <input type="date" aria-label="截止日期" value={dd} onChange={(e) => { setDd(e.target.value); if (e.target.value && !dh) setDh("18"); }} className="h-8 min-w-0 flex-1 rounded-lg border border-input bg-background px-2 text-xs" />
+            <input type="date" aria-label="截止日期" value={dd} onChange={(e) => { setDd(e.target.value); if (e.target.value && !dh) setDh(String(Math.min(23, Number(sh || "09") + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, "0")); }} className="h-8 min-w-0 flex-1 rounded-lg border border-input bg-background px-2 text-xs" />
             <select aria-label="截止小时" value={dh} onChange={(e) => { if (!dd) setDd(sd || today); setDh(e.target.value); }} className="h-8 w-20 rounded-lg border border-input bg-background px-1.5 text-xs">
               <option value="">小时</option>
               {HOURS.map((h) => <option key={h} value={h}>{h}:00</option>)}
             </select>
           </div>
+          <div className="flex items-center gap-1.5">
+            <span className="w-8 shrink-0 text-muted-foreground">时长</span>
+            {[1, 2, 3].map((h) => (
+              <button key={h} type="button" onClick={() => applyDuration(h)} className="rounded-md border border-border px-2 py-0.5 text-[11px] hover:border-primary hover:bg-muted">
+                +{h} 小时
+              </button>
+            ))}
+          </div>
+          {!draftCheck.ok && (
+            <p className="rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] text-amber-900 dark:text-amber-200">
+              ⚠️ {draftCheck.reasonText}
+            </p>
+          )}
+          {hasChildren && (
+            <p className="text-[11px] text-muted-foreground">L1 母任务允许跨时段汇总下级子任务。</p>
+          )}
         </div>
         <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border pt-2">
           {(sd || dd || t.startAt || t.dueDate)
@@ -663,9 +862,332 @@ function DatePickerPill({ t, today, nowIso: passedNowIso, locked, onMove }: { t:
 }
 
 const leafLabel = (path: string[]) => path.join(" · ");
-function Gallery({ groups, allById, today, sortKey, sortDesc, locked, onMove, onOpenCard }: { groups: { key: string; path: string[]; tasks: Node[] }[]; allById: ReadonlyMap<string, Node>; today: string; sortKey: SortKey; sortDesc: boolean; locked: boolean; onMove: (c: LayoutChange) => void; onOpenCard: (id: string) => void }) {
-  const wb = useWorkbench();
+
+function rollupStatusMeta(rollup: ReturnType<typeof parentRollupOf> | null) {
+  const derivedOverride = rollup && (rollup.state === "active" || rollup.state === "ready_to_close") ? rollup.effectiveStatus : undefined;
+  const derivedHint = rollup?.state === "active"
+    ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
+    : rollup?.state === "ready_to_close"
+      ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
+      : undefined;
+  return { derivedOverride, derivedHint };
+}
+
+function TaskStatusControl({
+  t,
+  allNodes,
+  today,
+  locked,
+  hasChildren = true,
+  onMove,
+}: {
+  t: Node;
+  allNodes: Node[];
+  today: string;
+  locked: boolean;
+  hasChildren?: boolean;
+  onMove: (c: LayoutChange) => Promise<boolean> | void;
+}) {
+  const rollup = hasChildren ? parentRollupOf(allNodes, t.id, today) : null;
+  const { derivedOverride, derivedHint } = rollupStatusMeta(rollup);
+  return (
+    <WorkflowStatusPicker
+      compact
+      status={t.workflowStatus}
+      stage={t.stage}
+      schedule={{ startAt: t.startAt, dueDate: t.dueDate }}
+      today={today}
+      derivedOverride={derivedOverride}
+      derivedHint={derivedHint}
+      disabled={locked}
+      onChange={(ws) => onMove({ id: t.id, workflowStatus: ws })}
+    />
+  );
+}
+
+function PriorityPill({
+  priority,
+  locked,
+  onChange,
+}: {
+  priority: Priority;
+  locked: boolean;
+  onChange: (next: Priority) => void;
+}) {
+  const nextPriority = PRIORITIES[(PRIORITIES.indexOf(priority) + 1) % PRIORITIES.length] ?? "medium";
+  return (
+    <button
+      type="button"
+      disabled={locked}
+      title="点一下换优先级"
+      aria-label={`优先级 ${PRIORITY_LABEL[priority]}，点一下改成${PRIORITY_LABEL[nextPriority]}`}
+      onClick={() => onChange(nextPriority)}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs ${PRIORITY_TONE[priority]}`}
+    >
+      <Flag className="size-3" />
+      {PRIORITY_LABEL[priority]}
+    </button>
+  );
+}
+
+function HorizonPill({
+  horizon,
+  locked,
+  onChange,
+}: {
+  horizon: Horizon;
+  locked: boolean;
+  onChange: (next: Horizon) => void;
+}) {
+  const nextHorizon: Horizon = horizon === "short" ? "long" : "short";
+  return (
+    <button
+      type="button"
+      disabled={locked}
+      title="点一下切换长期 / 短期"
+      aria-label={`${HORIZON_LABEL[horizon]}，点一下改成${HORIZON_LABEL[nextHorizon]}`}
+      onClick={() => onChange(nextHorizon)}
+      className="hidden shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex"
+    >
+      {horizon === "long" ? <CalendarRange className="size-3" /> : <Timer className="size-3" />}
+      {HORIZON_LABEL[horizon]}
+    </button>
+  );
+}
+
+function ResultLinkItem({
+  result,
+  mask,
+  size = "sm",
+}: {
+  result: TasksContextValue["results"][number];
+  mask: (text: string) => string;
+  size?: "sm" | "md";
+}) {
+  return (
+    <li>
+      <Link
+        to="/results/$id"
+        params={{ id: result.id }}
+        className={`flex items-center gap-2 rounded-lg px-2 hover:bg-muted ${size === "md" ? "py-1.5 text-sm" : "py-1 text-xs"}`}
+      >
+        <FileText className={`${size === "md" ? "size-4" : "size-3.5"} shrink-0 text-primary`} />
+        <span className="min-w-0 flex-1 truncate text-foreground">{mask(result.title)}</span>
+        <span className={`shrink-0 text-muted-foreground ${size === "md" ? "text-xs" : "text-[11px]"}`}>
+          {result.kind}{result.sample ? " · 示例" : ""}
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+function BranchToggleButtons({
+  t,
+  hasChildren,
+  childrenOpen,
+  stepsOpen,
+  onToggleChildren,
+  onToggleSteps,
+}: {
+  t: Node;
+  hasChildren: boolean;
+  childrenOpen: boolean;
+  stepsOpen: boolean;
+  onToggleChildren: () => void;
+  onToggleSteps: () => void;
+}) {
   const pick = useContext(Picking);
+  return (
+    <>
+      {pick.on && (
+        <input
+          type="checkbox"
+          aria-label={`选中「${t.title}」`}
+          checked={pick.picked.has(t.id)}
+          onChange={() => pick.toggle(t.id)}
+          className="size-4 shrink-0"
+        />
+      )}
+      {hasChildren ? (
+        <button
+          type="button"
+          data-testid="toggle-children"
+          aria-expanded={childrenOpen}
+          aria-label={`${childrenOpen ? "收起" : "展开"}「${t.title}」的子任务`}
+          onClick={onToggleChildren}
+          className="rounded-md p-0.5 text-muted-foreground hover:text-foreground"
+        >
+          <ChevronRight className={`size-4 transition-transform ${childrenOpen ? "rotate-90" : ""}`} />
+        </button>
+      ) : (
+        <button
+          type="button"
+          data-testid="toggle-steps"
+          aria-expanded={stepsOpen}
+          aria-label={`${stepsOpen ? "收起" : "展开"}「${t.title}」的 SOP 步骤与成果`}
+          onClick={onToggleSteps}
+          className="rounded-md p-0.5 text-muted-foreground hover:text-foreground"
+        >
+          <ChevronRight className={`size-4 transition-transform ${stepsOpen ? "rotate-90" : ""}`} />
+        </button>
+      )}
+    </>
+  );
+}
+
+function BranchCountPills({
+  t,
+  branch,
+  resultsCount,
+  hasChildren,
+  hasOwnSteps,
+  childrenOpen,
+  stepsOpen,
+  onToggleChildren,
+  onToggleSteps,
+}: {
+  t: Node;
+  branch: TaskBranch<Node>;
+  resultsCount: number;
+  hasChildren: boolean;
+  hasOwnSteps: boolean;
+  childrenOpen: boolean;
+  stepsOpen: boolean;
+  onToggleChildren: () => void;
+  onToggleSteps: () => void;
+}) {
+  return (
+    <>
+      {hasChildren && (
+        <button
+          type="button"
+          aria-expanded={childrenOpen}
+          onClick={onToggleChildren}
+          className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+        >
+          子 {branch.stats.done}/{branch.stats.total}
+        </button>
+      )}
+      {hasChildren && hasOwnSteps && (
+        <button
+          type="button"
+          aria-expanded={stepsOpen}
+          onClick={onToggleSteps}
+          className="shrink-0 rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary hover:text-primary"
+        >
+          {t.total > 0 ? `步骤 ${t.done}/${t.total}` : `成果 ${resultsCount}`}
+        </button>
+      )}
+    </>
+  );
+}
+
+function ParentCloseoutBanner({
+  t,
+  rollup,
+  hasRemainingOwnSteps,
+  mask,
+  onMove,
+  className,
+}: {
+  t: Node;
+  rollup: ReturnType<typeof parentRollupOf>;
+  hasRemainingOwnSteps: boolean;
+  mask: (text: string) => string;
+  onMove: (c: LayoutChange) => Promise<boolean> | void;
+  className: string;
+}) {
+  return (
+    <div
+      data-testid="parent-closeout-prompt"
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-success/40 bg-success-soft/60 px-3 py-1.5 text-xs text-success ${className}`}
+    >
+      <span>
+        名下 {rollup.childCount} 个子任务已全部到达终态（完成 {rollup.doneCount}
+        {rollup.canceledCount > 0 ? `，取消 ${rollup.canceledCount}` : ""}）。
+      </span>
+      <div className="flex items-center gap-1.5">
+        {hasRemainingOwnSteps && (
+          <Link
+            to="/tasks/$id"
+            params={{ id: t.id }}
+            className="rounded-full border border-success/40 bg-card px-2.5 py-0.5 font-medium text-foreground hover:border-primary hover:text-primary"
+          >
+            继续母任务步骤
+          </Link>
+        )}
+        <button
+          type="button"
+          data-testid="parent-confirm-closeout"
+          onClick={async () => {
+            const ok = await onMove({ id: t.id, workflowStatus: "done" });
+            if (ok !== false) toast.success(`已确认收口「${mask(t.title).slice(0, 18)}」`);
+          }}
+          className="rounded-full bg-success px-2.5 py-0.5 font-medium text-white hover:opacity-95"
+        >
+          确认收口
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InlineAddChildForm({
+  depth,
+  childTitle,
+  submittingChild,
+  onChangeTitle,
+  onSubmit,
+  onCancel,
+  className,
+}: {
+  depth: number;
+  childTitle: string;
+  submittingChild: boolean;
+  onChangeTitle: (value: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  className: string;
+}) {
+  return (
+    <form
+      className={`flex items-center gap-2 bg-muted/30 text-xs ${className}`}
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      <input
+        autoFocus
+        aria-label="输入子任务名称"
+        value={childTitle}
+        maxLength={120}
+        onChange={(e) => onChangeTitle(e.target.value)}
+        placeholder={`新建第 ${depth + 1} 层子任务（回车提交）…`}
+        className="h-7 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
+      />
+      <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={submittingChild || !childTitle.trim()}>
+        {submittingChild ? "添加中…" : "添加"}
+      </Button>
+      <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={onCancel}>
+        取消
+      </Button>
+    </form>
+  );
+}
+
+function Gallery({ groups, allById, today, sortKey, sortDesc, locked, onMove, onOpenCard }: { groups: { key: string; path: string[]; tasks: Node[] }[]; allById: ReadonlyMap<string, Node>; today: string; sortKey: SortKey; sortDesc: boolean; locked: boolean; onMove: (c: LayoutChange) => void; onOpenCard: (id: string) => void }) {
+  const { mask } = useSessionStore();
+  const { results } = useTasksStore();
+  const pick = useContext(Picking);
+  const allArr = useMemo(() => [...allById.values()], [allById]);
+  const childCountByParent = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const node of allArr) {
+      if (node.parentId) counts.set(node.parentId, (counts.get(node.parentId) ?? 0) + 1);
+    }
+    return counts;
+  }, [allArr]);
   return (
     <div className="mt-4 space-y-6" data-testid="task-gallery">
       {groups.map((g) => (
@@ -673,34 +1195,27 @@ function Gallery({ groups, allById, today, sortKey, sortDesc, locked, onMove, on
           <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold">{leafLabel(g.path)}<span className="rounded-full bg-muted px-2 text-xs font-normal text-muted-foreground">{g.tasks.length}</span></h2>
           <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {sortTasksBy(g.tasks, sortKey, sortDesc, today).map((t) => {
-              const latest = wb.results.find((r) => r.taskId === t.id);
+              const latest = results.find((r) => r.taskId === t.id);
               const chain = ancestorPath(allById, t.id);
-              const allArr = [...allById.values()];
-              const childCount = allArr.filter((x) => x.parentId === t.id).length;
-              const rollup = childCount > 0 ? parentRollupOf(allArr, t.id, today) : null;
-              const derivedOverride = rollup && (rollup.state === "active" || rollup.state === "ready_to_close") ? rollup.effectiveStatus : undefined;
-              const derivedHint = rollup?.state === "active"
-                ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
-                : rollup?.state === "ready_to_close"
-                  ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
-                  : undefined;
+              const childCount = childCountByParent.get(t.id) ?? 0;
               return (
                 <li key={t.id} data-testid="task-card" className={`relative flex flex-col rounded-2xl border bg-card transition-colors hover:border-primary ${t.stage === "confirm" || t.stage === "decide" ? "border-attention/50" : "border-border"}`}>
                   {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="absolute right-3 top-3 z-10 size-4" />}
                   <div className="flex flex-wrap items-center gap-1.5 px-4 pt-3.5 text-xs text-muted-foreground">
-                    <WorkflowStatusPicker compact status={t.workflowStatus} stage={t.stage} schedule={{ startAt: t.startAt, dueDate: t.dueDate }} today={today} derivedOverride={derivedOverride} derivedHint={derivedHint} disabled={locked} onChange={(ws) => onMove({ id: t.id, workflowStatus: ws })} />
+                    <TaskStatusControl t={t} allNodes={allArr} today={today} locked={locked} hasChildren={childCount > 0} onMove={onMove} />
                     {t.priority === "high" && t.stage !== "done" && <span className="inline-flex items-center gap-1 text-attention-foreground"><Flag className="size-3" />高</span>}
-                    <DateBadge startAt={t.startAt} dueDate={t.dueDate} stage={t.stage} workflowStatus={t.workflowStatus} today={today} />
+                    <DateBadge taskId={t.id} startAt={t.startAt} dueDate={t.dueDate} stage={t.stage} workflowStatus={t.workflowStatus} today={today} isSample={t.sample} />
+                    <AutoActivateBadge taskId={t.id} />
                     <Link to="/tasks/$id" params={{ id: t.id }} title="进入执行页" aria-label={`进入「${t.title}」执行页`} className="ml-auto inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-primary hover:bg-primary-soft">
                       执行 <ArrowUpRight className="size-3" />
                     </Link>
                   </div>
                   <TaskTitleHover task={t} allById={allById} today={today} onOpenCard={onOpenCard}>
                     <button type="button" data-testid="task-open-card" onClick={() => onOpenCard(t.id)} className="flex min-h-28 flex-1 flex-col px-4 pb-4 pt-2 text-left">
-                      {chain.length > 0 && <span className="truncate text-[11px] text-muted-foreground">隶属：{chain.map((x) => wb.mask(x)).join(" / ")}</span>}
-                      <span className="mt-1 line-clamp-2 text-sm font-medium leading-snug">{wb.mask(t.title)}{t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}</span>
-                      {t.todo ? <span className="mt-1.5 line-clamp-2 text-xs font-medium text-attention-foreground">{wb.mask(t.todo)}</span>
-                        : latest ? <span className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground">{wb.mask(latest.summary || latest.title)}</span>
+                      {chain.length > 0 && <span className="truncate text-[11px] text-muted-foreground">隶属：{chain.map((x) => mask(x)).join(" / ")}</span>}
+                      <span className="mt-1 line-clamp-2 text-sm font-medium leading-snug">{mask(t.title)}{t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}</span>
+                      {t.todo ? <span className="mt-1.5 line-clamp-2 text-xs font-medium text-attention-foreground">{mask(t.todo)}</span>
+                        : latest ? <span className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground">{mask(latest.summary || latest.title)}</span>
                         : t.doing ? <span className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">正在：{t.doing}</span> : null}
                       <span className="mt-auto flex items-center gap-2 pt-3 text-xs text-muted-foreground">{t.total > 0 && <><StepBar done={t.done} total={t.total} /><span className="tabular-nums">{t.done}/{t.total}</span></>}{childCount > 0 && <span>{childCount} 子任务</span>}{t.project && <span className="ml-auto inline-flex min-w-0 items-center gap-1"><Folder className="size-3 shrink-0" /><span className="truncate">{t.project}</span></span>}</span>
                     </button>
@@ -716,8 +1231,16 @@ function Gallery({ groups, allById, today, sortKey, sortDesc, locked, onMove, on
 }
 
 function TaskTable({ groups, allById, today, sort, desc, sortKey, sortDesc, base, locked, onMove, onOpenCard }: { groups: { key: string; path: string[]; tasks: Node[] }[]; allById: ReadonlyMap<string, Node>; today: string; sort: TableCol | undefined; desc: boolean; sortKey: SortKey; sortDesc: boolean; base: { by: string; desc?: string }; locked: boolean; onMove: (c: LayoutChange) => void; onOpenCard: (id: string) => void }) {
-  const wb = useWorkbench();
+  const { mask } = useSessionStore();
   const pick = useContext(Picking);
+  const allArr = useMemo(() => [...allById.values()], [allById]);
+  const parentsWithChildren = useMemo(() => {
+    const s = new Set<string>();
+    for (const node of allArr) {
+      if (node.parentId) s.add(node.parentId);
+    }
+    return s;
+  }, [allArr]);
   return (
     <div className="mt-4 overflow-x-auto rounded-2xl border border-border bg-card" data-testid="task-table">
       <table className="w-full min-w-[780px] text-left text-sm">
@@ -736,34 +1259,31 @@ function TaskTable({ groups, allById, today, sort, desc, sortKey, sortDesc, base
             <tr className="bg-muted/50"><th colSpan={TABLE_COLS.length + (pick.on ? 1 : 0)} scope="rowgroup" className="px-3 py-1.5 text-xs font-medium text-muted-foreground">{leafLabel(g.path)}<span className="ml-2 font-normal">{g.tasks.length}</span></th></tr>
             {(sort ? sortRows(g.tasks, sort, desc) : sortTasksBy(g.tasks, sortKey, sortDesc, today)).map((t) => {
               const chain = ancestorPath(allById, t.id);
-              const allArr = [...allById.values()];
-              const rollup = allArr.some((x) => x.parentId === t.id) ? parentRollupOf(allArr, t.id, today) : null;
-              const derivedOverride = rollup && (rollup.state === "active" || rollup.state === "ready_to_close") ? rollup.effectiveStatus : undefined;
-              const derivedHint = rollup?.state === "active"
-                ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
-                : rollup?.state === "ready_to_close"
-                  ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
-                  : undefined;
               return (
                 <tr key={t.id} data-testid="task-table-row" className="border-t border-border/60 hover:bg-muted/40">
                   {pick.on && <td className="px-3 py-2"><input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4" /></td>}
                   <td className="max-w-80 px-3 py-2">
-                    {chain.length > 0 && <span className="block truncate text-[11px] text-muted-foreground">{chain.map((x) => wb.mask(x)).join(" / ")}</span>}
+                    {chain.length > 0 && <span className="block truncate text-[11px] text-muted-foreground">{chain.map((x) => mask(x)).join(" / ")}</span>}
                     <div className="flex items-center gap-1.5">
                       <TaskTitleHover task={t} allById={allById} today={today} onOpenCard={onOpenCard}>
                         <button type="button" data-testid="task-open-card" onClick={() => onOpenCard(t.id)} className="min-w-0 flex-1 truncate text-left font-medium hover:text-primary">
-                          {wb.mask(t.title)}
+                          {mask(t.title)}
                         </button>
                       </TaskTitleHover>
                       <Link to="/tasks/$id" params={{ id: t.id }} title="进入执行页" aria-label={`进入「${t.title}」执行页`} className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-primary">
                         <ArrowUpRight className="size-3.5" />
                       </Link>
                     </div>
-                    {t.todo && <span className="block truncate text-xs text-attention-foreground">{wb.mask(t.todo)}</span>}
+                    {t.todo && <span className="block truncate text-xs text-attention-foreground">{mask(t.todo)}</span>}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{t.project || UNGROUPED}</td>
-                  <td className="whitespace-nowrap px-3 py-2">{(t.dueDate || t.startAt) ? <DateBadge startAt={t.startAt} dueDate={t.dueDate} stage={t.stage} workflowStatus={t.workflowStatus} today={today} /> : <span className="text-xs text-muted-foreground">—</span>}</td>
-                  <td className="whitespace-nowrap px-3 py-2"><WorkflowStatusPicker compact status={t.workflowStatus} stage={t.stage} schedule={{ startAt: t.startAt, dueDate: t.dueDate }} today={today} derivedOverride={derivedOverride} derivedHint={derivedHint} disabled={locked} onChange={(ws) => onMove({ id: t.id, workflowStatus: ws })} /></td>
+                  <td className="whitespace-nowrap px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(t.dueDate || t.startAt) ? <DateBadge taskId={t.id} startAt={t.startAt} dueDate={t.dueDate} stage={t.stage} workflowStatus={t.workflowStatus} today={today} isSample={t.sample} /> : <span className="text-xs text-muted-foreground">—</span>}
+                      <AutoActivateBadge taskId={t.id} />
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2"><TaskStatusControl t={t} allNodes={allArr} today={today} locked={locked} hasChildren={parentsWithChildren.has(t.id)} onMove={onMove} /></td>
                   <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{PRIORITY_LABEL[t.priority]}</td>
                   <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{HORIZON_LABEL[t.horizon]}</td>
                   <td className="whitespace-nowrap px-3 py-2 tabular-nums text-muted-foreground">{t.updatedAt.slice(0, 10)}</td>
@@ -787,8 +1307,8 @@ function todoOf(st: ReturnType<typeof stateOf>): string {
 }
 
 // 清单与任务树共用的步骤展开面板：顶部清晰标明 SOP 执行到第几步，每一步下方直接缩进挂载该步正序产出物。
-function TaskStepsPanel({ t, results }: { t: Node; results: ReturnType<typeof useWorkbench>["results"] }) {
-  const wb = useWorkbench();
+function TaskStepsPanel({ t, results }: { t: Node; results: TasksContextValue["results"] }) {
+  const { mask } = useSessionStore();
   const [collapsedSteps, setCollapsedSteps] = useState<Set<string>>(() => new Set());
   const toggleStep = (sid: string) => setCollapsedSteps((prev) => {
     const next = new Set(prev);
@@ -839,15 +1359,7 @@ function TaskStepsPanel({ t, results }: { t: Node; results: ReturnType<typeof us
                 </div>
                 {stepResults.length > 0 && !folded && (
                   <ul className="ml-4 space-y-0.5 border-l border-border/60 pl-2.5" aria-label={`${s.title}的成果`}>
-                    {stepResults.map((r) => (
-                      <li key={r.id}>
-                        <Link to="/results/$id" params={{ id: r.id }} className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-muted">
-                          <FileText className="size-3.5 shrink-0 text-primary" />
-                          <span className="min-w-0 flex-1 truncate text-foreground">{wb.mask(r.title)}</span>
-                          <span className="shrink-0 text-[11px] text-muted-foreground">{r.kind}{r.sample ? " · 示例" : ""}</span>
-                        </Link>
-                      </li>
-                    ))}
+                    {stepResults.map((r) => <ResultLinkItem key={r.id} result={r} mask={mask} />)}
                   </ul>
                 )}
               </li>
@@ -861,15 +1373,7 @@ function TaskStepsPanel({ t, results }: { t: Node; results: ReturnType<typeof us
         <div className="mt-2.5 border-t border-border/60 pt-2">
           <p className="mb-1 text-[11px] font-medium text-muted-foreground">其他成果（{unmapped.length}）</p>
           <ul className="space-y-0.5" aria-label="其他成果">
-            {unmapped.map((r) => (
-              <li key={r.id}>
-                <Link to="/results/$id" params={{ id: r.id }} className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-muted">
-                  <FileText className="size-3.5 shrink-0 text-primary" />
-                  <span className="min-w-0 flex-1 truncate text-foreground">{wb.mask(r.title)}</span>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">{r.kind}{r.sample ? " · 示例" : ""}</span>
-                </Link>
-              </li>
-            ))}
+            {unmapped.map((r) => <ResultLinkItem key={r.id} result={r} mask={mask} />)}
           </ul>
         </div>
       )}
@@ -882,7 +1386,7 @@ function TurnList({ nodes, allNodes, allById, today, nowIso, sortKey, sortDesc, 
   nodes: Node[]; allNodes: Node[]; allById: ReadonlyMap<string, Node>; today: string; nowIso: string; sortKey: SortKey; sortDesc: boolean; locked: boolean;
   onMove: (c: LayoutChange) => Promise<boolean> | void; onAddChild: (parent: Node, title: string) => Promise<boolean>; onOpenCard: (id: string) => void;
 }) {
-  const wb = useWorkbench();
+  const { results } = useTasksStore();
   const [allDone, setAllDone] = useState(false);
   const g = groupByTurn(nodes, sortKey, sortDesc, today, nowIso);
   return (
@@ -900,7 +1404,7 @@ function TurnList({ nodes, allNodes, allById, today, nowIso, sortKey, sortDesc, 
             {g[turn].length > 0 && (
               <ul className={`divide-y overflow-hidden rounded-2xl border bg-card ${turn === "mine" ? "divide-attention/20 border-attention/40" : "divide-border border-border"}`}>
                 {visibleBranches.map((branch) => (
-                  <TurnBranchRow key={branch.task.id} branch={branch} turn={turn} resultsOf={(id) => wb.results.filter((r) => r.taskId === id)} allNodes={allNodes} allById={allById} today={today} nowIso={nowIso} locked={locked} onMove={onMove} onAddChild={onAddChild} onOpenCard={onOpenCard} />
+                  <TurnBranchRow key={branch.task.id} branch={branch} turn={turn} resultsOf={(id) => results.filter((r) => r.taskId === id)} allNodes={allNodes} allById={allById} today={today} nowIso={nowIso} locked={locked} onMove={onMove} onAddChild={onAddChild} onOpenCard={onOpenCard} />
                 ))}
               </ul>
             )}
@@ -913,12 +1417,11 @@ function TurnList({ nodes, allNodes, allById, today, nowIso, sortKey, sortDesc, 
 }
 
 function TurnBranchRow({ branch, turn, resultsOf, allNodes, allById, today, nowIso, locked, onMove, onAddChild, onOpenCard }: {
-  branch: TaskBranch<Node>; turn: Turn; resultsOf: (id: string) => ReturnType<typeof useWorkbench>["results"];
+  branch: TaskBranch<Node>; turn: Turn; resultsOf: (id: string) => TasksContextValue["results"];
   allNodes: Node[]; allById: ReadonlyMap<string, Node>; today: string; nowIso: string; locked: boolean;
   onMove: (c: LayoutChange) => Promise<boolean> | void; onAddChild: (parent: Node, title: string) => Promise<boolean>; onOpenCard: (id: string) => void;
 }) {
-  const wb = useWorkbench();
-  const pick = useContext(Picking);
+  const { mask } = useSessionStore();
   const [childrenOpen, setChildrenOpen] = useState(true);
   const [stepsOpen, setStepsOpen] = useState(false);
   const [addingChild, setAddingChild] = useState(false);
@@ -929,12 +1432,6 @@ function TurnBranchRow({ branch, turn, resultsOf, allNodes, allById, today, nowI
   const hasChildren = branch.children.length > 0;
   const hasOwnSteps = t.steps.length > 0 || results.length > 0;
   const rollup = hasChildren ? parentRollupOf(allNodes, t.id, today) : null;
-  const derivedOverride = rollup && (rollup.state === "active" || rollup.state === "ready_to_close") ? rollup.effectiveStatus : undefined;
-  const derivedHint = rollup?.state === "active"
-    ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
-    : rollup?.state === "ready_to_close"
-      ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
-      : undefined;
   const hasRemainingOwnSteps = t.steps.some((s) => s.status !== "done");
   const chain = branch.depth === 1 ? ancestorPath(allById, t.id) : [];
 
@@ -950,51 +1447,51 @@ function TurnBranchRow({ branch, turn, resultsOf, allNodes, allById, today, nowI
     <li data-testid="task-row" style={branch.depth > 1 ? { paddingLeft: `${(branch.depth - 1) * 14}px` } : undefined} className={branch.depth > 1 ? "border-t border-border/50 bg-muted/15" : ""}>
       <div className="flex flex-col gap-2 px-3 py-3 transition-colors hover:bg-muted/70 sm:flex-row sm:items-center sm:px-4">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4 shrink-0" />}
-          {hasChildren ? (
-            <button type="button" data-testid="toggle-children" aria-expanded={childrenOpen} aria-label={`${childrenOpen ? "收起" : "展开"}「${t.title}」的子任务`} onClick={() => setChildrenOpen((v) => !v)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground">
-              <ChevronRight className={`size-4 transition-transform ${childrenOpen ? "rotate-90" : ""}`} />
-            </button>
-          ) : (
-            <button type="button" data-testid="toggle-steps" aria-expanded={stepsOpen} aria-label={`${stepsOpen ? "收起" : "展开"}「${t.title}」的 SOP 步骤与成果`} onClick={() => setStepsOpen((v) => !v)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground">
-              <ChevronRight className={`size-4 transition-transform ${stepsOpen ? "rotate-90" : ""}`} />
-            </button>
-          )}
+          <BranchToggleButtons
+            t={t}
+            hasChildren={hasChildren}
+            childrenOpen={childrenOpen}
+            stepsOpen={stepsOpen}
+            onToggleChildren={() => setChildrenOpen((v) => !v)}
+            onToggleSteps={() => setStepsOpen((v) => !v)}
+          />
           <TaskTitleHover task={t} allById={allById} today={today} onOpenCard={onOpenCard}>
             <button type="button" data-testid="task-open-card" onClick={() => onOpenCard(t.id)} className="flex min-w-0 flex-1 items-center gap-2.5 text-left sm:gap-3">
               <StageIcon stage={t.stage} />
               <span className="min-w-0 flex-1">
-                {chain.length > 0 && <span className="mb-0.5 block truncate text-[11px] text-muted-foreground">母任务：{chain.map((x) => wb.mask(x)).join(" / ")}</span>}
+                {chain.length > 0 && <span className="mb-0.5 block truncate text-[11px] text-muted-foreground">母任务：{chain.map((x) => mask(x)).join(" / ")}</span>}
                 <span className="block truncate text-sm font-medium hover:text-primary">
                   {branch.depth > 1 && <span className="mr-1.5 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">L{branch.depth}</span>}
-                  {wb.mask(t.title)}
+                  {mask(t.title)}
                   {t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}
                 </span>
                 <span className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   {t.total > 0 && <StepBar done={t.done} total={t.total} />}
-                  {turn === "mine" && t.todo && <span className="truncate font-medium text-attention-foreground">{wb.mask(t.todo)}</span>}
+                  {turn === "mine" && t.todo && <span className="truncate font-medium text-attention-foreground">{mask(t.todo)}</span>}
                   {turn === "ai" && <span className="truncate">{t.doing || "准备下一步"}</span>}
                   {turn === "done" && <span>{results.length ? `${results.length} 份成果` : "已完成"}</span>}
                   {t.sop && <span className="truncate" title="这件事用的 SOP">SOP：{t.sop}</span>}
                   {t.project && <span className="hidden shrink-0 items-center gap-1 sm:inline-flex"><Folder className="size-3" />{t.project}</span>}
                   {t.priority === "high" && turn !== "done" && <span className="inline-flex shrink-0 items-center gap-1 text-attention-foreground"><Flag className="size-3" />高</span>}
+                  <AutoActivateBadge taskId={t.id} />
                 </span>
               </span>
             </button>
           </TaskTitleHover>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 pl-6 sm:shrink-0 sm:flex-nowrap sm:pl-0">
-          {hasChildren && (
-            <button type="button" aria-expanded={childrenOpen} onClick={() => setChildrenOpen((v) => !v)} className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground">
-              子 {branch.stats.done}/{branch.stats.total}
-            </button>
-          )}
-          {hasChildren && hasOwnSteps && (
-            <button type="button" aria-expanded={stepsOpen} onClick={() => setStepsOpen((v) => !v)} className="shrink-0 rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary hover:text-primary">
-              {t.total > 0 ? `步骤 ${t.done}/${t.total}` : `成果 ${results.length}`}
-            </button>
-          )}
-          <WorkflowStatusPicker compact status={t.workflowStatus} stage={t.stage} schedule={{ startAt: t.startAt, dueDate: t.dueDate }} today={today} derivedOverride={derivedOverride} derivedHint={derivedHint} disabled={locked} onChange={(ws) => onMove({ id: t.id, workflowStatus: ws })} />
+          <BranchCountPills
+            t={t}
+            branch={branch}
+            resultsCount={results.length}
+            hasChildren={hasChildren}
+            hasOwnSteps={hasOwnSteps}
+            childrenOpen={childrenOpen}
+            stepsOpen={stepsOpen}
+            onToggleChildren={() => setChildrenOpen((v) => !v)}
+            onToggleSteps={() => setStepsOpen((v) => !v)}
+          />
+          <TaskStatusControl t={t} allNodes={allNodes} today={today} locked={locked} hasChildren={hasChildren} onMove={onMove} />
           <DatePickerPill t={t} today={today} nowIso={nowIso} locked={locked} onMove={onMove} />
           {branch.depth < MAX_TASK_DEPTH && !locked && (
             <button type="button" onClick={() => setAddingChild((v) => !v)} title={`在第 ${branch.depth} 层下挂子任务`} className="hidden rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary hover:text-primary sm:inline-flex">
@@ -1008,26 +1505,18 @@ function TurnBranchRow({ branch, turn, resultsOf, allNodes, allById, today, nowI
         </div>
       </div>
       {rollup?.state === "ready_to_close" && !locked && (
-        <div data-testid="parent-closeout-prompt" className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-success/40 bg-success-soft/60 px-3 py-1.5 text-xs text-success sm:mx-4">
-          <span>名下 {rollup.childCount} 个子任务已全部到达终态（完成 {rollup.doneCount}{rollup.canceledCount > 0 ? `，取消 ${rollup.canceledCount}` : ""}）。</span>
-          <div className="flex items-center gap-1.5">
-            {hasRemainingOwnSteps && (
-              <Link to="/tasks/$id" params={{ id: t.id }} className="rounded-full border border-success/40 bg-card px-2.5 py-0.5 font-medium text-foreground hover:border-primary hover:text-primary">
-                继续母任务步骤
-              </Link>
-            )}
-            <button type="button" data-testid="parent-confirm-closeout" onClick={async () => { const ok = await onMove({ id: t.id, workflowStatus: "done" }); if (ok !== false) toast.success(`已确认收口「${wb.mask(t.title).slice(0, 18)}」`); }} className="rounded-full bg-success px-2.5 py-0.5 font-medium text-white hover:opacity-95">
-              确认收口
-            </button>
-          </div>
-        </div>
+        <ParentCloseoutBanner t={t} rollup={rollup} hasRemainingOwnSteps={hasRemainingOwnSteps} mask={mask} onMove={onMove} className="mx-3 mb-2 sm:mx-4" />
       )}
       {addingChild && (
-        <form className="flex items-center gap-2 border-t border-border/60 bg-muted/30 px-4 py-2 pl-12 text-xs" onSubmit={(e) => { e.preventDefault(); void submitChild(); }}>
-          <input autoFocus aria-label="输入子任务名称" value={childTitle} maxLength={120} onChange={(e) => setChildTitle(e.target.value)} placeholder={`新建第 ${branch.depth + 1} 层子任务（回车提交）…`} className="h-7 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs" />
-          <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={submittingChild || !childTitle.trim()}>{submittingChild ? "添加中…" : "添加"}</Button>
-          <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { setAddingChild(false); setChildTitle(""); }}>取消</Button>
-        </form>
+        <InlineAddChildForm
+          depth={branch.depth}
+          childTitle={childTitle}
+          submittingChild={submittingChild}
+          onChangeTitle={setChildTitle}
+          onSubmit={() => void submitChild()}
+          onCancel={() => { setAddingChild(false); setChildTitle(""); }}
+          className="border-t border-border/60 px-4 py-2 pl-12"
+        />
       )}
       {stepsOpen && <TaskStepsPanel t={t} results={results} />}
       {hasChildren && childrenOpen && (
@@ -1059,11 +1548,12 @@ function Rows({ tasks, children, view, projects, allNodes, allById, today, nowIs
   ) : null; })}</>;
 }
 
-function GroupCard({ group, view, projects, allNodes, allById, today, nowIso, locked, sortKey, sortDesc, onMove, onAddChild, onOpenCard }: {
+function GroupCard({ group, view, projects, allNodes, allById, today, nowIso, locked, sortKey, sortDesc, onMove, onAddChild, onOpenCard, onAskGroup }: {
   group: NestedGroup<Node>; view: View; projects: string[]; allNodes: Node[]; allById: ReadonlyMap<string, Node>;
-  today: string; nowIso: string; locked: boolean; sortKey: SortKey; sortDesc: boolean; onMove: (c: LayoutChange) => void; onAddChild: (parent: Node, title: string) => Promise<boolean>; onOpenCard: (id: string) => void;
+  today: string; nowIso: string; locked: boolean; sortKey: SortKey; sortDesc: boolean; onMove: (c: LayoutChange) => void; onAddChild: (parent: Node, title: string) => Promise<boolean>; onOpenCard: (id: string) => void; onAskGroup: () => void;
 }) {
-  const wb = useWorkbench();
+  const { userId } = useSessionStore();
+  const { changeLayout } = useTasksStore();
   const byProject = view === "project";
   const byStatus = view === "status";
   const [open, setOpen] = useState(!(byStatus && (group.key === "done" || group.key === "canceled")));
@@ -1074,7 +1564,7 @@ function GroupCard({ group, view, projects, allNodes, allById, today, nowIso, lo
   const { active, done } = partitionTreesByDone(group.tasks);
   const allDone = byStatus && (group.key === "done" || group.key === "canceled");
   const canDrop = (byProject || byStatus) && !locked;
-  const rename = () => { const name = cleanProject(renaming ?? ""); setRenaming(null); if (name && name !== group.key) void wb.changeLayout(group.tasks.map((t) => ({ id: t.id, project: name }))); };
+  const rename = () => { const name = cleanProject(renaming ?? ""); setRenaming(null); if (name && name !== group.key) void changeLayout(group.tasks.map((t) => ({ id: t.id, project: name }))); };
   return (
     <section aria-label={group.label}
       onDragOver={canDrop ? (e) => { e.preventDefault(); setOver(true); } : undefined} onDragLeave={() => setOver(false)}
@@ -1101,7 +1591,7 @@ function GroupCard({ group, view, projects, allNodes, allById, today, nowIso, lo
           </form>
         )}
         {byProject && group.key && renaming === null && !locked && <button type="button" aria-label={`给项目「${group.label}」改名`} title="改名" onClick={() => setRenaming(group.key)} className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"><Pencil className="size-3.5" /></button>}
-        {byProject && !group.key && wb.userId && <Button size="sm" variant="outline" disabled={locked} onClick={() => void wb.ask("tasks", "请把未归类的任务归到合适的项目里，并判断它们的优先级和长期短期。")}><Sparkles className="size-3.5" />让 AI 分一下</Button>}
+        {byProject && !group.key && userId && <Button size="sm" variant="outline" disabled={locked} onClick={onAskGroup}><Sparkles className="size-3.5" />让 AI 分一下</Button>}
       </div>
       {open && (
         <ul className="border-t border-border px-2 py-1.5">
@@ -1123,7 +1613,7 @@ function GroupCard({ group, view, projects, allNodes, allById, today, nowIso, lo
 function ParentMovePopover({ t, projects, allNodes, locked, onMove, compactOnlyParent = false }: {
   t: Node; projects: string[]; allNodes: Node[]; locked: boolean; onMove: (c: LayoutChange) => void; compactOnlyParent?: boolean;
 }) {
-  const wb = useWorkbench();
+  const { mask } = useSessionStore();
   const [moving, setMoving] = useState(false);
   const [name, setName] = useState("");
   const to = (project: string) => { setMoving(false); setName(""); if (cleanProject(project) !== t.project) onMove({ id: t.id, project }); };
@@ -1144,7 +1634,7 @@ function ParentMovePopover({ t, projects, allNodes, locked, onMove, compactOnlyP
           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
         >
           <option value="">顶层（无母任务）</option>
-          {parentCandidates.map((cand) => <option key={cand.id} value={cand.id}>{wb.mask(cand.title)}</option>)}
+          {parentCandidates.map((cand) => <option key={cand.id} value={cand.id}>{mask(cand.title)}</option>)}
         </select>
         {!compactOnlyParent && (
           <>
@@ -1168,7 +1658,8 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
   branch: TaskBranch<Node>; view: View; projects: string[]; allNodes: Node[]; allById: ReadonlyMap<string, Node>;
   today: string; nowIso: string; locked: boolean; onMove: (c: LayoutChange) => Promise<boolean> | void; onAddChild: (parent: Node, title: string) => Promise<boolean>; onOpenCard: (id: string) => void;
 }) {
-  const wb = useWorkbench();
+  const { mask } = useSessionStore();
+  const { results: allResults } = useTasksStore();
   const pick = useContext(Picking);
   const [stepsOpen, setStepsOpen] = useState(false);
   const [childrenOpen, setChildrenOpen] = useState(true);
@@ -1176,18 +1667,11 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
   const [childTitle, setChildTitle] = useState("");
   const [submittingChild, setSubmittingChild] = useState(false);
   const t = branch.task;
-  const results = wb.results.filter((r) => r.taskId === t.id);
+  const results = allResults.filter((r) => r.taskId === t.id);
   const hasChildren = branch.children.length > 0;
   const hasOwnSteps = t.steps.length > 0 || results.length > 0;
   const rollup = hasChildren ? parentRollupOf(allNodes, t.id, today) : null;
-  const derivedOverride = rollup && (rollup.state === "active" || rollup.state === "ready_to_close") ? rollup.effectiveStatus : undefined;
-  const derivedHint = rollup?.state === "active"
-    ? `名下 ${rollup.activeCount + rollup.doneCount}/${rollup.childCount} 个子任务推进中，自动联动`
-    : rollup?.state === "ready_to_close"
-      ? `名下全部 ${rollup.childCount} 个子任务已达终态，等待确认收口`
-      : undefined;
   const hasRemainingOwnSteps = t.steps.some((s) => s.status !== "done");
-  const nextPriority = PRIORITIES[(PRIORITIES.indexOf(t.priority) + 1) % PRIORITIES.length] ?? "medium";
   const chain = branch.depth === 1 ? ancestorPath(allById, t.id) : [];
 
   const submitChild = async () => {
@@ -1204,23 +1688,21 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
       className={`rounded-xl ${branch.depth > 1 ? "border-l border-border/70 pl-1.5" : ""} ${t.changed ? "my-1 ring-2 ring-attention/60" : ""}`} data-testid="task-row">
       <div className="flex flex-col gap-2 rounded-xl px-2 py-2.5 hover:bg-muted sm:flex-row sm:items-center sm:py-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          {pick.on && <input type="checkbox" aria-label={`选中「${t.title}」`} checked={pick.picked.has(t.id)} onChange={() => pick.toggle(t.id)} className="size-4 shrink-0" />}
-          {hasChildren ? (
-            <button type="button" data-testid="toggle-children" aria-expanded={childrenOpen} aria-label={`${childrenOpen ? "收起" : "展开"}「${t.title}」的子任务`} onClick={() => setChildrenOpen((v) => !v)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground">
-              <ChevronRight className={`size-4 transition-transform ${childrenOpen ? "rotate-90" : ""}`} />
-            </button>
-          ) : (
-            <button type="button" data-testid="toggle-steps" aria-expanded={stepsOpen} aria-label={`${stepsOpen ? "收起" : "展开"}「${t.title}」的 SOP 步骤与成果`} onClick={() => setStepsOpen((v) => !v)} className="rounded-md p-0.5 text-muted-foreground hover:text-foreground">
-              <ChevronRight className={`size-4 transition-transform ${stepsOpen ? "rotate-90" : ""}`} />
-            </button>
-          )}
+          <BranchToggleButtons
+            t={t}
+            hasChildren={hasChildren}
+            childrenOpen={childrenOpen}
+            stepsOpen={stepsOpen}
+            onToggleChildren={() => setChildrenOpen((v) => !v)}
+            onToggleSteps={() => setStepsOpen((v) => !v)}
+          />
           <StageIcon stage={t.stage} />
           <TaskTitleHover task={t} allById={allById} today={today} onOpenCard={onOpenCard}>
             <button type="button" data-testid="task-open-card" onClick={() => onOpenCard(t.id)} className="min-w-0 flex-1 text-left">
-              {chain.length > 0 && <span className="block truncate text-[11px] text-muted-foreground">母任务：{chain.map((x) => wb.mask(x)).join(" / ")}</span>}
+              {chain.length > 0 && <span className="block truncate text-[11px] text-muted-foreground">母任务：{chain.map((x) => mask(x)).join(" / ")}</span>}
               <span className="block truncate text-sm font-medium hover:text-primary">
                 {branch.depth > 1 && <span className="mr-1.5 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">L{branch.depth}</span>}
-                {wb.mask(t.title)}
+                {mask(t.title)}
                 {t.sample && <span className="ml-2 text-xs font-normal text-muted-foreground">示例</span>}
               </span>
               <span className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1229,25 +1711,27 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
                 {t.sop && <span className="truncate" title="这件事用的 SOP">SOP：{t.sop}</span>}
                 {view !== "project" && <span className="truncate">{t.project || UNGROUPED}</span>}
                 {t.changed && t.was.project !== t.project && <span className="truncate text-attention-foreground">原：{t.was.project || UNGROUPED}</span>}
+                <AutoActivateBadge taskId={t.id} />
               </span>
             </button>
           </TaskTitleHover>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 pl-6 sm:shrink-0 sm:flex-nowrap sm:pl-0">
-          {hasChildren && (
-            <button type="button" aria-expanded={childrenOpen} onClick={() => setChildrenOpen((v) => !v)} className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground">
-              子 {branch.stats.done}/{branch.stats.total}
-            </button>
-          )}
-          {hasChildren && hasOwnSteps && (
-            <button type="button" aria-expanded={stepsOpen} onClick={() => setStepsOpen((v) => !v)} className="shrink-0 rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary hover:text-primary">
-              {t.total > 0 ? `步骤 ${t.done}/${t.total}` : `成果 ${results.length}`}
-            </button>
-          )}
+          <BranchCountPills
+            t={t}
+            branch={branch}
+            resultsCount={results.length}
+            hasChildren={hasChildren}
+            hasOwnSteps={hasOwnSteps}
+            childrenOpen={childrenOpen}
+            stepsOpen={stepsOpen}
+            onToggleChildren={() => setChildrenOpen((v) => !v)}
+            onToggleSteps={() => setStepsOpen((v) => !v)}
+          />
           <DatePickerPill t={t} today={today} nowIso={nowIso} locked={locked} onMove={onMove} />
-          <WorkflowStatusPicker compact status={t.workflowStatus} stage={t.stage} schedule={{ startAt: t.startAt, dueDate: t.dueDate }} today={today} derivedOverride={derivedOverride} derivedHint={derivedHint} disabled={locked} onChange={(ws) => onMove({ id: t.id, workflowStatus: ws })} />
-          <button type="button" disabled={locked} title="点一下换优先级" aria-label={`优先级 ${PRIORITY_LABEL[t.priority]}，点一下改成${PRIORITY_LABEL[nextPriority]}`} onClick={() => onMove({ id: t.id, priority: nextPriority })} className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs ${PRIORITY_TONE[t.priority]}`}><Flag className="size-3" />{PRIORITY_LABEL[t.priority]}</button>
-          <button type="button" disabled={locked} title="点一下切换长期 / 短期" aria-label={`${HORIZON_LABEL[t.horizon]}，点一下改成${HORIZON_LABEL[t.horizon === "short" ? "long" : "short"]}`} onClick={() => onMove({ id: t.id, horizon: t.horizon === "short" ? "long" : "short" })} className="hidden shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex">{t.horizon === "long" ? <CalendarRange className="size-3" /> : <Timer className="size-3" />}{HORIZON_LABEL[t.horizon]}</button>
+          <TaskStatusControl t={t} allNodes={allNodes} today={today} locked={locked} hasChildren={hasChildren} onMove={onMove} />
+          <PriorityPill priority={t.priority} locked={locked} onChange={(priority) => onMove({ id: t.id, priority })} />
+          <HorizonPill horizon={t.horizon} locked={locked} onChange={(horizon) => onMove({ id: t.id, horizon })} />
           {branch.depth < MAX_TASK_DEPTH && !locked && (
             <button type="button" title={`在第 ${branch.depth} 层下新增子任务`} onClick={() => setAddingChild((v) => !v)} className="hidden shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-card hover:text-primary sm:inline-flex">
               + 子任务
@@ -1259,26 +1743,18 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
         </div>
       </div>
       {rollup?.state === "ready_to_close" && !locked && (
-        <div data-testid="parent-closeout-prompt" className="ml-8 mr-2 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-success/40 bg-success-soft/60 px-3 py-1.5 text-xs text-success">
-          <span>名下 {rollup.childCount} 个子任务已全部到达终态（完成 {rollup.doneCount}{rollup.canceledCount > 0 ? `，取消 ${rollup.canceledCount}` : ""}）。</span>
-          <div className="flex items-center gap-1.5">
-            {hasRemainingOwnSteps && (
-              <Link to="/tasks/$id" params={{ id: t.id }} className="rounded-full border border-success/40 bg-card px-2.5 py-0.5 font-medium text-foreground hover:border-primary hover:text-primary">
-                继续母任务步骤
-              </Link>
-            )}
-            <button type="button" data-testid="parent-confirm-closeout" onClick={async () => { const ok = await onMove({ id: t.id, workflowStatus: "done" }); if (ok !== false) toast.success(`已确认收口「${wb.mask(t.title).slice(0, 18)}」`); }} className="rounded-full bg-success px-2.5 py-0.5 font-medium text-white hover:opacity-95">
-              确认收口
-            </button>
-          </div>
-        </div>
+        <ParentCloseoutBanner t={t} rollup={rollup} hasRemainingOwnSteps={hasRemainingOwnSteps} mask={mask} onMove={onMove} className="ml-8 mr-2 mb-1.5" />
       )}
       {addingChild && (
-        <form className="ml-8 mt-1 flex items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-1.5 text-xs" onSubmit={(e) => { e.preventDefault(); void submitChild(); }}>
-          <input autoFocus aria-label="输入子任务名称" value={childTitle} maxLength={120} onChange={(e) => setChildTitle(e.target.value)} placeholder={`新建第 ${branch.depth + 1} 层子任务（回车提交）…`} className="h-7 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs" />
-          <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={submittingChild || !childTitle.trim()}>{submittingChild ? "添加中…" : "添加"}</Button>
-          <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { setAddingChild(false); setChildTitle(""); }}>取消</Button>
-        </form>
+        <InlineAddChildForm
+          depth={branch.depth}
+          childTitle={childTitle}
+          submittingChild={submittingChild}
+          onChangeTitle={setChildTitle}
+          onSubmit={() => void submitChild()}
+          onCancel={() => { setAddingChild(false); setChildTitle(""); }}
+          className="ml-8 mt-1 rounded-lg border border-border/70 px-2.5 py-1.5"
+        />
       )}
       {stepsOpen && <TaskStepsPanel t={t} results={results} />}
       {hasChildren && childrenOpen && (
@@ -1292,8 +1768,7 @@ function TreeBranchRow({ branch, view, projects, allNodes, allById, today, nowIs
   );
 }
 
-function Backups({ disabled }: { disabled: boolean }) {
-  const wb = useWorkbench();
+function Backups({ disabled, onRestored }: { disabled: boolean; onRestored: () => Promise<void> }) {
   const list = useServerFn(listLayoutBackups); const restore = useServerFn(restoreLayout);
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<Awaited<ReturnType<typeof listLayoutBackups>> | null>(null);
@@ -1301,7 +1776,7 @@ function Backups({ disabled }: { disabled: boolean }) {
   const load = async (next: boolean) => { setOpen(next); if (!next) return; setItems(null); try { setItems(await list()); } catch (e) { toast.error(e instanceof Error ? e.message : "读取备份失败"); setOpen(false); } };
   const back = async (id: string) => {
     setBusy(id);
-    try { const r = await restore({ data: { id } }); await wb.refresh(); setOpen(false); toast.success(r.changed ? `已还原，${r.changed} 件任务回到当时的位置` : "现在的结构和那一份一样，不需要还原"); }
+    try { const r = await restore({ data: { id } }); await onRestored(); setOpen(false); toast.success(r.changed ? `已还原，${r.changed} 件任务回到当时的位置` : "现在的结构和那一份一样，不需要还原"); }
     catch (e) { toast.error(e instanceof Error ? e.message : "没有还原成功"); }
     finally { setBusy(""); }
   };

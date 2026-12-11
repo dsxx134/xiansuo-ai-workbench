@@ -3,20 +3,39 @@
 // - 输入框上沿采用「级联逻辑层次」吸附卡：步骤和 SOP → 资料和已决定 → 意见与调优（补充意见上游 → 调优建议下游）+ 预发消息
 // - 轮到人工处理时，在吸附层上方弹出与对话栏同宽的气泡页（bubble）
 // - AI 回复可附带页面操作提案（回到上一步 / 重做当前步 / 带进后续步骤 / 修改步骤要求）或跨板块专门会话流转提案（去 SOP / 知识库 / 任务清单），均需机主点击确认才生效
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
 import { ArrowDown, ArrowRight, Check, ChevronDown, ChevronLeft, Loader2, MessageSquareText, RotateCcw, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { AgentCanvasTopBar, AgentChatCanvasList } from './AgentChatCanvas';
 import { ChatPanel, ChatSide, type PanelMessage, type Sending, type StackCard } from './ChatPanel';
-import { useBridgeState } from './DeviceBridgeCard';
+import { shortRuntimeAgentName } from './ChatRuntimePicker';
 import { TuningCard } from './TuningCard';
-import { aiStream, isAbortError } from '@/lib/ai-stream';
-import { cancelBridgeJobFn, dispatchChatTurnFn } from '@/lib/bridge.functions';
-import { LEGACY_SESSION_ID, NEW_SESSION_ID, messagesForSession, sessionsForScope, taskScope, type ChatSessionRecord } from '@/lib/chat-sessions';
-import { activeJobForChat, isPrimaryDeviceEngine } from '@/lib/device-bridge';
+import { useBridgeStream } from '@/hooks/use-bridge-stream';
+import { useChatTransport, type ChatRuntimeOverride } from '@/hooks/use-chat-transport';
+import { buildUnifiedChatCanvas, stepLabelForBridgeJob } from '@/lib/agent-stream';
+import { cancelBridgeJobFn, dispatchTaskStepFn, dispatchTaskUnderstandFn } from '@/lib/bridge.functions';
+import {
+  EXECUTION_SESSION_ID,
+  LEGACY_SESSION_ID,
+  NEW_SESSION_ID,
+  messagesForTaskScope,
+  sessionsForTaskScope,
+  taskScope,
+  type ChatSessionRecord,
+  type TaskExecutionSessionMeta,
+} from '@/lib/chat-sessions';
+import {
+  formatEngineModelLabel,
+  isPrimaryDeviceEngine,
+  isStrictAntigravityLock,
+  mappedAgentJobsForTask,
+  primaryEngineBadgeLabel,
+  resolveTaskExecutionConversation,
+} from '@/lib/device-bridge';
 import { draftId } from '@/lib/drafts';
 import { KIND_LABEL as REMARK_KIND_LABEL } from '@/lib/remark-graph';
 import { getTaskChat, getTaskRemarks } from '@/lib/tuning.functions';
@@ -34,6 +53,7 @@ export interface TaskChatProposal {
 
 interface LocalMsg {
   id: string;
+  taskId?: string;
   role: 'me' | 'ai';
   text: string;
   created_at: string;
@@ -44,10 +64,10 @@ interface LocalMsg {
 const STARTERS = ['回到上一步重新来', '把这条要求带进后面步骤', '帮我去改一下这套 SOP'];
 
 export function TaskChatPanel({
-  taskId, taskTitle, progress, steps, contextCard, contextSummary, openCard, onOpenCard,
+  taskId, taskTitle, currentStepId, progress, steps, contextCard, contextSummary, openCard, onOpenCard,
   bubble, open, onOpenChange, attach, attachOnly = false, follow = false, canChat,
 }: {
-  taskId: string; taskTitle: string; progress: string; steps: ReactNode;
+  taskId: string; taskTitle: string; currentStepId?: string | undefined; progress: string; steps: ReactNode;
   contextCard?: ReactNode; contextSummary?: string;
   openCard?: string | null; onOpenCard?: (k: string | null) => void;
   bubble?: ReactNode;
@@ -59,29 +79,39 @@ export function TaskChatPanel({
   const navigate = useNavigate();
   const t = wb.task;
   const scope = taskScope(taskId);
-  const [saying, setSaying] = useState('');
-  const [pendingText, setPendingText] = useState('');
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [filterJobId, setFilterJobId] = useState<string | null>(null);
   const [fresh, setFresh] = useState<LocalMsg[]>([]);
   const [dismissedProposals, setDismissedProposals] = useState<Set<string>>(new Set());
   const [executingId, setExecutingId] = useState('');
-  const abortRef = useRef<AbortController | null>(null);
   const qc = useQueryClient();
-  const dispatchChat = useServerFn(dispatchChatTurnFn);
-  const cancelJob = useServerFn(cancelBridgeJobFn);
-  const primaryTakeover = isPrimaryDeviceEngine(wb.primaryEngine);
-  const bridgeQ = useBridgeState(primaryTakeover);
+  const primaryEngine = wb.kb?.bridge?.primaryEngine ?? wb.primaryEngine;
+  const primaryTakeover = isPrimaryDeviceEngine(primaryEngine);
+  const [runtimeOverride, setRuntimeOverride] = useState<ChatRuntimeOverride | null>(null);
   const [remoteProposals, setRemoteProposals] = useState<Record<string, TaskChatProposal>>({});
-  const lastSentRef = useRef<Sending | null>(null);
-  const mountedAtRef = useRef(Date.now());
-  const trackedJobIdsRef = useRef<Set<string>>(new Set());
-  const hydratedJobIdsRef = useRef<Set<string>>(new Set());
+  const [cancellingStep, setCancellingStep] = useState(false);
+  const [retryingStep, setRetryingStep] = useState(false);
+
+  // 切换任务时立刻清空全部局部会话/筛选/暂态，严格杜绝跨任务上下文残留
+  useEffect(() => {
+    setSessionId(null);
+    setFilterJobId(null);
+    setFresh([]);
+    setDismissedProposals(new Set());
+    setRemoteProposals({});
+    setRuntimeOverride(null);
+    setCancellingStep(false);
+    setRetryingStep(false);
+  }, [taskId]);
 
   const [draft, setDraftState] = useDraft(draftId(taskId, 'chat'), { text: '', materialIds: [] as string[], images: [] as ImageRef[] });
   const setDraft = (patch: Partial<Sending>) => setDraftState({ ...patch });
 
   const loadChat = useServerFn(getTaskChat);
   const loadRemarks = useServerFn(getTaskRemarks);
+  const cancelJobFn = useServerFn(cancelBridgeJobFn);
+  const dispatchUnderstandFn = useServerFn(dispatchTaskUnderstandFn);
+  const dispatchStepFn = useServerFn(dispatchTaskStepFn);
   const past = useQuery({
     queryKey: ['task-chat', taskId],
     queryFn: () => loadChat({ data: { taskId } }),
@@ -89,55 +119,115 @@ export function TaskChatPanel({
     staleTime: 15_000,
   });
   const remarksQ = useQuery({
-    queryKey: ['task-remarks', taskId, t.seq, wb.memories.length],
+    queryKey: ['task-remarks', taskId, t.seq, (wb.memories ?? []).length],
     queryFn: () => loadRemarks({ data: { taskId } }),
     enabled: canChat,
     staleTime: 15_000,
   });
 
-  // 合并服务端历史消息和本次新发消息（按 id 去重）
+  // 合并服务端历史消息和本次新发消息（按 id 去重，严格限定当前 taskId）
   const pastMsgs: LocalMsg[] = (past.data?.messages ?? []).map((m) => ({
     id: m.id,
+    taskId,
     role: m.role,
     text: m.text,
     created_at: m.created_at ?? '',
     ...(remoteProposals[m.id] ? { proposal: remoteProposals[m.id] } : {}),
   }));
   const seenIds = new Set(pastMsgs.map((m) => m.id));
-  const allMsgs = [...pastMsgs, ...fresh.filter((m) => !seenIds.has(m.id))];
+  const allMsgs = [...pastMsgs, ...fresh.filter((m) => (!m.taskId || m.taskId === taskId) && !seenIds.has(m.id))];
 
-  const sessionList = sessionsForScope(wb.kb.chatSessions, allMsgs, scope);
-  const { resolvedId, messages: sessionMsgs } = messagesForSession(wb.kb.chatSessions, allMsgs, scope, sessionId);
-  const realSessionId = resolvedId && resolvedId !== NEW_SESSION_ID && resolvedId !== LEGACY_SESSION_ID ? resolvedId : undefined;
-  const bridgeJobs = bridgeQ.data?.jobs ?? [];
-  const activeJob = resolvedId === NEW_SESSION_ID ? null : activeJobForChat(bridgeJobs, scope, realSessionId);
-  if (activeJob) trackedJobIdsRef.current.add(activeJob.id);
+  const chatSessions = wb.kb?.chatSessions ?? [];
+  const sessionAnchors = wb.kb?.sessionAnchors ?? [];
+  const prelimSessionId =
+    sessionId &&
+    sessionId !== NEW_SESSION_ID &&
+    sessionId !== LEGACY_SESSION_ID &&
+    sessionId !== EXECUTION_SESSION_ID
+      ? sessionId
+      : undefined;
 
-  useEffect(() => {
-    let anyDone = false;
-    for (const j of bridgeJobs) {
-      if (j.kind !== 'chat_turn' || j.chatScope !== scope || hydratedJobIdsRef.current.has(j.id)) continue;
-      const isRecent = trackedJobIdsRef.current.has(j.id) || (!!j.finishedAt && Date.parse(j.finishedAt) >= mountedAtRef.current - 5_000);
-      if (!isRecent) continue;
-      if (j.status === 'done') {
-        hydratedJobIdsRef.current.add(j.id);
-        anyDone = true;
-        const msgId = j.replyPayload?.messageIds?.[0];
-        const tp = j.replyPayload?.taskProposal;
-        if (msgId && tp) {
-          setRemoteProposals((prev) => ({ ...prev, [msgId]: tp as TaskChatProposal }));
-        }
-      } else if (j.status === 'failed') {
-        hydratedJobIdsRef.current.add(j.id);
-        toast.error(j.error || 'Antigravity 对话失败，可改用内置 DeepSeek');
+  const transport = useChatTransport({
+    scope,
+    userId: wb.userId,
+    sessionId: prelimSessionId,
+    ignoreActiveBridge: sessionId === NEW_SESSION_ID,
+    primaryTakeover,
+    bridgeRunningLabel: 'Antigravity 正在处理这件事…',
+    onBridgeComplete: (j) => {
+      const msgId = j.replyPayload?.messageIds?.[0];
+      const tp = j.replyPayload?.taskProposal;
+      if (msgId && tp) {
+        setRemoteProposals((prev) => ({ ...prev, [msgId]: tp as TaskChatProposal }));
       }
-    }
-    if (anyDone) {
       void qc.invalidateQueries({ queryKey: ['task-chat', taskId] });
       void qc.invalidateQueries({ queryKey: ['task-remarks', taskId] });
       void wb.refresh();
-    }
-  }, [bridgeJobs, qc, scope, taskId, wb.refresh]);
+    },
+    onBridgeError: (j) => {
+      toast.error(j.error || 'Antigravity 对话失败，可在输入框左下角切换运行环境重试');
+    },
+  });
+
+  const liveJobs =
+    transport.takeover.bridge && Array.isArray(transport.takeover.bridge.jobs)
+      ? transport.takeover.jobs
+      : transport.takeover.jobs.length > 0
+        ? transport.takeover.jobs
+        : (wb.kb?.bridge?.jobs ?? []);
+
+  const mappedAgent = useMemo(
+    () => mappedAgentJobsForTask(liveJobs, taskId, currentStepId),
+    [liveJobs, taskId, currentStepId],
+  );
+
+  const resolvedExec = useMemo(
+    () =>
+      resolveTaskExecutionConversation(liveJobs, chatSessions, taskId, {
+        anchors: sessionAnchors,
+      }),
+    [liveJobs, chatSessions, taskId, sessionAnchors],
+  );
+
+  const executionMeta: TaskExecutionSessionMeta | null = useMemo(() => {
+    const primary = mappedAgent.primary;
+    if (!primary && !resolvedExec.conversationId) return null;
+    const primaryConv =
+      primary?.conversationId &&
+      primary.conversationId !== taskId &&
+      primary.conversationId !== primary.id
+        ? primary.conversationId.trim()
+        : '';
+    const conversationId = primaryConv || resolvedExec.conversationId;
+    const deviceId = primary?.deviceId?.trim() || resolvedExec.deviceId || undefined;
+    const at =
+      primary?.finishedAt ||
+      primary?.startedAt ||
+      primary?.createdAt ||
+      new Date().toISOString();
+    return {
+      ...(conversationId ? { conversationId } : {}),
+      ...(deviceId ? { deviceId } : {}),
+      ...(primary ? { status: primary.status } : {}),
+      at,
+      ...(primary ? { stepTitle: stepLabelForBridgeJob(primary) } : {}),
+      turnCount: mappedAgent.jobs.length,
+    };
+  }, [mappedAgent.primary, mappedAgent.jobs.length, resolvedExec.conversationId, resolvedExec.deviceId, taskId]);
+
+  const sessionList = sessionsForTaskScope(chatSessions, allMsgs, scope, executionMeta);
+  const {
+    resolvedId,
+    messages: sessionMsgs,
+    isExecutionView,
+  } = messagesForTaskScope(chatSessions, allMsgs, scope, sessionId, executionMeta);
+  const realSessionId =
+    resolvedId &&
+    resolvedId !== NEW_SESSION_ID &&
+    resolvedId !== LEGACY_SESSION_ID &&
+    resolvedId !== EXECUTION_SESSION_ID
+      ? resolvedId
+      : undefined;
 
   const runProposal = async (msgId: string, p: TaskChatProposal) => {
     setExecutingId(msgId);
@@ -210,7 +300,12 @@ export function TaskChatPanel({
   const send = async (payload: Sending, opts?: { forceBuiltin?: boolean }) => {
     const text = payload.text.trim();
     const hasAttach = payload.materialIds.length > 0 || payload.images.length > 0;
-    if ((!text && !hasAttach) || saying || (!opts?.forceBuiltin && !!activeJob) || !canChat) return;
+    const effectiveRuntime = payload.runtime ?? runtimeOverride;
+    const useBuiltin =
+      Boolean(opts?.forceBuiltin) ||
+      effectiveRuntime?.mode === 'builtin' ||
+      (!effectiveRuntime && !primaryTakeover);
+    if ((!text && !hasAttach) || transport.sseBusy || (!useBuiltin && !!transport.takeover.activeJob) || !canChat) return;
 
     const targetSessionId = realSessionId;
     const nowIso = new Date().toISOString();
@@ -221,8 +316,8 @@ export function TaskChatPanel({
       if (ok) {
         setFresh((x) => [
           ...x,
-          { id: `u-${Date.now()}`, role: 'me', text: [text, payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' '), created_at: nowIso },
-          { id: `a-${Date.now() + 1}`, role: 'ai', text: '收到，正在按你补充的重新理解。', created_at: nowIso },
+          { id: `u-${Date.now()}`, taskId, role: 'me', text: [text, payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' '), created_at: nowIso },
+          { id: `a-${Date.now() + 1}`, taskId, role: 'ai', text: '收到，正在按你补充的重新理解。', created_at: nowIso },
         ]);
       }
       return;
@@ -234,116 +329,91 @@ export function TaskChatPanel({
       if (ok) {
         setFresh((x) => [
           ...x,
-          { id: `u-${Date.now()}`, role: 'me', text: [payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' '), created_at: nowIso },
-          { id: `a-${Date.now() + 1}`, role: 'ai', text: '收到，已经带进这件事，后面的步骤会用上。', created_at: nowIso },
+          { id: `u-${Date.now()}`, taskId, role: 'me', text: [payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' '), created_at: nowIso },
+          { id: `a-${Date.now() + 1}`, taskId, role: 'ai', text: '收到，已经带进这件事，后面的步骤会用上。', created_at: nowIso },
         ]);
       }
       return;
     }
 
-    lastSentRef.current = payload;
     const displayUser = [text, payload.materialIds.length ? `（引用了 ${payload.materialIds.length} 份资料）` : '', payload.images.length ? `（附了 ${payload.images.length} 张图）` : ''].filter(Boolean).join(' ');
     setDraftState({ text: '', materialIds: [], images: [] });
-    setPendingText(displayUser);
 
-    if (primaryTakeover && !opts?.forceBuiltin) {
-      setSaying('正在转交 Antigravity…');
+    if (!useBuiltin) {
+      transport.setSsePending(displayUser);
+      transport.setSseStatus('正在转交 Antigravity…');
       try {
-        const res = await dispatchChat({
-          data: {
-            surface: 'tasks',
-            scope,
-            message: text,
-            taskId,
-            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
-            ...(payload.materialIds.length ? { materialIds: payload.materialIds } : {}),
-            ...(payload.images.length ? { images: payload.images } : {}),
-          },
+        const res = await transport.takeover.dispatchChat({
+          surface: 'tasks',
+          scope,
+          message: text,
+          taskId,
+          ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+          isExplicitNewChat: resolvedId === NEW_SESSION_ID,
+          ...(payload.materialIds.length ? { materialIds: payload.materialIds } : {}),
+          ...(payload.images.length ? { images: payload.images } : {}),
+          ...(effectiveRuntime?.mode === 'device' && effectiveRuntime.deviceId ? { deviceId: effectiveRuntime.deviceId } : {}),
+          ...(effectiveRuntime?.mode === 'device' && effectiveRuntime.agentId ? { agentId: effectiveRuntime.agentId } : {}),
+          ...(effectiveRuntime?.mode === 'device' && effectiveRuntime.model ? { model: effectiveRuntime.model } : {}),
         });
-        trackedJobIdsRef.current.add(res.job.id);
         wb.syncChatSessions(res.chatSessions);
         setSessionId(res.sessionId);
-        setFresh((x) => [...x, { id: res.userMessage.id, role: 'me', text: res.userMessage.content, created_at: res.userMessage.created_at }]);
-        await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+        setFresh((x) => [...x, { id: res.userMessage.id, taskId, role: 'me', text: res.userMessage.content, created_at: res.userMessage.created_at }]);
         await qc.invalidateQueries({ queryKey: ['task-chat', taskId] });
       } catch (e) {
         const msg = e instanceof Error ? e.message : '转交 Antigravity 失败';
         toast.error(msg);
         setDraftState({ text, materialIds: payload.materialIds, images: payload.images });
       } finally {
-        setSaying('');
-        setPendingText('');
+        transport.setSseStatus('');
+        transport.setSsePending('');
       }
       return;
     }
 
-    setSaying('正在想…');
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-
-    try {
-      const r = await aiStream('/api/tune', {
+    const res = await transport.runSse<{
+      reply?: string; kind?: string; created?: unknown[]; proposal?: TaskChatProposal;
+      sessionId?: string; chatSessions?: ChatSessionRecord[]; savedMessages?: LocalMsg[];
+    }>(
+      '/api/tune',
+      {
         mode: 'say',
         taskId,
         message: text,
         ...(targetSessionId ? { sessionId: targetSessionId } : {}),
         ...(payload.materialIds.length ? { materialIds: payload.materialIds } : {}),
         ...(payload.images.length ? { images: payload.images } : {}),
-      }, { status: setSaying, signal: ctrl.signal }) as {
-        reply?: string; kind?: string; created?: unknown[]; proposal?: TaskChatProposal;
-        sessionId?: string; chatSessions?: ChatSessionRecord[]; savedMessages?: LocalMsg[];
-      };
+        ...(opts?.forceBuiltin || effectiveRuntime?.mode === 'builtin' ? { allowBuiltinFallback: true } : {}),
+      },
+      { pendingLabel: displayUser, initialStatus: '正在想…' },
+    );
 
-      if (r.chatSessions) wb.syncChatSessions(r.chatSessions);
-      if (r.sessionId) setSessionId(r.sessionId);
-
-      const aiText = r.reply || (r.proposal ? `我准备好了方案：${r.proposal.summary}，点下面按钮确认后执行。` : r.created?.length ? '记下了，在下方「意见与调优」里等你确认。' : '这句和已经记下的规则是一个意思，没有重复记。');
-      const uMsg: LocalMsg = r.savedMessages?.[0] ?? { id: `u-${Date.now()}`, role: 'me', text: displayUser, created_at: nowIso };
-      const aMsg: LocalMsg = {
-        ...(r.savedMessages?.[1] ?? { id: `a-${Date.now() + 1}`, role: 'ai' as const, text: aiText, created_at: nowIso }),
-        opinion: r.kind !== 'question' && !r.proposal,
-        ...(r.proposal ? { proposal: r.proposal } : {}),
-      };
-      setFresh((x) => [...x, uMsg, aMsg]);
-      await wb.refresh();
-    } catch (e) {
-      if (!isAbortError(e)) {
-        const msg = e instanceof Error ? e.message : 'AI 这次没有完成';
+    if (!res.ok) {
+      if (!res.aborted) {
+        const msg = res.error instanceof Error ? res.error.message : 'AI 这次没有完成';
         toast.error(msg);
         setDraftState({ text, materialIds: payload.materialIds, images: payload.images });
       }
-    } finally {
-      if (abortRef.current === ctrl) abortRef.current = null;
-      setSaying('');
-      setPendingText('');
+      return;
     }
-  };
 
-  const cancelActiveJob = async () => {
-    if (!activeJob) return;
-    try {
-      await cancelJob({ data: { jobId: activeJob.id } });
-      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '没有中止成功');
-    }
-  };
+    const r = res.data;
+    if (r.chatSessions) wb.syncChatSessions(r.chatSessions);
+    if (r.sessionId) setSessionId(r.sessionId);
 
-  const fallbackToBuiltin = async () => {
-    if (!activeJob) return;
-    try {
-      await cancelJob({ data: { jobId: activeJob.id } });
-      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
-    } catch {
-      // ignore cancel error so user can still fall back immediately
-    }
-    const lastSent = lastSentRef.current;
-    await send(lastSent ?? { text: activeJob.prompt, materialIds: [], images: [] }, { forceBuiltin: true });
-  };
-
-  const stop = () => {
-    if (activeJob) void cancelActiveJob();
-    else { abortRef.current?.abort(); abortRef.current = null; }
+    const aiText = r.reply || (r.proposal ? `我准备好了方案：${r.proposal.summary}，点下面按钮确认后执行。` : r.created?.length ? '记下了，在下方「意见与调优」里等你确认。' : '这句和已经记下的规则是一个意思，没有重复记。');
+    const uMsg: LocalMsg = {
+      ...(r.savedMessages?.[0] ?? { id: `u-${Date.now()}`, role: 'me' as const, text: displayUser, created_at: nowIso }),
+      taskId,
+    };
+    const aMsg: LocalMsg = {
+      ...(r.savedMessages?.[1] ?? { id: `a-${Date.now() + 1}`, role: 'ai' as const, text: aiText, created_at: nowIso }),
+      taskId,
+      opinion: r.kind !== 'question' && !r.proposal,
+      ...(r.proposal ? { proposal: r.proposal } : {}),
+    };
+    setFresh((x) => [...x, uMsg, aMsg]);
+    await wb.refresh();
   };
 
   // 组织成 ChatPanel 需要的消息数组，附带「提案确认卡」和「带进后续步骤」快捷操作
@@ -384,7 +454,7 @@ export function TaskChatPanel({
   // 1. 步骤和 SOP（主锚点，最贴近流程骨架）
   // 2. 资料和已决定（支撑本步执行的事实与历史拍板）
   // 3. 意见与调优（上游：机主补充意见 → 下游：由此提炼的调优建议）
-  const taskTunings = tuningOfTask(wb.memories, taskId);
+  const taskTunings = tuningOfTask(wb.memories ?? [], taskId);
   const pendingTunings = taskTunings.filter((m) => m.status === 'pending').length;
   const remarks = remarksQ.data?.remarks ?? [];
 
@@ -442,32 +512,275 @@ export function TaskChatPanel({
     }] : []),
   ];
 
+  useBridgeStream({
+    taskId,
+    userId: wb.userId,
+    enabled: canChat && (primaryTakeover || runtimeOverride?.mode === 'device' || mappedAgent.jobs.length > 0),
+    onRunFinished: () => {
+      void qc.invalidateQueries({ queryKey: ['task-chat', taskId] });
+      void qc.invalidateQueries({ queryKey: ['task-remarks', taskId] });
+      void wb.refresh();
+    },
+  });
+
+  const engineHint = useMemo(() => {
+    if (runtimeOverride?.mode === 'builtin') {
+      return '内置 DeepSeek（本轮）';
+    }
+    if (runtimeOverride?.mode === 'device') {
+      const matchedDev = transport.takeover.devices.find((d) => d.id === runtimeOverride.deviceId);
+      const runtimeLabel = shortRuntimeAgentName(runtimeOverride.agentId);
+      const modelLabel = formatEngineModelLabel(runtimeOverride.model || primaryEngine.model);
+      const devName = matchedDev?.name || primaryEngine.deviceName;
+      return `${runtimeLabel} · ${modelLabel}${devName ? ` · ${devName}` : ''}`;
+    }
+    if (mappedAgent.primary) {
+      const pj = mappedAgent.primary;
+      const runtimeLabel = shortRuntimeAgentName(pj.agentId, pj.agentLabel);
+      const modelLabel = formatEngineModelLabel(pj.model || primaryEngine.model);
+      const devName = pj.deviceName || primaryEngine.deviceName;
+      return `${runtimeLabel} · ${modelLabel}${devName ? ` · ${devName}` : ''}`;
+    }
+    const baseBadge = primaryEngineBadgeLabel(primaryEngine);
+    return primaryEngine.mode === 'device' && primaryEngine.deviceName
+      ? `${baseBadge} · ${primaryEngine.deviceName}`
+      : baseBadge;
+  }, [runtimeOverride, transport.takeover.devices, mappedAgent.primary, primaryEngine]);
+
+  useEffect(() => {
+    if (filterJobId && !mappedAgent.jobs.some((j) => j.id === filterJobId)) {
+      setFilterJobId(null);
+    }
+  }, [filterJobId, mappedAgent.jobs]);
+
+  const activeExecJob =
+    (filterJobId ? mappedAgent.jobs.find((j) => j.id === filterJobId) : null) ?? mappedAgent.primary;
+
+  // 轻量 1 秒计时器：仅在当前步骤作业处于 queued / running 时按 startedAt || createdAt 计时，空闲或卸载立即清理
+  const execAnchorMs = useMemo(() => {
+    if (!activeExecJob || (activeExecJob.status !== 'queued' && activeExecJob.status !== 'running')) {
+      return null;
+    }
+    const raw = activeExecJob.startedAt || activeExecJob.createdAt;
+    const parsed = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }, [activeExecJob?.id, activeExecJob?.status, activeExecJob?.startedAt, activeExecJob?.createdAt]);
+
+  const [execElapsedSec, setExecElapsedSec] = useState<number>(() =>
+    execAnchorMs === null ? 0 : Math.max(0, Math.floor((Date.now() - execAnchorMs) / 1000)),
+  );
+
+  useEffect(() => {
+    if (execAnchorMs === null) {
+      setExecElapsedSec(0);
+      return;
+    }
+    const update = () => {
+      setExecElapsedSec(Math.max(0, Math.floor((Date.now() - execAnchorMs) / 1000)));
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [execAnchorMs]);
+
+  const handleCancelActiveStep = async () => {
+    if (!activeExecJob || cancellingStep) return;
+    if (activeExecJob.status !== 'queued' && activeExecJob.status !== 'running') return;
+    setCancellingStep(true);
+    try {
+      await cancelJobFn({ data: { id: activeExecJob.id } });
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+      await transport.takeover.refetch();
+      await wb.refresh();
+      toast.success('已中止当前步骤执行');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '中止当前步骤失败');
+    } finally {
+      setCancellingStep(false);
+    }
+  };
+
+  // 仅在机主显式点击右侧控制栏「仅这次改用内置 DeepSeek」时放行单次内置回退，绝不自动降级
+  const handleFallbackBuiltinStep = async () => {
+    if (!activeExecJob || cancellingStep || retryingStep) return;
+    if (activeExecJob.kind !== 'task_understand' && activeExecJob.kind !== 'task_step') return;
+    setCancellingStep(true);
+    try {
+      if (activeExecJob.status === 'queued' || activeExecJob.status === 'running') {
+        await cancelJobFn({ data: { id: activeExecJob.id, forFallback: true } });
+        await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+        await transport.takeover.refetch();
+        await wb.refresh();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      if (activeExecJob.kind === 'task_understand') {
+        await wb.runUnderstandNow({ allowBuiltinFallback: true });
+      } else {
+        await wb.runStepNow({ allowBuiltinFallback: true });
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '切换内置 DeepSeek 执行失败');
+    } finally {
+      setCancellingStep(false);
+    }
+  };
+
+  const handleRetryActiveStep = async (opts?: { forceFreshSession?: boolean }) => {
+    if (!activeExecJob || retryingStep || cancellingStep) return;
+    if (activeExecJob.kind !== 'task_understand' && activeExecJob.kind !== 'task_step') return;
+    const taskRev = (wb.tasks ?? []).find((x) => x.id === taskId)?.revision ?? 0;
+    const forceFresh = Boolean(opts?.forceFreshSession);
+    const targetDeviceId =
+      activeExecJob.deviceId ||
+      primaryEngine.deviceId ||
+      transport.takeover.devices.find((d) => d.online)?.id ||
+      transport.takeover.devices[0]?.id ||
+      '';
+    const targetAgentId = activeExecJob.agentId || primaryEngine.agentId || 'agy-app';
+    const targetModel = activeExecJob.model || primaryEngine.model || undefined;
+    setRetryingStep(true);
+    try {
+      if (activeExecJob.kind === 'task_understand') {
+        await dispatchUnderstandFn({
+          data: {
+            taskId,
+            revision: taskRev,
+            ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
+            ...(targetAgentId ? { agentId: targetAgentId } : {}),
+            ...(targetModel ? { model: targetModel } : {}),
+            ...(forceFresh ? { forceFreshSession: true } : {}),
+          },
+        });
+      } else {
+        if (!targetDeviceId) {
+          toast.error('尚未接入可用执行设备，请先去设置接入');
+          return;
+        }
+        const validPrevConv =
+          !forceFresh &&
+          activeExecJob.conversationId &&
+          activeExecJob.conversationId !== taskId &&
+          activeExecJob.conversationId !== activeExecJob.id
+            ? activeExecJob.conversationId
+            : '';
+        await dispatchStepFn({
+          data: {
+            taskId,
+            revision: taskRev,
+            deviceId: targetDeviceId,
+            agentId: targetAgentId,
+            ...(activeExecJob.agentLabel ? { agentLabel: activeExecJob.agentLabel } : {}),
+            ...(targetModel ? { model: targetModel } : {}),
+            ...(activeExecJob.cwd ? { cwd: activeExecJob.cwd } : {}),
+            cwdMode: activeExecJob.cwdMode || 'direct',
+            ...(validPrevConv ? { resumeConversationId: validPrevConv } : {}),
+            ...(forceFresh ? { forceFreshSession: true } : {}),
+            allowOfflineQueue: true,
+            ...(activeExecJob.prompt ? { prompt: activeExecJob.prompt } : {}),
+            ...(activeExecJob.recordSeconds ? { recordSeconds: activeExecJob.recordSeconds } : {}),
+          },
+        });
+      }
+      await qc.invalidateQueries({ queryKey: ['bridge-state'] });
+      await transport.takeover.refetch();
+      await wb.refresh();
+      toast.success(forceFresh ? '已新开会话重跑本步' : '已重新派发本步');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '重新派发失败');
+    } finally {
+      setRetryingStep(false);
+    }
+  };
+
+  const panelExtraById = useMemo(
+    () => new Map(panelMessages.map((pm) => [pm.id, pm.extra])),
+    [panelMessages],
+  );
+
+  const hasAgentCanvas = mappedAgent.jobs.length > 0 && isExecutionView;
+  const canvasEntries = useMemo(
+    () => (hasAgentCanvas ? buildUnifiedChatCanvas(mappedAgent.jobs, sessionMsgs, { filterJobId }) : []),
+    [hasAgentCanvas, mappedAgent.jobs, sessionMsgs, filterJobId],
+  );
+
+  const activeConvShort = (() => {
+    if (!isExecutionView) return '';
+    const cid = executionMeta?.conversationId?.trim() || mappedAgent.primary?.conversationId?.trim() || '';
+    return cid && cid !== taskId && cid !== mappedAgent.primary?.id ? cid.slice(0, 8) : '';
+  })();
+
+  const isStepOrUnderstandJob =
+    activeExecJob?.kind === 'task_understand' || activeExecJob?.kind === 'task_step';
+  const strictLock = isStrictAntigravityLock(primaryEngine);
+
+  const canvasTopBar =
+    hasAgentCanvas && mappedAgent.primary ? (
+      <AgentCanvasTopBar
+        jobs={mappedAgent.jobs}
+        primaryJob={mappedAgent.primary}
+        filterJobId={filterJobId}
+        onSelectFilter={setFilterJobId}
+        elapsedSec={execElapsedSec}
+        cancelling={cancellingStep}
+        retrying={retryingStep}
+        strictLock={strictLock}
+        onCancelActive={canChat && activeExecJob ? () => void handleCancelActiveStep() : undefined}
+        onFallbackBuiltin={
+          canChat && isStepOrUnderstandJob ? () => void handleFallbackBuiltinStep() : undefined
+        }
+        onRetryActive={
+          canChat && isStepOrUnderstandJob ? (opts) => void handleRetryActiveStep(opts) : undefined
+        }
+      />
+    ) : undefined;
+
+  const hasTaskQuestions = Boolean(
+    t.understanding.question || t.outputs.some((o) => Boolean(o.questions?.length)),
+  );
+
+  const canvasStreamNode = hasAgentCanvas ? (
+    <AgentChatCanvasList
+      entries={canvasEntries}
+      multiStep={mappedAgent.jobs.length > 1 && filterJobId === null}
+      mask={wb.mask}
+      canSteer={canChat && (primaryTakeover || runtimeOverride?.mode === 'device')}
+      hasQuestions={hasTaskQuestions}
+      onSteerChip={(text) => void send({ text, materialIds: [], images: [] })}
+      renderChatReplyExtra={(msgId) => panelExtraById.get(msgId)}
+    />
+  ) : undefined;
+
   return (
     <>
       <ChatSide open={open} onOpenChange={onOpenChange} title="和 AI 说这件事">
         <ChatPanel
           title="和 AI 说这件事"
-          hint="可控制本页步骤、沉淀调优或流转到其他板块"
+          hint={engineHint}
           label="和 AI 说这件事"
-          placeholder={canChat ? '说哪里想调、回到上一步、或改 SOP…' : '示例演示不支持对话，登录后可用'}
+          placeholder={
+            canChat
+              ? activeConvShort
+                ? `发消息给会话 ${activeConvShort} 实时纠偏，或调整步骤…`
+                : resolvedId === NEW_SESSION_ID
+                  ? '在新会话里说你的想法，不影响主执行流…'
+                  : '说哪里想调、回到上一步、或改 SOP…'
+              : '示例演示不支持对话，登录后可用'
+          }
           testId="task-chat"
           onClose={() => onOpenChange(false)}
+          topBanner={canvasTopBar}
+          customStream={canvasStreamNode}
+          streamCount={
+            hasAgentCanvas
+              ? canvasEntries.reduce(
+                  (n, e) => n + 1 + (e.type === 'agent_turn' ? e.thoughtSteps.length + (e.replyText ? 1 : 0) : 0),
+                  0,
+                )
+              : undefined
+          }
           empty={canChat ? '可以在这里让 AI 帮你回退步骤、重做当前步、调整要求，或者把想法带去「业务 SOP / 知识库」开专门会话继续。' : '这是示例任务，上方可以随时查看步骤和 SOP 进度。'}
           messages={panelMessages}
-          live={
-            saying
-              ? { pending: pendingText, status: saying }
-              : activeJob
-                ? {
-                    status: activeJob.progress || activeJob.queueReason || (activeJob.status === 'queued' ? '正在排队等 Antigravity 接单…' : 'Antigravity 正在处理这件事…'),
-                    takeover: {
-                      ...(activeJob.conversationId ? { conversationId: activeJob.conversationId } : {}),
-                      onCancel: () => void cancelActiveJob(),
-                      onFallbackBuiltin: () => void fallbackToBuiltin(),
-                    },
-                  }
-                : null
-          }
+          live={transport.live}
           chips={canChat ? STARTERS : []}
           onChip={(text) => void send({ text, materialIds: [], images: [] })}
           stack={stack}
@@ -477,7 +790,13 @@ export function TaskChatPanel({
           draft={draft}
           onDraft={setDraft}
           onSend={(s) => void send(s)}
-          onStop={stop}
+          onStop={transport.stop}
+          queuedMessages={transport.queuedMessages}
+          onEnqueue={transport.enqueueMessage}
+          onRemoveQueued={transport.removeQueuedMessage}
+          runtimeOverride={runtimeOverride}
+          onRuntimeChange={setRuntimeOverride}
+          runtimeDevices={transport.takeover.devices}
           canAttach={canChat}
           attachBlocked={wb.ai.active ? 'AI 正在写，附的资料等它停下来再发' : undefined}
           disabled={!canChat || wb.busy}

@@ -2,7 +2,25 @@
 import { cleanCategory } from './knowledge';
 
 export const PROTECTED_ROOT_FOLDERS = new Set(['我的业务', '客户资料', '未分类']);
-export const DEFAULT_AI_NAMING_FORMAT = '【主题/类型】核心内容（日期或对象）';
+export const DEFAULT_AI_NAMING_FORMAT = 'YYYY-MM-DD｜【主题/类型】核心内容（场次或对象）';
+
+export const AI_NAMING_PRESETS = [
+  {
+    id: 'daily_output',
+    label: '日更与任务成果（推荐）',
+    rule: 'YYYY-MM-DD｜场景或场次｜核心内容（如 2026-12-09｜朋友圈·14:00｜Day3实操预告；必须替换「本场/今日/文案一」等模糊词）',
+  },
+  {
+    id: 'standard_doc',
+    label: '标准业务资料',
+    rule: DEFAULT_AI_NAMING_FORMAT,
+  },
+  {
+    id: 'fix_missing_date',
+    label: '只补齐缺日期与场次',
+    rule: '保留原标题核心词，仅从所属任务与真实内容补齐日期（YYYY-MM-DD）和具体场次/场景，替换「本场/今日/文案一」等模糊词',
+  },
+] as const;
 
 export interface AiRenameProposal {
   id: string;
@@ -10,6 +28,8 @@ export interface AiRenameProposal {
   newTitle: string;
   reason: string;
   category: string;
+  taskTitle?: string | undefined;
+  filedDate?: string | undefined;
 }
 
 export function validateFileTitle(raw: string): { ok: true; title: string } | { ok: false; error: string } {

@@ -1,11 +1,9 @@
 // 外部 Agent 能做的事：全量只读 + 知识库/Skill 维护 + 认领/交回任务理解与步骤产出 + 提 SOP 草稿与调优建议。
 // 永远不替机主确认任务、固化 SOP、采纳调优、裁决冲突、执行连接器或彻底销毁数据。
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import type { Database } from '@/integrations/supabase/types';
 import { AgentError, agentFail, asJson, taskBrief, validUuid, waitingFor } from './agent-errors';
 import { type Caller } from './caller.server';
-import { serverAuthMode } from './hosting';
+import { serverCapabilities } from './edition';
 import { MAX_CHARS, PRESET_CATEGORIES, UNSORTED, cleanCategory, knownPaths } from './knowledge';
 import { refreshLocalAgentSnapshotSafe } from './agent-snapshot.server';
 import {
@@ -16,20 +14,43 @@ import {
   type WorkbenchDeltaApplied,
 } from './workbench-delta';
 import { findDuplicates, type DupDoc } from './knowledge-dedupe';
-import { buildPositiveEvidence, dedupeRuleKey, memoryExemplar, memorySignal, normalizeCategory } from './memory-preferences';
-import { kbShape } from './settings-shape';
-import { SAVED_SKILL_LIMIT, savedSkillFields, savedSkillInput, truncateSkill, type SkillRef } from './skills';
-import { stepSkillsOf } from './sop-skill';
-import { DATETIME_RE, HORIZONS, PRIORITIES, canReparent, cleanProject, type Layout } from './task-tree';
-import { TUNE_TARGETS, isNewSopRef, settleTarget } from './tuning';
+import { KnowledgeRepository } from './knowledge-store.server';
+import { memoryExemplar, memorySignal } from './memory-preferences';
 import {
-  initialTask,
+  createPlaybook,
+  loadBusinessPlaybooksWithSteps,
+  loadPlaybookVersions,
+  saveDraftSteps,
+  upsertSkill,
+} from './methodology-store.server';
+import { kbShape } from './settings-shape';
+import { truncateSkill, type SkillRef } from './skills';
+import { stepSkillsOf } from './sop-skill';
+import {
+  changeTaskLayout,
+  createTask,
+  getTask,
+  listTasksLightweight,
+  renameTasks,
+} from './task-repo.server';
+import { normalizeTaskTitle } from './task-naming';
+import {
+  DATETIME_RE,
+  HORIZONS,
+  PRIORITIES,
+  WORKFLOW_STATUSES,
+  cleanProject,
+  type LayoutChange,
+  type WorkflowStatus,
+} from './task-tree';
+import { proposeTuningNote } from './tuning-store.server';
+import { TUNE_TARGETS, type TuneTarget } from './tuning';
+import {
   needsUnderstanding,
   normalizeSteps,
   pendingWork,
-  similarSops,
   stepSchema,
-  upgradeState,
+  type StepExecutionStyle,
   type StepFanOut,
   type StepToolBinding,
   type WorkflowStep,
@@ -46,43 +67,28 @@ export {
   agentUpdateDraftItem,
 } from './agent-task-exec.server';
 export { postWorkbenchReply as agentPostWorkbenchReply } from './bridge.server';
+export { runWorkbenchAudit as agentRunWorkbenchAudit } from './workbench-audit.server';
 
-type Db = SupabaseClient<Database>;
-
-async function syncMirrorSafe(db: Db, userId: string) {
-  if (serverAuthMode() !== 'local') return;
-  try {
-    const { mirrorIfLocal } = await import('./kb-mirror.server');
-    await mirrorIfLocal(db, userId);
-  } catch {
-    // Best-effort local mirror sync
-  }
+function triggerLocalCloudSyncSafe(caller: Caller) {
+  if (!serverCapabilities().cloudSyncEnabled || process.env['VITEST']) return;
+  void import('./local-cloud-sync.server')
+    .then(({ runBidirectionalSync }) => runBidirectionalSync(caller, { respectAutoFlag: true }))
+    .catch(() => undefined);
 }
 
-async function ensureFolderRecorded(db: Db, userId: string, category: string) {
-  if (!category) return;
-  const st = await db.from('workbench_settings').select('kb').maybeSingle();
-  const kb = kbShape.parse(st.data?.kb ?? {});
-  if (!kb.folders.includes(category)) {
-    const folders = [...kb.folders, category].slice(-200);
-    await db.from('workbench_settings').upsert({ owner_id: userId, kb: asJson({ ...kb, folders }) });
-  }
-}
-
-export async function agentListTasks({ db }: Caller, input: number | { limit?: number | undefined; offset?: number | undefined } = 20) {
+export async function agentListTasks({ db, userId }: Caller, input: number | { limit?: number | undefined; offset?: number | undefined } = 20) {
   const rawLimit = typeof input === 'number' ? input : (input.limit ?? 20);
   const rawOffset = typeof input === 'number' ? 0 : (input.offset ?? 0);
   const limit = Math.min(Math.max(rawLimit, 1), 50);
   const offset = Math.max(rawOffset, 0);
-  let q = db
-    .from('workbench_tasks')
-    .select('id,title,project,priority,horizon,revision,state,updated_at')
-    .order('updated_at', { ascending: false });
-  q = offset > 0 ? q.range(offset, offset + limit - 1) : q.limit(limit);
-  const [r, st] = await Promise.all([q, db.from('workbench_settings').select('kb').maybeSingle()]);
-  if (r.error) agentFail('读取任务失败');
+  const [{ tasks }, st] = await Promise.all([
+    listTasksLightweight(db, userId, { limit, offset }).catch((e) =>
+      agentFail(e instanceof Error ? e.message : '读取任务失败'),
+    ),
+    db.from('workbench_settings').select('kb').maybeSingle(),
+  ]);
   const taskMeta = kbShape.parse(st.data?.kb ?? {}).taskMeta;
-  return (r.data ?? []).map((row) => {
+  return tasks.map((row) => {
     const m = taskMeta[row.id];
     return {
       ...taskBrief(row),
@@ -95,30 +101,15 @@ export async function agentListTasks({ db }: Caller, input: number | { limit?: n
   });
 }
 
-export async function agentGetTask({ db }: Caller, id: string) {
+export async function agentGetTask({ db, userId }: Caller, id: string) {
   const tid = validUuid(id);
-  const [r, st] = await Promise.all([
-    db
-      .from('workbench_tasks')
-      .select('id,title,project,priority,horizon,revision,state,updated_at')
-      .eq('id', tid)
-      .maybeSingle(),
-    db.from('workbench_settings').select('kb').maybeSingle(),
-  ]);
-  if (r.error) agentFail('读取任务失败');
-  if (!r.data) agentFail('没找到这件事');
-  const taskMeta = kbShape.parse(st.data?.kb ?? {}).taskMeta;
-  const meta = taskMeta[r.data.id];
-  const rawChildIds = Object.entries(taskMeta).filter(([, m]) => m.parentId === r.data!.id).map(([cid]) => cid);
-  let childIds: string[] = [];
-  if (rawChildIds.length) {
-    const aliveRes = await db.from('workbench_tasks').select('id').in('id', rawChildIds);
-    const aliveSet = new Set((aliveRes.data ?? []).map((x) => x.id));
-    childIds = rawChildIds.filter((cid) => aliveSet.has(cid));
-  }
-  const s = upgradeState(r.data.state);
+  const detail = await getTask(db, userId, tid, { includeMeta: true }).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '读取任务失败'),
+  );
+  if (!detail) agentFail('没找到这件事');
+  const { row, state: s, meta, childIds } = detail;
   return {
-    ...taskBrief(r.data),
+    ...taskBrief(row),
     parent_id: meta?.parentId ?? null,
     start_at: meta?.startAt ?? null,
     due_date: meta?.dueDate ?? null,
@@ -157,6 +148,9 @@ export async function agentGetTask({ db }: Caller, id: string) {
       id: x.id,
       title: x.title,
       detail: x.detail,
+      ...(x.goal ? { goal: x.goal } : {}),
+      ...(x.acceptance?.length ? { acceptance: x.acceptance } : {}),
+      ...(x.executionStyle ? { executionStyle: x.executionStyle } : {}),
       status: x.status,
       kind: x.kind,
       needs: x.needs,
@@ -198,14 +192,11 @@ export async function agentGetTaskChat({ db }: Caller, taskId: string, limit = 5
   }));
 }
 
-export async function agentListSops({ db }: Caller) {
-  const r = await db
-    .from('workbench_playbooks')
-    .select('id,title,status,purpose,current_version,revision')
-    .order('created_at', { ascending: false })
-    .limit(50);
-  if (r.error) agentFail('读取 SOP 失败');
-  return (r.data ?? []).map((p) => ({
+export async function agentListSops({ db, userId }: Caller) {
+  const loaded = await loadBusinessPlaybooksWithSteps(db, userId, { limit: 100 }).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '读取 SOP 失败'),
+  );
+  return loaded.playbooks.map((p) => ({
     id: p.id,
     title: p.title,
     status: p.status === 'fixed' ? 'fixed' : 'trial',
@@ -216,21 +207,19 @@ export async function agentListSops({ db }: Caller) {
 }
 
 export async function agentGetSop({ db }: Caller, id: string) {
+  const pid = validUuid(id);
   const p = await db
     .from('workbench_playbooks')
     .select('id,title,status,purpose,current_version,revision')
-    .eq('id', validUuid(id))
+    .eq('id', pid)
     .maybeSingle();
   if (p.error) agentFail('读取 SOP 失败');
   if (!p.data) agentFail('没找到这套 SOP');
-  const vs = await db
-    .from('workbench_versions')
-    .select('version,steps,change_note,created_at')
-    .eq('playbook_id', p.data.id)
-    .order('version', { ascending: false })
-    .limit(30);
-  if (vs.error || !vs.data?.length) agentFail('读取 SOP 步骤失败');
-  const current = vs.data.find((x) => x.version === p.data!.current_version) ?? vs.data[0]!;
+  const vs = await loadPlaybookVersions(db, [p.data.id]).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '读取 SOP 步骤失败'),
+  );
+  if (!vs.length) agentFail('读取 SOP 步骤失败');
+  const current = vs.find((x) => x.version === p.data!.current_version) ?? vs[0]!;
   const steps = z.array(stepSchema).parse(current.steps);
   return {
     id: p.data.id,
@@ -243,6 +232,9 @@ export async function agentGetSop({ db }: Caller, id: string) {
       id: s.id,
       title: s.title,
       detail: s.detail,
+      ...(s.goal ? { goal: s.goal } : {}),
+      ...(s.acceptance?.length ? { acceptance: s.acceptance } : {}),
+      ...(s.executionStyle ? { executionStyle: s.executionStyle } : {}),
       kind: s.kind,
       needs: s.needs,
       output: s.output,
@@ -255,7 +247,7 @@ export async function agentGetSop({ db }: Caller, id: string) {
       output_name: s.outputName,
       output_folder: s.outputPath,
     })),
-    versions: vs.data.map((v) => ({
+    versions: vs.map((v) => ({
       version: v.version,
       change_note: v.change_note,
       created_at: v.created_at,
@@ -267,6 +259,9 @@ export interface DraftSopStepInput {
   id?: string | undefined;
   title: string;
   detail: string;
+  goal?: string | undefined;
+  acceptance?: string[] | undefined;
+  executionStyle?: StepExecutionStyle | undefined;
   kind?: 'work' | 'publish' | 'contact' | 'spend' | undefined;
   requiresConfirmation?: boolean | undefined;
   pauseOnQuestion?: boolean | undefined;
@@ -299,7 +294,21 @@ export async function agentDraftSop(
   const prevSkills = new Map<string, SkillRef[]>();
   const prevTools = new Map<string, StepToolBinding[]>();
   const prevFanOut = new Map<string, StepFanOut | null>();
-  if (input.playbook_id && input.steps.some((s) => (s.skill === undefined && s.skills === undefined) || s.tools === undefined || s.fanOut === undefined)) {
+  const prevGoal = new Map<string, string>();
+  const prevAcceptance = new Map<string, string[]>();
+  const prevExecutionStyle = new Map<string, StepExecutionStyle>();
+  if (
+    input.playbook_id &&
+    input.steps.some(
+      (s) =>
+        (s.skill === undefined && s.skills === undefined) ||
+        s.tools === undefined ||
+        s.fanOut === undefined ||
+        s.goal === undefined ||
+        s.acceptance === undefined ||
+        s.executionStyle === undefined,
+    )
+  ) {
     const pid = validUuid(input.playbook_id);
     const p = await db
       .from('workbench_playbooks')
@@ -307,19 +316,17 @@ export async function agentDraftSop(
       .eq('id', pid)
       .maybeSingle();
     if (p.data) {
-      const vs = await db
-        .from('workbench_versions')
-        .select('version,steps')
-        .eq('playbook_id', pid)
-        .order('version', { ascending: false })
-        .limit(30);
-      const current = vs.data?.find((x) => x.version === p.data!.current_version) ?? vs.data?.[0];
+      const vs = await loadPlaybookVersions(db, [pid]).catch(() => []);
+      const current = vs.find((x) => x.version === p.data!.current_version) ?? vs[0];
       if (current) {
         try {
           for (const prev of z.array(stepSchema).parse(current.steps)) {
             prevSkills.set(prev.id, stepSkillsOf(prev));
             if (prev.tools?.length) prevTools.set(prev.id, prev.tools);
             if (prev.fanOut?.enabled) prevFanOut.set(prev.id, prev.fanOut);
+            if (prev.goal) prevGoal.set(prev.id, prev.goal);
+            if (prev.acceptance?.length) prevAcceptance.set(prev.id, prev.acceptance);
+            if (prev.executionStyle) prevExecutionStyle.set(prev.id, prev.executionStyle);
           }
         } catch {
           // 忽略旧版非标准步骤解析错误，避免阻塞出新版
@@ -332,6 +339,12 @@ export async function agentDraftSop(
       const stepId = s.id?.trim() || `s${i + 1}`;
       const tools = s.tools !== undefined ? s.tools : prevTools.get(stepId);
       const fanOut = s.fanOut !== undefined ? s.fanOut : prevFanOut.get(stepId);
+      const goal = s.goal !== undefined ? s.goal.trim().slice(0, 400) : prevGoal.get(stepId);
+      const acceptance =
+        s.acceptance !== undefined
+          ? s.acceptance.map((x) => x.trim().slice(0, 200)).filter(Boolean).slice(0, 8)
+          : prevAcceptance.get(stepId);
+      const executionStyle = s.executionStyle !== undefined ? s.executionStyle : prevExecutionStyle.get(stepId);
       const mergedSkills = s.skills !== undefined || s.skill !== undefined
         ? stepSkillsOf({ skill: s.skill, skills: s.skills })
         : (prevSkills.get(stepId) ?? []);
@@ -339,6 +352,9 @@ export async function agentDraftSop(
         id: stepId,
         title: s.title.trim().slice(0, 120),
         detail: s.detail.slice(0, 2000),
+        ...(goal ? { goal } : {}),
+        ...(acceptance?.length ? { acceptance } : {}),
+        ...(executionStyle ? { executionStyle } : {}),
         kind: s.kind ?? 'work',
         requiresConfirmation: !!s.requiresConfirmation,
         pauseOnQuestion: !!s.pauseOnQuestion,
@@ -358,65 +374,44 @@ export async function agentDraftSop(
   if (input.playbook_id) {
     const pid = validUuid(input.playbook_id);
     if (input.revision === undefined) agentFail('出新版必须提供当前 SOP 的 revision（先用 get_sop 读取）');
-    const r = await db.rpc('publish_workbench_version', {
-      p_id: pid,
-      p_revision: input.revision,
-      p_steps: asJson(parsedSteps),
-      p_note: note,
-    });
-    if (r.error) throw new AgentError(r.error.message || '发布新版本失败，请刷新 SOP 的 revision');
-    if (input.purpose !== undefined) {
-      await db.from('workbench_playbooks').update({ purpose: input.purpose.trim().slice(0, 500) }).eq('id', pid);
-    }
+    const saved = await saveDraftSteps(db, userId, {
+      playbookId: pid,
+      revision: input.revision,
+      steps: parsedSteps,
+      note,
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+    }).catch((e) => agentFail(e instanceof Error ? e.message : '发布新版本失败，请刷新 SOP 的 revision'));
     return {
       id: pid,
       mode: 'new_version',
-      status: 'trial',
-      version: r.data,
+      status: saved.status,
+      version: saved.version,
       steps_count: parsedSteps.length,
       note: '已保存为新版本（试跑中），需由机主在工作台试跑后才能固化',
     };
   }
 
-  const [pbs, vs] = await Promise.all([
-    db.from('workbench_playbooks').select('id,title,current_version').limit(50),
-    db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(200),
-  ]);
-  if (pbs.error || vs.error) agentFail('读取现有 SOP 失败');
-  const existing = (pbs.data ?? []).map((p) => {
-    const v = (vs.data ?? []).find((x) => x.playbook_id === p.id && x.version === p.current_version);
-    const steps = z.array(stepSchema).catch([]).parse(v?.steps ?? []);
-    return { id: p.id, title: p.title, steps };
-  });
-  const similar = similarSops(title, parsedSteps, existing);
-  if (similar.length && !input.allow_similar) {
+  const created = await createPlaybook(db, userId, {
+    title,
+    purpose: input.purpose,
+    steps: parsedSteps,
+    note,
+    allowSimilar: input.allow_similar,
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '新建 SOP 失败'));
+
+  if (!created.created) {
     agentFail(
-      `已存在相似 SOP：${similar.map((s) => `「${s.title}」（${s.id}）`).join('、')}。建议直接在已有 SOP 上出新版；如确认需新建一套，请传 allow_similar: true`,
+      `已存在相似 SOP：${created.similar.map((s) => `「${s.title}」（${s.id}）`).join('、')}。建议直接在已有 SOP 上出新版；如确认需新建一套，请传 allow_similar: true`,
     );
   }
 
-  const p = await db
-    .from('workbench_playbooks')
-    .insert({ owner_id: userId, title, purpose: (input.purpose ?? '').trim().slice(0, 500), status: 'trial' })
-    .select('id,title,revision,status')
-    .single();
-  if (p.error || !p.data) agentFail('新建 SOP 失败');
-  const v = await db.from('workbench_versions').insert({
-    owner_id: userId,
-    playbook_id: p.data.id,
-    version: 1,
-    steps: asJson(parsedSteps),
-    change_note: note,
-  });
-  if (v.error) agentFail('保存 SOP 步骤失败');
-
   return {
-    id: p.data.id,
+    id: created.playbook.id,
     mode: 'create',
-    title: p.data.title,
+    title: created.playbook.title,
     status: 'trial',
-    version: 1,
-    revision: p.data.revision,
+    version: created.version,
+    revision: created.playbook.revision,
     steps_count: parsedSteps.length,
     note: '已新建为试跑中 SOP，需由机主在工作台试跑后才能固化',
   };
@@ -431,7 +426,7 @@ export async function agentListKnowledge(
   let q = db
     .from('workbench_materials')
     .select('id,kind,title,category,path,source,content,updated_at')
-    .is('deleted_at' as never, null)
+    .is('deleted_at', null)
     .order('updated_at', { ascending: false });
   if (input.folder?.trim()) q = q.eq('category', input.folder.trim());
   if (input.kind) q = q.eq('kind', input.kind);
@@ -452,7 +447,7 @@ export async function agentListKnowledge(
 
 export async function agentListKnowledgeFolders({ db }: Caller) {
   const [ms, st] = await Promise.all([
-    db.from('workbench_materials').select('category').eq('kind', 'knowledge').is('deleted_at' as never, null).limit(1000),
+    db.from('workbench_materials').select('category').eq('kind', 'knowledge').is('deleted_at', null).limit(1000),
     db.from('workbench_settings').select('kb').maybeSingle(),
   ]);
   if (ms.error || st.error) agentFail('读取知识库文件夹失败');
@@ -474,6 +469,7 @@ export async function agentCreateKnowledge(
     category?: string | undefined;
     source?: string | undefined;
     path?: string | undefined;
+    force_new?: boolean | undefined;
   },
 ) {
   const title = input.title.replace(/\u0000/g, '').trim().slice(0, 120);
@@ -482,31 +478,26 @@ export async function agentCreateKnowledge(
   if (!content) agentFail('请填写文件内容');
   const kind = input.kind ?? 'knowledge';
   const category = cleanCategory(input.category ?? '');
-  const r = await db
-    .from('workbench_materials')
-    .insert({
-      owner_id: userId,
-      kind,
-      category,
-      title,
-      content,
-      source: (input.source ?? '').trim().slice(0, 200) || '外部 Agent 新建',
-      path: (input.path ?? '').trim().slice(0, 300),
-    })
-    .select('id,kind,title,category,path,source,updated_at')
-    .single();
-  if (r.error || !r.data) agentFail('文件没有保存成功，请重试');
-  if (kind === 'knowledge') await ensureFolderRecorded(db, userId, category);
-  await syncMirrorSafe(db, userId);
+  const written = await KnowledgeRepository.writeDoc(db, userId, {
+    kind,
+    title,
+    content,
+    category,
+    source: (input.source ?? '').trim().slice(0, 200) || '外部 Agent 新建',
+    path: (input.path ?? '').trim().slice(0, 300),
+    mode: input.force_new ? 'create_new' : 'supersede',
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '新建资料失败'));
   return {
-    id: r.data.id,
-    kind: r.data.kind,
-    title: r.data.title,
-    folder: r.data.category,
-    path: r.data.path ?? '',
-    source: r.data.source ?? '',
+    id: written.id,
+    kind: written.kind,
+    title: written.title,
+    folder: written.category,
+    path: (input.path ?? '').trim().slice(0, 300),
+    source: (input.source ?? '').trim().slice(0, 200) || '外部 Agent 新建',
+    action: written.action,
+    ...(written.matchedExistingTitle ? { matched_existing_title: written.matchedExistingTitle } : {}),
     chars: content.length,
-    updated_at: r.data.updated_at,
+    updated_at: new Date().toISOString(),
   };
 }
 
@@ -515,42 +506,37 @@ export async function agentUpdateKnowledge(
   input: { id: string; title?: string | undefined; content?: string | undefined; category?: string | undefined },
 ) {
   const id = validUuid(input.id);
-  const patch: { title?: string; content?: string; category?: string; updated_at: string } = {
-    updated_at: new Date().toISOString(),
-  };
-  let changed = false;
+  if (input.title === undefined && input.content === undefined && input.category === undefined) {
+    agentFail('请至少提供要修改的 title、content 或 category');
+  }
+  let cleanTitle: string | undefined;
   if (input.title !== undefined) {
-    const cleanTitle = input.title.replace(/\u0000/g, '').trim().slice(0, 120);
+    cleanTitle = input.title.replace(/\u0000/g, '').trim().slice(0, 120);
     if (!cleanTitle) agentFail('文件标题不能为空');
-    patch.title = cleanTitle;
-    changed = true;
   }
+  let resolvedContent: string;
   if (input.content !== undefined) {
-    const cleanContent = input.content.replace(/\u0000/g, '').trim().slice(0, MAX_CHARS);
-    if (!cleanContent) agentFail('文件内容不能为空');
-    patch.content = cleanContent;
-    changed = true;
+    resolvedContent = input.content.replace(/\u0000/g, '').trim().slice(0, MAX_CHARS);
+    if (!resolvedContent) agentFail('文件内容不能为空');
+  } else {
+    const existing = await db
+      .from('workbench_materials')
+      .select('content')
+      .eq('id', id)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (existing.error) agentFail('更新知识库文件失败');
+    if (!existing.data) agentFail('没找到这份知识库文件（或已在回收站中）');
+    resolvedContent = existing.data.content;
   }
-  let cleanCat: string | undefined;
-  if (input.category !== undefined) {
-    cleanCat = cleanCategory(input.category);
-    patch.category = cleanCat;
-    changed = true;
-  }
-  if (!changed) agentFail('请至少提供要修改的 title、content 或 category');
-
-  const r = await db
-    .from('workbench_materials')
-    .update(patch)
-    .eq('id', id)
-    .is('deleted_at' as never, null)
-    .select('id,kind,title,category,updated_at');
-  if (r.error) agentFail('更新知识库文件失败');
-  const row = r.data?.[0];
-  if (!row) agentFail('没找到这份知识库文件（或已在回收站中）');
-  if (cleanCat && row.kind === 'knowledge') await ensureFolderRecorded(db, userId, cleanCat);
-  await syncMirrorSafe(db, userId);
-  return { id: row.id, title: row.title, folder: row.category, updated_at: row.updated_at };
+  const written = await KnowledgeRepository.writeDoc(db, userId, {
+    id,
+    ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+    ...(input.category !== undefined ? { category: cleanCategory(input.category) } : {}),
+    content: resolvedContent,
+    mode: 'supersede',
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '更新知识库文件失败'));
+  return { id: written.id, title: written.title, folder: written.category, updated_at: new Date().toISOString() };
 }
 
 export async function agentSearchKnowledge({ db }: Caller, query: string) {
@@ -559,7 +545,7 @@ export async function agentSearchKnowledge({ db }: Caller, query: string) {
   const r = await db
     .from('workbench_materials')
     .select('id,title,category,path,source,content')
-    .is('deleted_at' as never, null)
+    .is('deleted_at', null)
     .or(`title.ilike.%${q}%,path.ilike.%${q}%,content.ilike.%${q}%`)
     .limit(20);
   if (r.error) agentFail('搜索没有成功');
@@ -581,7 +567,7 @@ export async function agentReadKnowledge({ db }: Caller, id: string) {
     .from('workbench_materials')
     .select('id,title,category,path,source,content,updated_at')
     .eq('id', validUuid(id))
-    .is('deleted_at' as never, null)
+    .is('deleted_at', null)
     .maybeSingle();
   if (r.error) agentFail('读取资料失败');
   if (!r.data) agentFail('没找到这份资料');
@@ -601,18 +587,16 @@ export async function agentReadKnowledge({ db }: Caller, id: string) {
 export async function agentTrashKnowledge({ db, userId }: Caller, ids: string[]) {
   const clean = [...new Set(ids.map(validUuid))];
   if (!clean.length) agentFail('请提供要移入回收站的资料编号');
-  const now = new Date().toISOString();
-  const r = await db
-    .from('workbench_materials')
-    .update({ deleted_at: now, updated_at: now } as never)
-    .in('id', clean)
-    .is('deleted_at' as never, null)
-    .select('id,title');
-  if (r.error) agentFail('移入回收站失败');
-  const moved = r.data ?? [];
-  if (!moved.length) agentFail('没找到这份资料');
-  await syncMirrorSafe(db, userId);
-  return { moved: moved.length, items: moved, recoverable: true, note: '已移入知识库回收站，机主可在工作台随时恢复或彻底删除' };
+  const res = await KnowledgeRepository.softDelete(db, userId, { ids: clean }).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '移入回收站失败'),
+  );
+  if (!res.count) agentFail('没找到这份资料');
+  return {
+    moved: res.count,
+    items: res.deletedIds.map((id) => ({ id })),
+    recoverable: true,
+    note: '已移入知识库回收站，机主可在工作台随时恢复或彻底删除',
+  };
 }
 
 export async function agentListKnowledgeTrash(
@@ -624,21 +608,12 @@ export async function agentListKnowledgeTrash(
   let q = db
     .from('workbench_materials')
     .select('id,kind,title,category,path,source,content,deleted_at')
-    .not('deleted_at' as never, 'is', null)
+    .not('deleted_at', 'is', null)
     .order('deleted_at', { ascending: false });
   q = offset > 0 ? q.range(offset, offset + limit - 1) : q.limit(limit);
   const r = await q;
   if (r.error) agentFail('读取知识库回收站失败');
-  const rows = (r.data ?? []) as unknown as {
-    id: string;
-    kind: string;
-    title: string;
-    category: string;
-    path: string;
-    source: string;
-    content: string;
-    deleted_at: string | null;
-  }[];
+  const rows = r.data ?? [];
   return rows.map((m) => ({
     id: m.id,
     kind: m.kind,
@@ -654,42 +629,15 @@ export async function agentListKnowledgeTrash(
 export async function agentRestoreKnowledge({ db, userId }: Caller, ids: string[]) {
   const clean = [...new Set(ids.map(validUuid))];
   if (!clean.length) agentFail('请提供要恢复的资料编号');
-  const trashed = await db
-    .from('workbench_materials')
-    .select('id,title,path')
-    .in('id', clean)
-    .not('deleted_at' as never, 'is', null);
-  if (trashed.error) agentFail('读取回收站失败');
-  const trashedRows = (trashed.data ?? []) as unknown as { id: string; title: string; path: string }[];
-  if (!trashedRows.length) agentFail('回收站里没找到这些资料');
-  const paths = [...new Set(trashedRows.map((m) => m.path).filter(Boolean))];
-  const active = paths.length
-    ? await db.from('workbench_materials').select('path').is('deleted_at' as never, null).in('path', paths)
-    : { data: [], error: null };
-  if (active.error) agentFail('检查已有文件失败');
-  const taken = new Set(((active.data ?? []) as unknown as { path: string }[]).map((m) => m.path));
-  const restored: { id: string; title: string }[] = [];
-  const now = new Date().toISOString();
-  for (const m of trashedRows) {
-    const patch: Record<string, unknown> = { deleted_at: null, updated_at: now };
-    if (m.path) {
-      let target = m.path;
-      if (taken.has(target)) {
-        target = `恢复/${m.id.slice(0, 8)}/${m.path}`.slice(0, 500);
-        patch['path'] = target;
-      }
-      taken.add(target);
-    }
-    const r = await db.from('workbench_materials').update(patch as never).eq('id', m.id).not('deleted_at' as never, 'is', null);
-    if (r.error) agentFail('恢复失败，请重试');
-    restored.push({ id: m.id, title: m.title });
-  }
-  await syncMirrorSafe(db, userId);
-  return { restored: restored.length, items: restored };
+  const res = await KnowledgeRepository.restoreFromTrash(db, userId, clean).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '恢复失败，请重试'),
+  );
+  if (!res.count) agentFail('回收站里没找到这些资料');
+  return { restored: res.count, items: clean.map((id) => ({ id })) };
 }
 
 export async function agentProposeKnowledgeCategory(
-  { db }: Caller,
+  { db, userId }: Caller,
   changes: { id: string; category: string }[],
 ) {
   if (!changes.length) agentFail('请提供至少一条分类建议');
@@ -698,28 +646,14 @@ export async function agentProposeKnowledgeCategory(
     const id = validUuid(ch.id);
     dedup.set(id, cleanCategory(ch.category) || UNSORTED);
   }
-  const byCategory = new Map<string, string[]>();
-  for (const [id, category] of dedup) {
-    byCategory.set(category, [...(byCategory.get(category) ?? []), id]);
-  }
-  const updatedItems: { id: string; title: string; proposed_category: string }[] = [];
-  for (const [category, ids] of byCategory) {
-    const r = await db
-      .from('workbench_materials')
-      .update({ proposed_category: category, updated_at: new Date().toISOString() })
-      .in('id', ids)
-      .eq('kind', 'knowledge')
-      .is('deleted_at' as never, null)
-      .select('id,title,proposed_category');
-    if (r.error) agentFail('保存分类建议失败');
-    for (const row of r.data ?? []) {
-      updatedItems.push({ id: row.id, title: row.title, proposed_category: row.proposed_category ?? category });
-    }
-  }
-  if (!updatedItems.length) agentFail('没有匹配到可归类的知识库文件');
+  const res = await KnowledgeRepository.moveOrRenamePath(db, userId, {
+    kind: 'propose_categories',
+    items: [...dedup.entries()].map(([id, category]) => ({ id, category })),
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '保存分类建议失败'));
+  if (!res.updatedItems.length) agentFail('没有匹配到可归类的知识库文件');
   return {
-    updated: updatedItems.length,
-    items: updatedItems,
+    updated: res.updatedItems.length,
+    items: res.updatedItems,
     note: '已写入待确认分类方案（proposed_category），不会直接改动已固化分类，需机主在知识库页点头生效',
   };
 }
@@ -731,20 +665,12 @@ export async function agentFindKnowledgeDuplicates({ db }: Caller, ids?: string[
       .from('workbench_materials')
       .select('id,title,category,path,content,created_at,updated_at')
       .eq('kind', 'knowledge')
-      .is('deleted_at' as never, null)
+      .is('deleted_at', null)
       .limit(1000),
     db.from('workbench_settings').select('kb').maybeSingle(),
   ]);
   if (ms.error) agentFail('查重没有成功，请重试');
-  const rows = (ms.data ?? []) as unknown as {
-    id: string;
-    title: string;
-    category: string;
-    path: string;
-    content: string;
-    created_at: string;
-    updated_at: string;
-  }[];
+  const rows = ms.data ?? [];
   const docs: DupDoc[] = rows.map((m) => ({
     id: m.id,
     title: m.title,
@@ -810,12 +736,14 @@ export async function agentCreateTask(
   { db, userId }: Caller,
   raw: string | {
     request: string;
+    title?: string | undefined;
     parent_id?: string | undefined;
     start_at?: string | undefined;
     due_date?: string | undefined;
     project?: string | undefined;
     priority?: (typeof PRIORITIES)[number] | undefined;
     horizon?: (typeof HORIZONS)[number] | undefined;
+    workflow_status?: WorkflowStatus | undefined;
     fan_out_origin?: { source_task_id: string; source_step_id: string; source_item_id: string } | undefined;
   },
 ) {
@@ -824,6 +752,9 @@ export async function agentCreateTask(
   if (!text) agentFail('请填写任务内容');
   const startAt = input.start_at ? (DATETIME_RE.test(input.start_at) ? input.start_at : agentFail('start_at 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM')) : undefined;
   const dueDate = input.due_date ? (DATETIME_RE.test(input.due_date) ? input.due_date : agentFail('due_date 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM')) : undefined;
+  const workflowStatus = input.workflow_status
+    ? ((WORKFLOW_STATUSES as readonly string[]).includes(input.workflow_status) ? input.workflow_status : agentFail('workflow_status 不合法'))
+    : undefined;
   const fanOutOrigin = input.fan_out_origin
     ? {
         sourceTaskId: validUuid(input.fan_out_origin.source_task_id),
@@ -835,66 +766,175 @@ export async function agentCreateTask(
     agentFail('fan_out_origin 必须包含有效的 source_step_id 与 source_item_id');
   }
 
-  let parentId: string | undefined;
-  let existingKb: ReturnType<typeof kbShape.parse> | null = null;
-  if (input.parent_id || startAt || dueDate || fanOutOrigin) {
-    const [stRes, allTaskIdsRes] = await Promise.all([
-      db.from('workbench_settings').select('kb').maybeSingle(),
-      input.parent_id ? db.from('workbench_tasks').select('id').limit(2000) : Promise.resolve({ data: [], error: null }),
-    ]);
-    if (stRes.error || allTaskIdsRes.error) agentFail('校验任务层级失败');
-    existingKb = kbShape.parse(stRes.data?.kb ?? {});
-    if (input.parent_id) {
-      parentId = validUuid(input.parent_id);
-      const ownedIds = new Set((allTaskIdsRes.data ?? []).map((x) => x.id));
-      if (!ownedIds.has(parentId)) agentFail('没找到目标母任务，或无权挂接到该任务');
-      const fakeId = '00000000-0000-4000-8000-000000000000';
-      const items: Pick<Layout, 'id' | 'parentId'>[] = [
-        ...(allTaskIdsRes.data ?? []).map((x) => ({ id: x.id, parentId: existingKb!.taskMeta[x.id]?.parentId ?? null })),
-        { id: fakeId, parentId: null },
-      ];
-      const chk = canReparent(items, fakeId, parentId);
-      if (!chk.ok) agentFail(chk.reason ?? '母子层级校验未通过');
+  const parentId = input.parent_id ? validUuid(input.parent_id) : undefined;
+  const created = await createTask(db, userId, {
+    input: text,
+    ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+    ...(input.project !== undefined ? { project: input.project } : {}),
+    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+    ...(input.horizon !== undefined ? { horizon: input.horizon } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(startAt ? { startAt } : {}),
+    ...(dueDate ? { dueDate } : {}),
+    ...(workflowStatus ? { workflowStatus } : {}),
+    ...(fanOutOrigin ? { fanOutOrigin } : {}),
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '没有建成，请重试'));
+
+  return {
+    ...taskBrief(created.row),
+    parent_id: created.meta?.parentId ?? null,
+    start_at: created.meta?.startAt ?? null,
+    due_date: created.meta?.dueDate ?? null,
+    workflow_status: created.meta?.workflowStatus ?? null,
+    ...(created.meta?.fanOutOrigin ? { fan_out_origin: created.meta.fanOutOrigin } : {}),
+  };
+}
+
+// 非破坏性维护任务的看板工作流状态（7 态）与排期/分组/母子元数据：
+// 改动前先往 workbench_task_layout_backups 存可还原快照；绝不触碰 task.state/revision，绝不代人确认任务理解或步骤。
+export async function agentUpdateTaskMeta(
+  caller: Caller,
+  input: {
+    task_id: string;
+    title?: string | undefined;
+    workflow_status?: WorkflowStatus | null | undefined;
+    project?: string | undefined;
+    priority?: (typeof PRIORITIES)[number] | undefined;
+    horizon?: (typeof HORIZONS)[number] | undefined;
+    parent_id?: string | null | undefined;
+    start_at?: string | null | undefined;
+    due_date?: string | null | undefined;
+    note?: string | undefined;
+    material_ids?: string[] | undefined;
+  },
+) {
+  const { db, userId } = caller;
+  const tid = validUuid(input.task_id);
+  const startAt =
+    input.start_at === undefined
+      ? undefined
+      : input.start_at === null
+        ? null
+        : DATETIME_RE.test(input.start_at)
+          ? input.start_at
+          : agentFail('start_at 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM');
+  const dueDate =
+    input.due_date === undefined
+      ? undefined
+      : input.due_date === null
+        ? null
+        : DATETIME_RE.test(input.due_date)
+          ? input.due_date
+          : agentFail('due_date 格式不正确，请使用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM');
+  const workflowStatus =
+    input.workflow_status === undefined
+      ? undefined
+      : input.workflow_status === null
+        ? null
+        : (WORKFLOW_STATUSES as readonly string[]).includes(input.workflow_status)
+          ? input.workflow_status
+          : agentFail('workflow_status 不合法');
+  const parentId =
+    input.parent_id === undefined
+      ? undefined
+      : input.parent_id === null
+        ? null
+        : validUuid(input.parent_id);
+
+  const detail = await getTask(db, userId, tid, { includeMeta: true }).catch((e) =>
+    agentFail(e instanceof Error ? e.message : '读取任务失败，请重试'),
+  );
+  if (!detail) agentFail('没找到这件事');
+
+  const change: LayoutChange = {
+    id: tid,
+    ...(input.project !== undefined ? { project: cleanProject(input.project) } : {}),
+    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+    ...(input.horizon !== undefined ? { horizon: input.horizon } : {}),
+    ...(parentId !== undefined ? { parentId } : {}),
+    ...(startAt !== undefined ? { startAt } : {}),
+    ...(dueDate !== undefined ? { dueDate } : {}),
+    ...(workflowStatus !== undefined ? { workflowStatus } : {}),
+  };
+
+  const layoutRes = await changeTaskLayout(db, userId, [change], {
+    reason: 'agent',
+    strictParentCheck: true,
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '更新任务状态或排期失败，请重试'));
+
+  const nextProject = input.project !== undefined ? cleanProject(input.project) : detail.row.project;
+  const nextPriority = input.priority !== undefined ? input.priority : detail.row.priority;
+  const nextHorizon = input.horizon !== undefined ? input.horizon : detail.row.horizon;
+  const nextParentId = parentId !== undefined ? parentId : (detail.meta?.parentId ?? null);
+  const nextStartAt = startAt !== undefined ? startAt : (detail.meta?.startAt ?? null);
+  const nextDueDate = dueDate !== undefined ? dueDate : (detail.meta?.dueDate ?? null);
+  const nextWorkflowStatus = workflowStatus !== undefined ? workflowStatus : (detail.meta?.workflowStatus ?? null);
+
+  let finalRevision = detail.row.revision;
+  let noteSaved = false;
+  if (input.note?.trim() || input.material_ids?.length) {
+    const cleanNote = input.note?.trim() ?? '';
+    try {
+      const { agentAttachTaskContext } = await import('./agent-task-exec.server');
+      const attached = await agentAttachTaskContext(caller, {
+        taskId: tid,
+        revision: detail.row.revision,
+        materialIds: input.material_ids ?? [],
+        note: cleanNote,
+      });
+      finalRevision = attached.revision;
+      noteSaved = true;
+    } catch {
+      // 任务处于 confirming / done 等不允许 attach 的引擎态时，把进度/交付备注写入任务对话记录，绝不阻断状态更新。
+      if (cleanNote) {
+        const wsTag = nextWorkflowStatus ? `[状态更新:${nextWorkflowStatus}] ` : '[任务进度备注] ';
+        const ins = await db.from('workbench_chat_messages').insert({
+          owner_id: userId,
+          surface: 'tasks',
+          task_id: tid,
+          role: 'ai',
+          content: `${wsTag}${cleanNote}`.slice(0, 4000),
+        });
+        if (!ins.error) noteSaved = true;
+      }
     }
   }
 
-  const state = initialTask(text, {});
-  const r = await db
-    .from('workbench_tasks')
-    .insert({
-      owner_id: userId,
-      title: text.slice(0, 40),
-      ...(input.project ? { project: cleanProject(input.project) } : {}),
-      ...(input.priority ? { priority: input.priority } : {}),
-      ...(input.horizon ? { horizon: input.horizon } : {}),
-      state: asJson(state),
-    })
-    .select('id,title,project,priority,horizon,revision,state,updated_at')
-    .single();
-  if (r.error || !r.data) agentFail('没有建成，请重试');
-
-  if (existingKb && (parentId || startAt || dueDate || fanOutOrigin)) {
-    const now = new Date().toISOString();
-    const nextMeta = {
-      ...existingKb.taskMeta,
-      [r.data.id]: {
-        ...(parentId ? { parentId } : {}),
-        ...(startAt ? { startAt } : {}),
-        ...(dueDate ? { dueDate } : {}),
-        ...(fanOutOrigin ? { fanOutOrigin } : {}),
-        updatedAt: now,
-      },
-    };
-    const up = await db.from('workbench_settings').upsert({ owner_id: userId, kb: asJson({ ...existingKb, taskMeta: nextMeta }), updated_at: now });
-    if (up.error) agentFail('任务已创建，但母子层级或排期保存失败');
+  let nextTitle = detail.row.title;
+  let titleChanged = false;
+  if (input.title !== undefined && input.title.trim()) {
+    const normalized = normalizeTaskTitle(input.title.trim(), {
+      startAt: nextStartAt,
+      dueDate: nextDueDate,
+      horizon: nextHorizon,
+      isSample: detail.state.sample,
+    }).title;
+    if (normalized && normalized !== detail.row.title) {
+      const r = await renameTasks(db, userId, [{ id: tid, title: normalized }]).catch((e) =>
+        agentFail(e instanceof Error ? e.message : '更新任务标题失败，请重试'),
+      );
+      if (r.renamed[0]) {
+        nextTitle = r.renamed[0].title;
+        titleChanged = true;
+      }
+    }
   }
 
+  await refreshLocalAgentSnapshotSafe(db);
+  triggerLocalCloudSyncSafe(caller);
+
   return {
-    ...taskBrief(r.data),
-    parent_id: parentId ?? null,
-    start_at: startAt ?? null,
-    due_date: dueDate ?? null,
-    ...(fanOutOrigin ? { fan_out_origin: fanOutOrigin } : {}),
+    id: tid,
+    title: nextTitle,
+    project: nextProject,
+    priority: nextPriority,
+    horizon: nextHorizon,
+    parent_id: nextParentId,
+    start_at: nextStartAt,
+    due_date: nextDueDate,
+    workflow_status: nextWorkflowStatus,
+    revision: finalRevision,
+    changed: layoutRes.changed > 0 || noteSaved || titleChanged,
   };
 }
 
@@ -902,7 +942,7 @@ export async function agentCreateTask(
 export async function agentListSkills({ db }: Caller) {
   const rows = await db.from('workbench_skills').select('id,name,description').order('created_at', { ascending: false }).limit(100);
   const saved = (rows.data ?? []).map((s) => ({ id: s.id, name: s.name, description: s.description }));
-  if (serverAuthMode() !== 'local') return { available: true, saved, dirs: [] };
+  if (!serverCapabilities().localSkillsEnabled) return { available: true, saved, dirs: [] };
   const { listSkills } = await import('./skills.server');
   const st = await db.from('workbench_settings').select('kb').maybeSingle();
   const dirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
@@ -942,7 +982,7 @@ export async function agentReadSkill(
     };
   }
   if (input.dir && input.name) {
-    if (serverAuthMode() !== 'local') agentFail('本机文件夹里的 Skill 只能在本机版工作台里读取');
+    if (!serverCapabilities().localSkillsEnabled) agentFail('本机文件夹里的 Skill 只能在本机版工作台里读取');
     const st = await db.from('workbench_settings').select('kb').maybeSingle();
     const dirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
     const { readSkill } = await import('./skills.server');
@@ -962,33 +1002,12 @@ export async function agentSaveSkill(
   { db, userId }: Caller,
   input: { id?: string | undefined; name?: string | undefined; content: string },
 ) {
-  const parsed = savedSkillInput.safeParse({
-    ...(input.id ? { id: input.id } : {}),
+  const res = await upsertSkill(db, userId, {
+    ...(input.id ? { id: validUuid(input.id) } : {}),
     name: input.name ?? '',
     content: input.content,
-  });
-  if (!parsed.success) agentFail(parsed.error.issues[0]?.message ?? 'Skill 内容不符合要求');
-  const fields = savedSkillFields(parsed.data);
-  if (parsed.data.id) {
-    const r = await db
-      .from('workbench_skills')
-      .update({ ...fields, updated_at: new Date().toISOString() })
-      .eq('id', parsed.data.id)
-      .select('id,name,description')
-      .maybeSingle();
-    if (r.error) agentFail('保存 Skill 失败');
-    if (!r.data) agentFail('没找到这个 Skill');
-    return { id: r.data.id, name: r.data.name, description: r.data.description, created: false };
-  }
-  const have = await db.from('workbench_skills').select('id').limit(SAVED_SKILL_LIMIT);
-  if ((have.data ?? []).length >= SAVED_SKILL_LIMIT) agentFail(`最多保存 ${SAVED_SKILL_LIMIT} 个 Skill，请先删掉不用的`);
-  const r = await db
-    .from('workbench_skills')
-    .insert({ owner_id: userId, ...fields })
-    .select('id,name,description')
-    .single();
-  if (r.error || !r.data) agentFail('保存 Skill 失败');
-  return { id: r.data.id, name: r.data.name, description: r.data.description, created: true };
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '保存 Skill 失败'));
+  return { id: res.id, name: res.name, description: res.description, created: res.created };
 }
 
 // 外部 Agent 只能看到有哪些连接器、各开放了哪些动作，不能通过这里执行任何动作，也看不到连接状态和凭据。
@@ -1035,6 +1054,30 @@ export async function agentListTuning({ db }: Caller, input: { status?: string; 
     }));
 }
 
+export type AgentProposeTuningResult =
+  | {
+      duplicate: true;
+      existing_id: string;
+      rule: string;
+      target: TuneTarget;
+      settledTarget: TuneTarget;
+      coerced: boolean;
+      note: string;
+      status?: undefined;
+    }
+  | {
+      duplicate: false;
+      id: string;
+      rule: string;
+      status: string;
+      target: TuneTarget;
+      settledTarget: TuneTarget;
+      coerced: boolean;
+      coercedFrom?: TuneTarget;
+      target_ref: string;
+      note: string;
+    };
+
 export async function agentProposeTuning(
   { db, userId }: Caller,
   input: {
@@ -1051,94 +1094,45 @@ export async function agentProposeTuning(
     exemplar_ref?: string | undefined;
     exemplar_snippet?: string | undefined;
   },
-) {
-  const rule = input.rule.trim().slice(0, 600);
-  if (rule.length < 2) agentFail('调优规则至少需要 2 个字');
-  const key = dedupeRuleKey(rule);
-  if (!key) agentFail('调优规则内容不能为空');
+): Promise<AgentProposeTuningResult> {
+  const res = await proposeTuningNote(db, userId, {
+    rule: input.rule,
+    target: input.target,
+    category: input.category,
+    rationale: input.rationale,
+    said: input.said,
+    taskId: input.task_id ? validUuid(input.task_id) : null,
+    playbookId: input.playbook_id ? validUuid(input.playbook_id) : null,
+    stepTitle: input.step_title,
+    targetRef: input.target_ref,
+    signal: input.signal,
+    exemplarRef: input.exemplar_ref,
+    exemplarSnippet: input.exemplar_snippet,
+  }).catch((e) => agentFail(e instanceof Error ? e.message : '保存调优建议失败'));
 
-  const taskId = input.task_id ? validUuid(input.task_id) : null;
-  const playbookId = input.playbook_id ? validUuid(input.playbook_id) : null;
-
-  const [memRes, skillRes, allPbsRes, pbRes, verRes] = await Promise.all([
-    db.from('workbench_memories').select('id,rule,playbook_id').neq('status', 'dismissed').limit(200),
-    db.from('workbench_skills').select('id,name').limit(100),
-    db.from('workbench_playbooks').select('id,title').order('created_at', { ascending: false }).limit(50),
-    playbookId ? db.from('workbench_playbooks').select('id,title,current_version').eq('id', playbookId).maybeSingle() : Promise.resolve({ data: null, error: null }),
-    playbookId ? db.from('workbench_versions').select('playbook_id,version,steps').eq('playbook_id', playbookId).order('version', { ascending: false }).limit(20) : Promise.resolve({ data: [], error: null }),
-  ]);
-  if (memRes.error) agentFail('检查已有调优意见失败');
-  if (playbookId && (pbRes.error || !pbRes.data)) agentFail('没找到对应的 SOP');
-
-  const dup = (memRes.data ?? []).find((m) => (m.playbook_id === null || m.playbook_id === playbookId) && dedupeRuleKey(m.rule) === key);
-  if (dup) {
-    return { duplicate: true, existing_id: dup.id, rule: dup.rule, note: '已存在相同意思的调优意见，未重复写入' };
+  if (res.duplicate) {
+    return {
+      duplicate: true,
+      existing_id: res.existing_id,
+      rule: res.rule,
+      target: res.settledTarget,
+      settledTarget: res.settledTarget,
+      coerced: false,
+      note: res.note,
+    };
   }
-
-  const playbook = pbRes.data ?? null;
-  const allPlaybooks = (allPbsRes.data ?? []).map((p) => ({ id: p.id, title: p.title }));
-  const version = playbook ? (verRes.data ?? []).find((v) => v.version === playbook.current_version) : null;
-  const steps = version ? z.array(stepSchema).catch([]).parse(version.steps) : [];
-  const skills = (skillRes.data ?? []).map((s) => ({ id: s.id, name: s.name }));
-  const where = settleTarget(
-    { target: input.target, ref_name: input.target_ref ?? (input.target === 'knowledge' ? '业务口径' : '') },
-    { playbook: !!playbook, playbooks: allPlaybooks, skills },
-  );
-  const newSop = where.target === 'sop' && isNewSopRef(where.ref);
-  const matchedOtherPb = where.target === 'sop' && !newSop && /^[0-9a-f-]{36}$/i.test(where.ref) && where.ref !== playbook?.id
-    ? allPlaybooks.find((p) => p.id === where.ref)
-    : undefined;
-  const finalPbId = newSop ? null : (matchedOtherPb?.id ?? playbook?.id ?? null);
-  const finalPbTitle = newSop ? '' : (matchedOtherPb?.title ?? playbook?.title ?? '');
-  const matchedStep = !newSop && !matchedOtherPb && input.step_title?.trim()
-    ? steps.find((st) => st.title === input.step_title || st.title.includes(input.step_title!) || input.step_title!.includes(st.title))
-    : undefined;
-  const finalRef = where.target === 'sop' ? (newSop ? where.ref : '') : where.ref;
-
-  const now = new Date().toISOString();
-  const signal = input.signal === 'positive' ? 'positive' : 'negative';
-  const ev = signal === 'positive'
-    ? buildPositiveEvidence({
-        exemplarRef: input.exemplar_ref || (taskId ? `task:${taskId}` : ''),
-        exemplarSnippet: input.exemplar_snippet,
-        title: (input.step_title || finalPbTitle || '标杆样张').trim(),
-      })
-    : [];
-  const ins = await db
-    .from('workbench_memories')
-    .insert({
-      owner_id: userId,
-      playbook_id: finalPbId,
-      playbook_title: finalPbTitle,
-      step_id: matchedStep?.id ?? '',
-      step_title: newSop ? '' : (matchedStep?.title ?? (input.step_title ?? '').trim().slice(0, 120)),
-      category: normalizeCategory(input.category ?? '其他'),
-      rule,
-      rationale: (input.rationale ?? '').trim().slice(0, 600),
-      status: 'pending',
-      enabled: true,
-      source: taskId ? 'task_tune' : 'chat',
-      evidence_count: 1,
-      evidence: asJson(ev),
-      window_days: 7,
-      target: where.target,
-      target_ref: finalRef,
-      task_id: taskId,
-      said: (input.said ?? '').trim().slice(0, 2000),
-      created_at: now,
-      updated_at: now,
-    })
-    .select('id,rule,status,target,target_ref')
-    .single();
-  if (ins.error || !ins.data) agentFail('保存调优建议失败');
+  const coerced = Boolean(res.reroutedFrom || res.settledTarget !== input.target);
   return {
     duplicate: false,
-    id: ins.data.id,
-    rule: ins.data.rule,
-    status: ins.data.status,
-    target: ins.data.target,
-    target_ref: ins.data.target_ref,
-    note: '已记入待确认调优意见（pending），需机主在工作台点头采纳后才生效',
+    id: res.id,
+    rule: res.rule,
+    status: res.status,
+    target: res.settledTarget,
+    settledTarget: res.settledTarget,
+    coerced,
+    ...(res.reroutedFrom ? { coercedFrom: res.reroutedFrom } : {}),
+    target_ref: res.target_ref,
+    note: res.note,
   };
 }
 
@@ -1208,8 +1202,14 @@ export async function agentSyncWorkbenchDelta(caller: Caller, rawInput: unknown)
           ...(k.kind ? { kind: k.kind } : {}),
           ...(k.category ? { category: k.category } : {}),
           ...(k.source ? { source: k.source } : {}),
+          ...(k.force_new ? { force_new: k.force_new } : {}),
         });
-        applied.knowledge.push({ id: created.id, title: created.title, mode: 'create', folder: created.folder });
+        applied.knowledge.push({
+          id: created.id,
+          title: created.title,
+          mode: created.action === 'updated' ? 'replace' : 'create',
+          folder: created.folder,
+        });
       } else if (k.mode === 'append') {
         const existing = await agentReadKnowledge(caller, k.id);
         const appended = appendKnowledgeContent(existing.content, k.content);
@@ -1254,10 +1254,18 @@ export async function agentSyncWorkbenchDelta(caller: Caller, rawInput: unknown)
         exemplar_ref: t.exemplar_ref,
         exemplar_snippet: t.exemplar_snippet,
       });
-      if ('duplicate' in res && res.duplicate) {
+      if (res.duplicate) {
         skipped.push(`调优「${t.rule.slice(0, 24)}」已存在`);
-      } else if ('id' in res && typeof res.id === 'string') {
-        applied.tuning.push({ id: res.id, rule: t.rule, target: t.target, signal: t.signal });
+      } else {
+        const entry = {
+          id: res.id,
+          rule: t.rule,
+          target: res.settledTarget,
+          settledTarget: res.settledTarget,
+          coerced: res.coerced,
+          signal: t.signal,
+        };
+        applied.tuning.push(entry);
       }
     } catch (e) {
       errors.push(`调优(${t.rule.slice(0, 20)})：${e instanceof Error ? e.message : '提交失败'}`);
@@ -1268,8 +1276,53 @@ export async function agentSyncWorkbenchDelta(caller: Caller, rawInput: unknown)
     try {
       if (tk.mode === 'create') {
         if (!tk.input?.trim()) agentFail('新建任务请填写 input 内容');
-        const created = await agentCreateTask(caller, tk.input);
-        applied.tasks.push({ id: created.id, title: created.title, mode: 'create', revision: 0 });
+        const created = await agentCreateTask(caller, {
+          request: tk.input,
+          ...(tk.parent_id ? { parent_id: tk.parent_id } : {}),
+          ...(tk.start_at ? { start_at: tk.start_at } : {}),
+          ...(tk.due_date ? { due_date: tk.due_date } : {}),
+          ...(tk.project ? { project: tk.project } : {}),
+          ...(tk.priority ? { priority: tk.priority } : {}),
+          ...(tk.horizon ? { horizon: tk.horizon } : {}),
+          ...(tk.workflow_status ? { workflow_status: tk.workflow_status } : {}),
+        });
+        applied.tasks.push({
+          id: created.id,
+          title: created.title,
+          mode: 'create',
+          revision: 0,
+          workflow_status: created.workflow_status,
+        });
+      } else if (
+        tk.mode === 'update' ||
+        tk.workflow_status !== undefined ||
+        tk.project !== undefined ||
+        tk.priority !== undefined ||
+        tk.horizon !== undefined ||
+        tk.parent_id !== undefined ||
+        tk.start_at !== undefined ||
+        tk.due_date !== undefined
+      ) {
+        if (!tk.task_id) agentFail('更新任务状态或排期请提供 task_id');
+        const updated = await agentUpdateTaskMeta(caller, {
+          task_id: tk.task_id,
+          ...(tk.workflow_status !== undefined ? { workflow_status: tk.workflow_status } : {}),
+          ...(tk.project !== undefined ? { project: tk.project } : {}),
+          ...(tk.priority !== undefined ? { priority: tk.priority } : {}),
+          ...(tk.horizon !== undefined ? { horizon: tk.horizon } : {}),
+          ...(tk.parent_id !== undefined ? { parent_id: tk.parent_id } : {}),
+          ...(tk.start_at !== undefined ? { start_at: tk.start_at } : {}),
+          ...(tk.due_date !== undefined ? { due_date: tk.due_date } : {}),
+          ...(tk.note ? { note: tk.note } : {}),
+          ...(tk.material_ids?.length ? { material_ids: tk.material_ids } : {}),
+        });
+        applied.tasks.push({
+          id: updated.id,
+          title: updated.title,
+          mode: 'update',
+          revision: updated.revision,
+          workflow_status: updated.workflow_status,
+        });
       } else {
         if (!tk.task_id) agentFail('补充任务上下文请提供 task_id');
         const [{ agentAttachTaskContext }, info] = await Promise.all([
@@ -1291,7 +1344,33 @@ export async function agentSyncWorkbenchDelta(caller: Caller, rawInput: unknown)
   }
 
   await refreshLocalAgentSnapshotSafe(caller.db);
+  triggerLocalCloudSyncSafe(caller);
   const summary = input.summary?.trim() || '已完成工作台增量同步';
   const result = { ok: errors.length === 0, summary, applied, skipped, errors };
   return { ...result, receipt_markdown: formatSyncReceipt(result) };
+}
+
+// 只读探测当前账号的本机/跨设备 Bridge 与连接器就绪状态，供 list_capabilities MCP 工具过滤可用原子能力（绝不返回凭据）。
+export async function agentProbeCapabilityEnv(caller: Caller): Promise<{
+  hasLocalBridge: boolean;
+  connectedConnectors: string[];
+}> {
+  const isLocal = serverCapabilities().isLocal;
+  try {
+    const [{ readKb }, { mergePresenceIntoDevices }, { isDeviceOnline }] = await Promise.all([
+      import('./kb-settings.server'),
+      import('./bridge-store.server'),
+      import('./device-bridge'),
+    ]);
+    const kb = await readKb(caller.db);
+    const devices = mergePresenceIntoDevices(caller.userId, kb.bridge.devices);
+    const onlineDevices = devices.filter((d) => !d.revokedAt && isDeviceOnline(d));
+    const connectedConnectors = onlineDevices.some((d) => d.feishuReady === true) ? ['feishu'] : [];
+    return {
+      hasLocalBridge: isLocal || onlineDevices.length > 0,
+      connectedConnectors,
+    };
+  } catch {
+    return { hasLocalBridge: isLocal, connectedConnectors: [] };
+  }
 }

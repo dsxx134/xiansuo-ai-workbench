@@ -1,5 +1,5 @@
 import { gzipSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildWorkspaceBundleZip,
   mergeWorkspaceImportPreviews,
@@ -146,7 +146,7 @@ function createInMemoryCaller() {
   const nextId = () => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`;
 
   function buildQuery(table: string) {
-    let op: 'select' | 'insert' | 'upsert' = 'select';
+    let op: 'select' | 'insert' | 'upsert' | 'update' = 'select';
     let payload: unknown = null;
     const filters: ((r: Record<string, unknown>) => boolean)[] = [];
 
@@ -171,6 +171,12 @@ function createInMemoryCaller() {
         });
         return inserted;
       }
+      if (op === 'update') {
+        const patch = payload as Record<string, unknown>;
+        const matched = store.filter((r) => filters.every((fn) => fn(r)));
+        for (const r of matched) Object.assign(r, patch);
+        return matched;
+      }
       if (op === 'upsert') {
         const row = payload as Record<string, unknown>;
         if (store.length) Object.assign(store[0]!, row);
@@ -184,6 +190,11 @@ function createInMemoryCaller() {
       select: () => chain,
       insert: (v: unknown) => {
         op = 'insert';
+        payload = v;
+        return chain;
+      },
+      update: (v: unknown) => {
+        op = 'update';
         payload = v;
         return chain;
       },
@@ -215,7 +226,13 @@ function createInMemoryCaller() {
   };
 }
 
+const ORIG_AUTH_MODE = process.env['AUTH_MODE'];
+
 describe('全工作台快照包（.xiansuo.zip）编解码与幂等合并', () => {
+  afterEach(() => {
+    if (ORIG_AUTH_MODE === undefined) delete process.env['AUTH_MODE'];
+    else process.env['AUTH_MODE'] = ORIG_AUTH_MODE;
+  });
   it('6 类核心资产打包为 .xiansuo.zip 后可无损还原，且绝不包含敏感凭据字段', () => {
     const zipBytes = buildWorkspaceBundleZip(SAMPLE_BUNDLE);
     const restored = parseWorkspaceBundleZip(zipBytes);
@@ -486,5 +503,265 @@ describe('全工作台快照包（.xiansuo.zip）编解码与幂等合并', () =
     const offKb = offline.tables['workbench_settings']?.[0]?.['kb'] as { taskMeta?: Record<string, { parentId?: string; fanOutOrigin?: { sourceTaskId: string; sourceStepId: string; sourceItemId: string } }> };
     expect(offKb?.taskMeta?.[String(offL2?.['id'])]?.parentId).toBe(offL1?.['id']);
     expect(offKb?.taskMeta?.[String(offL2?.['id'])]?.fanOutOrigin?.sourceTaskId).toBe(offL1?.['id']);
+  });
+
+  it('分片顺序保证 skills 严格早于 playbooks，并保留 result.step_id / material_id 与 primaryEngine 跨端收敛', async () => {
+    // 1. 构造足够大触发多片的 bundle，验证所有 skills 分片必须早于 playbooks 分片
+    const bigBundle = workspaceBundleSchema.parse({
+      version: 1,
+      exportedAt: '2026-12-09T15:00:00Z',
+      sourceEdition: 'local',
+      folders: [],
+      materials: [],
+      skills: Array.from({ length: 4 }, (_, i) => ({
+        id: `00000000-0000-4000-8000-00000000010${i}`,
+        name: `写作规范 ${i}`,
+        description: '大体积规范',
+        content: '规范正文'.repeat(1500),
+        updated_at: '2026-12-09T14:00:00Z',
+      })),
+      playbooks: Array.from({ length: 4 }, (_, i) => ({
+        id: `pb-${i}`,
+        title: `业务 SOP ${i}`,
+        purpose: '测试跨分片顺序',
+        status: 'fixed' as const,
+        current_version: 1,
+        versions: [
+          {
+            version: 1,
+            steps: [
+              {
+                id: 's1',
+                title: '第一步',
+                detail: '详细说明'.repeat(400),
+                kind: 'work' as const,
+                requiresConfirmation: true,
+                pauseOnQuestion: false,
+                needs: [],
+                ask: '',
+                output: '文档',
+                outputName: '',
+                outputPath: '',
+                skill: { id: `00000000-0000-4000-8000-00000000010${i}`, name: `写作规范 ${i}` },
+              },
+            ],
+            change_note: '初版',
+            created_at: '2026-12-09T14:00:00Z',
+          },
+        ],
+      })),
+      memories: [],
+      tasks: [],
+      results: [
+        {
+          id: 'res-1',
+          task_id: 't-1',
+          task_title: '测试任务',
+          step_id: 's2',
+          material_id: 'mat-1',
+          title: '成稿',
+          kind: '文档',
+          summary: '摘要',
+          content: '正文',
+          created_at: '2026-12-09T14:30:00Z',
+        },
+      ],
+      conflicts: [],
+      primaryEngine: {
+        mode: 'device',
+        deviceHostname: 'imac-pro.local',
+        deviceName: '开发机',
+        agentId: 'agy-app',
+        model: 'gemini-4-neon-xhigh',
+        strictNoFallback: true,
+        updatedAt: '2026-12-09T15:00:00Z',
+      },
+    });
+
+    const chunks = splitWorkspaceBundleIntoChunks(bigBundle, 8_000);
+    expect(chunks.length).toBeGreaterThan(2);
+    const lastSkillChunkIdx = chunks.reduce((acc, c, idx) => (c.skills.length > 0 ? idx : acc), -1);
+    const firstPlaybookChunkIdx = chunks.findIndex((c) => c.playbooks.length > 0);
+    expect(lastSkillChunkIdx).toBeGreaterThanOrEqual(0);
+    expect(firstPlaybookChunkIdx).toBeGreaterThan(lastSkillChunkIdx);
+
+    // 2. 验证 primaryEngine 与 result.step_id / material_id 在 converge 模式下无损收敛且不含任何凭据
+    const { caller, tables } = createInMemoryCaller();
+    tables['workbench_settings'] = [
+      {
+        owner_id: 'u1',
+        kb: {
+          folders: [],
+          conflicts: [],
+          bridge: {
+            devices: [
+              {
+                id: '55555555-5555-4555-8555-555555555555',
+                name: '云端绑定的 iMac',
+                hostname: 'imac-pro.local',
+                sidecarMode: true,
+                agents: [{ id: 'agy-app', label: 'Antigravity App', kind: 'agent', available: true }],
+              },
+            ],
+            primaryEngine: {
+              mode: 'builtin',
+              deviceId: '',
+              agentId: 'agy-app',
+              model: 'gemini-4-neon-xhigh',
+              strictNoFallback: true,
+              updatedAt: '',
+            },
+          },
+        },
+      },
+    ];
+    const singleBundle = workspaceBundleSchema.parse({
+      ...SAMPLE_BUNDLE,
+      results: [
+        {
+          ...SAMPLE_BUNDLE.results[0]!,
+          step_id: 's1',
+          material_id: 'm1',
+        },
+      ],
+      primaryEngine: bigBundle.primaryEngine,
+    });
+    await applyWorkspaceBundleImport(caller, singleBundle, { mode: 'converge' });
+
+    const syncedResult = tables['workbench_results']?.[0];
+    expect(syncedResult?.['step_id']).toBe('s1');
+    const syncedMaterialId = tables['workbench_materials']?.[0]?.['id'];
+    expect(syncedResult?.['material_id']).toBe(syncedMaterialId);
+
+    const syncedKb = tables['workbench_settings']?.[0]?.['kb'] as {
+      bridge?: { primaryEngine?: { mode?: string; deviceId?: string; strictNoFallback?: boolean; model?: string } };
+    };
+    expect(syncedKb.bridge?.primaryEngine?.mode).toBe('device');
+    expect(syncedKb.bridge?.primaryEngine?.deviceId).toBe('55555555-5555-4555-8555-555555555555');
+    expect(syncedKb.bridge?.primaryEngine?.strictNoFallback).toBe(true);
+    expect(syncedKb.bridge?.primaryEngine?.model).toBe('gemini-4-neon-xhigh');
+
+    const exportedBack = await exportWorkspaceBundle(caller);
+    expect(exportedBack.primaryEngine?.mode).toBe('device');
+    expect(exportedBack.results[0]?.step_id).toBe('s1');
+    expect(JSON.stringify(exportedBack)).not.toContain('tokenHash');
+  });
+
+  it('跨端记忆收敛更新完整保留 target 与 step_id，且显式清空的空字符串不会被旧值复活', async () => {
+    process.env['AUTH_MODE'] = 'wechat';
+    const memId = '66666666-6666-4666-8666-666666666666';
+    const incomingBundle = workspaceBundleSchema.parse({
+      version: 1,
+      exportedAt: '2026-12-09T18:00:00Z',
+      sourceEdition: 'local',
+      folders: [],
+      materials: [],
+      playbooks: [],
+      skills: [],
+      memories: [
+        {
+          id: memId,
+          rule: '首段直接给报价范围',
+          said: '',
+          rationale: '',
+          status: 'adopted',
+          enabled: true,
+          target: 'sop',
+          category: '表达语气',
+          playbook_title: '',
+          step_id: 'step-2',
+          step_title: '',
+          target_ref: '',
+          source: 'owner',
+          evidence: null,
+          updated_at: '2026-12-09T18:00:00Z',
+        },
+      ],
+      tasks: [],
+      results: [],
+      conflicts: [],
+    });
+
+    const plan = planWorkspaceBundleImport(
+      incomingBundle,
+      {
+        folders: [],
+        materials: [],
+        playbooks: [],
+        skills: [],
+        memories: [
+          {
+            id: memId,
+            rule: '首段直接给报价范围',
+            said: '旧原话不应复活',
+            rationale: '旧理由不应复活',
+            status: 'pending',
+            enabled: true,
+            target: 'preference',
+            category: '其他',
+            playbook_title: '旧 SOP 名称',
+            step_id: 'step-old',
+            step_title: '旧步骤名称',
+            target_ref: 'old-ref',
+            updated_at: '2026-12-09T10:00:00Z',
+          },
+        ],
+        tasks: [],
+        results: [],
+        conflicts: [],
+      },
+      { mode: 'converge' },
+    );
+
+    expect(plan.memoriesToUpdate).toHaveLength(1);
+    expect(plan.memoriesToUpdate[0]).toMatchObject({
+      id: memId,
+      target: 'sop',
+      step_id: 'step-2',
+      said: '',
+      rationale: '',
+      playbook_title: '',
+      step_title: '',
+      target_ref: '',
+      status: 'adopted',
+    });
+
+    const { caller, tables } = createInMemoryCaller();
+    tables['workbench_memories'] = [
+      {
+        id: memId,
+        owner_id: 'u1',
+        rule: '首段直接给报价范围',
+        said: '旧原话不应复活',
+        rationale: '旧理由不应复活',
+        status: 'pending',
+        confirmed_at: null,
+        enabled: true,
+        target: 'preference',
+        category: '其他',
+        playbook_id: null,
+        playbook_title: '旧 SOP 名称',
+        step_id: 'step-old',
+        step_title: '旧步骤名称',
+        target_ref: 'old-ref',
+        source: 'owner',
+        evidence: null,
+        updated_at: '2026-12-09T10:00:00Z',
+      },
+    ];
+
+    await applyWorkspaceBundleImport(caller, incomingBundle, { mode: 'converge' });
+    const updatedRow = tables['workbench_memories'][0];
+    expect(updatedRow).toMatchObject({
+      id: memId,
+      target: 'sop',
+      step_id: 'step-2',
+      said: '',
+      rationale: '',
+      playbook_title: '',
+      step_title: '',
+      target_ref: '',
+      status: 'adopted',
+    });
   });
 });

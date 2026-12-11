@@ -34,12 +34,16 @@ export const findKnowledgeDuplicates = createServerFn({ method: 'POST' }).middle
 
 // 机主说“这几份都留着”：记下来，以后不再提这一组。
 export const keepKnowledgeDuplicates = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ ids: z.array(z.string().uuid()).min(2).max(20) }).parse(d)).handler(async ({ data, context }) => {
-  const db = context.supabase;
-  const st = await db.from('workbench_settings').select('kb').maybeSingle();
-  const kb = kbShape.parse(st.data?.kb ?? {});
+  const { mutateKb } = await import('./kb-settings.server');
   const pairs = data.ids.flatMap((a, i) => data.ids.slice(i + 1).map((b) => pairKey(a, b)));
-  const dupOk = [...new Set([...kb.dupOk, ...pairs])].slice(-500);
-  const r = await db.from('workbench_settings').upsert({ owner_id: context.userId, kb: json({ ...kb, dupOk }) });
-  if (r.error) throw new Error('没有记下来，请重试');
+  await mutateKb(
+    context.supabase,
+    context.userId,
+    (kb) => ({
+      patch: { dupOk: [...new Set([...kb.dupOk, ...pairs])].slice(-500) },
+      result: undefined,
+    }),
+    { errorMessage: '没有记下来，请重试' },
+  );
   return { ok: true };
 });

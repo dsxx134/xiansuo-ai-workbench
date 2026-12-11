@@ -1,21 +1,26 @@
 // 全 5 视图共用的任务标题悬停完整预览（TaskTitleHover）与右侧任务卡管理抽屉（TaskCardSheet）。
 import { Link } from '@tanstack/react-router';
+import { useServerFn } from '@tanstack/react-start';
 import {
-  ArrowUpRight, Calendar, CalendarRange, CheckCircle2, FileText, Flag, Folder, FolderInput, Plus, Timer, Trash2,
+  AlarmClock, ArrowUpRight, Calendar, CalendarRange, CheckCircle2, FileText, Flag, Folder, FolderInput, Plus, Timer, Trash2,
 } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
+import { Switch } from '@/components/ui/switch';
 import { FilterSelect } from '@/components/workbench/BoardToolbar';
 import { StepBar, WorkflowStatusBadge, WorkflowStatusPicker } from '@/components/workbench/bits';
+import { useBridgeState } from '@/hooks/use-bridge-state';
+import { setTaskAutoActivateFn } from '@/lib/bridge.functions';
 import {
-  HORIZONS, HORIZON_LABEL, HOURS, MAX_TASK_DEPTH, PRIORITIES, PRIORITY_LABEL, UNGROUPED,
-  addDaysIso, addHoursIso, ancestorPath, canReparent, cleanProject, datePartOf, depthOf,
-  formatScheduleLabel, hourPartOf, nextHourIso, parentRollupOf,
+  DEFAULT_ATOMIC_SCHEDULE_HOURS, HORIZONS, HORIZON_LABEL, HOURS, MAX_ATOMIC_SCHEDULE_HOURS, MAX_TASK_DEPTH, PRIORITIES, PRIORITY_LABEL, UNGROUPED,
+  addHoursIso, ancestorPath, assessTaskScheduleGranularity, buildHourlyPresets, canReparent, cleanProject, datePartOf, depthOf,
+  formatScheduleLabel, hourPartOf, parentRollupOf, scheduleDurationHours,
   type Horizon, type LayoutChange, type Priority, type Stage, type TreeTask, type WorkflowStatus,
 } from '@/lib/task-tree';
-import { useWorkbench } from '@/lib/workbench-store';
+import { stateOf, useWorkbench } from '@/lib/workbench-store';
 
 export interface TaskCardNode extends TreeTask {
   title: string;
@@ -153,6 +158,8 @@ export function TaskCardSheet<T extends TaskCardNode>({
   onDelete: (ids: string[]) => void;
 }) {
   const wb = useWorkbench();
+  const { data: bridge } = useBridgeState(false, wb.userId);
+  const setAutoActivate = useServerFn(setTaskAutoActivateFn);
   const [newProject, setNewProject] = useState('');
   const [sd, setSd] = useState('');
   const [sh, setSh] = useState('');
@@ -160,16 +167,30 @@ export function TaskCardSheet<T extends TaskCardNode>({
   const [dh, setDh] = useState('');
   const [childTitle, setChildTitle] = useState('');
   const [addingChild, setAddingChild] = useState(false);
+  const [savingAuto, setSavingAuto] = useState(false);
+  const [optimisticAuto, setOptimisticAuto] = useState<{ enabled: boolean; missedPolicy: 'run_within_30m' | 'skip' } | null>(null);
+
+  const rawTaskRow = task ? wb.tasks?.find((r) => r.id === task.id) : undefined;
+  const serverAutoCfg = task
+    ? (wb.taskMeta?.[task.id]?.autoActivate ?? (rawTaskRow ? stateOf(rawTaskRow)?.autoActivate : null) ?? null)
+    : null;
+  const serverAutoEnabled = Boolean(serverAutoCfg?.enabled);
+  const serverMissedPolicy: 'run_within_30m' | 'skip' = serverAutoCfg?.missedPolicy === 'skip' ? 'skip' : 'run_within_30m';
 
   useEffect(() => {
     if (!task) return;
+    const startHour = hourPartOf(task.startAt) || (task.startAt ? '09' : '');
     setSd(datePartOf(task.startAt));
-    setSh(hourPartOf(task.startAt) || (task.startAt ? '09' : ''));
+    setSh(startHour);
     setDd(datePartOf(task.dueDate));
-    setDh(hourPartOf(task.dueDate) || (task.dueDate ? '18' : ''));
+    setDh(hourPartOf(task.dueDate) || (task.dueDate ? String(Math.min(23, Number(startHour || '09') + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, '0') : ''));
     setNewProject('');
     setChildTitle('');
   }, [task?.id, task?.startAt, task?.dueDate]);
+
+  useEffect(() => {
+    setOptimisticAuto(null);
+  }, [task?.id, serverAutoEnabled, serverMissedPolicy]);
 
   if (!task) {
     return (
@@ -205,33 +226,84 @@ export function TaskCardSheet<T extends TaskCardNode>({
     }
   }
 
-  const tomorrow = addDaysIso(today, 1);
+  const hasActiveChildren = children.some((c) => c.stage !== 'done' && c.workflowStatus !== 'done' && c.workflowStatus !== 'canceled');
+  const hourlyPresets = buildHourlyPresets(today);
   const onStartChange = (nextDate: string, nextHour: string) => {
     setSd(nextDate);
     setSh(nextHour);
     if (!nextDate) return;
     const s = `${nextDate}T${nextHour || '09'}:00`;
-    const curD = dd ? `${dd}T${dh || '18'}:00` : '';
-    if (!curD || curD <= s) {
-      const bumped = addHoursIso(s, 1);
+    const curD = dd && dh ? `${dd}T${dh}:00` : '';
+    const curDur = curD ? scheduleDurationHours(s, curD) : null;
+    if (!curD || curD <= s || (curDur !== null && curDur > MAX_ATOMIC_SCHEDULE_HOURS && !hasActiveChildren)) {
+      const bumped = addHoursIso(s, DEFAULT_ATOMIC_SCHEDULE_HOURS);
       setDd(datePartOf(bumped));
       setDh(hourPartOf(bumped));
     }
   };
+  const applyDuration = (hours: number) => {
+    const baseDate = sd || today;
+    const baseHour = sh || '09';
+    const s = `${baseDate}T${baseHour}:00`;
+    const bumped = addHoursIso(s, hours);
+    setSd(baseDate);
+    setSh(baseHour);
+    setDd(datePartOf(bumped));
+    setDh(hourPartOf(bumped));
+  };
   const saveSchedule = () => {
     const startAt = sd ? `${sd}T${sh || '09'}:00` : null;
-    let dueDate = dd ? `${dd}T${dh || '18'}:00` : null;
+    const fallbackDueHour = String(Math.min(23, Number(sh || '09') + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, '0');
+    let dueDate = dd ? `${dd}T${dh || fallbackDueHour}:00` : null;
     if (startAt && (!dueDate || dueDate <= startAt)) {
-      dueDate = addHoursIso(startAt, 1);
+      dueDate = addHoursIso(startAt, DEFAULT_ATOMIC_SCHEDULE_HOURS);
     }
     onMove({ id: task.id, startAt, dueDate });
   };
+  const draftStart = sd && sh ? `${sd}T${sh}:00` : null;
+  const draftDue = dd && dh ? `${dd}T${dh}:00` : null;
+  const draftGran = assessTaskScheduleGranularity(
+    { startAt: draftStart, dueDate: draftDue, workflowStatus: task.workflowStatus ?? null, status: 'running', isSample: task.sample },
+    { hasChildren: hasActiveChildren },
+  );
   const submitChild = async () => {
     if (!childTitle.trim() || addingChild || locked) return;
     setAddingChild(true);
     const ok = await onAddChild(task, childTitle);
     setAddingChild(false);
     if (ok) setChildTitle('');
+  };
+
+  const showAutoActivate = !(bridge && bridge.supported === false);
+  const autoEnabled = optimisticAuto ? optimisticAuto.enabled : serverAutoEnabled;
+  const missedPolicy = optimisticAuto ? optimisticAuto.missedPolicy : serverMissedPolicy;
+  const hasExactStartHour = Boolean(task.startAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(task.startAt));
+  const autoToggleDisabled = locked || task.sample || !hasExactStartHour || savingAuto;
+
+  const handleAutoActivateChange = async (nextEnabled: boolean, nextPolicy: 'run_within_30m' | 'skip') => {
+    if (locked || task.sample || savingAuto) return;
+    if (nextEnabled && !hasExactStartHour) return;
+    setSavingAuto(true);
+    try {
+      await setAutoActivate({
+        data: {
+          taskId: task.id,
+          enabled: nextEnabled,
+          missedPolicy: nextPolicy,
+        },
+      });
+      setOptimisticAuto({ enabled: nextEnabled, missedPolicy: nextPolicy });
+      await wb.refresh?.();
+      toast.success(
+        nextEnabled
+          ? `已开启到点自动激活（${nextPolicy === 'skip' ? '过点即跳过' : '30 分钟内可补跑'}）`
+          : '已关闭到点自动激活',
+      );
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '保存自动激活设置失败');
+    } finally {
+      setSavingAuto(false);
+    }
   };
 
   return (
@@ -393,16 +465,17 @@ export function TaskCardSheet<T extends TaskCardNode>({
           {/* 计划起止时间（精确到小时） */}
           <section className="space-y-2.5 rounded-2xl border border-border bg-card p-3.5">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-foreground">起止时间（精确到小时）</h3>
+              <h3 className="text-xs font-semibold text-foreground">起止时间（精确到小时 · 建议 1–2h，单卡 ≤ {MAX_ATOMIC_SCHEDULE_HOURS}h）</h3>
               <span className="text-[11px] text-muted-foreground">
                 {formatScheduleLabel(task.startAt, task.dueDate, today, undefined, task.stage) || '未排期'}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
-              <button type="button" disabled={locked} onClick={() => onMove({ id: task.id, startAt: nextHourIso(new Date(), 0), dueDate: nextHourIso(new Date(), 1) })} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">现在起 1 小时</button>
-              <button type="button" disabled={locked} onClick={() => onMove({ id: task.id, startAt: `${today}T20:00`, dueDate: `${today}T22:00` })} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">今晚 20–22 点</button>
-              <button type="button" disabled={locked} onClick={() => onMove({ id: task.id, startAt: `${tomorrow}T09:00`, dueDate: `${tomorrow}T12:00` })} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">明天上午 9–12</button>
-              <button type="button" disabled={locked} onClick={() => onMove({ id: task.id, startAt: `${tomorrow}T14:00`, dueDate: `${tomorrow}T18:00` })} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">明天下午 14–18</button>
+              {hourlyPresets.map((p) => (
+                <button key={p.id} type="button" disabled={locked} onClick={() => onMove({ id: task.id, startAt: p.startAt, dueDate: p.dueDate })} className="rounded-lg border border-border px-2 py-1 text-left hover:bg-muted">
+                  {p.label}
+                </button>
+              ))}
             </div>
             <div className="space-y-2 pt-1">
               <div className="flex items-center gap-1.5">
@@ -415,12 +488,28 @@ export function TaskCardSheet<T extends TaskCardNode>({
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="w-8 shrink-0 text-muted-foreground">截止</span>
-                <input type="date" aria-label="任务卡截止日期" value={dd} onChange={(e) => { setDd(e.target.value); if (e.target.value && !dh) setDh('18'); }} className="h-8 min-w-0 flex-1 rounded-xl border border-input bg-background px-2 text-xs" />
+                <input type="date" aria-label="任务卡截止日期" value={dd} onChange={(e) => { setDd(e.target.value); if (e.target.value && !dh) setDh(String(Math.min(23, Number(sh || '09') + DEFAULT_ATOMIC_SCHEDULE_HOURS)).padStart(2, '0')); }} className="h-8 min-w-0 flex-1 rounded-xl border border-input bg-background px-2 text-xs" />
                 <select aria-label="任务卡截止小时" value={dh} onChange={(e) => { if (!dd) setDd(sd || today); setDh(e.target.value); }} className="h-8 w-[4.5rem] rounded-xl border border-input bg-background px-1.5 text-xs sm:w-20">
                   <option value="">小时</option>
                   {HOURS.map((h) => <option key={h} value={h}>{h}:00</option>)}
                 </select>
               </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-8 shrink-0 text-muted-foreground">时长</span>
+                {[1, 2, 3].map((h) => (
+                  <button key={h} type="button" disabled={locked} onClick={() => applyDuration(h)} className="rounded-md border border-border px-2 py-0.5 text-[11px] hover:border-primary hover:bg-muted">
+                    +{h} 小时
+                  </button>
+                ))}
+              </div>
+              {!draftGran.ok && (
+                <p className="rounded-lg bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
+                  ⚠️ {draftGran.reasonText}
+                </p>
+              )}
+              {hasActiveChildren && (
+                <p className="text-[11px] text-muted-foreground">L1 母任务允许跨时段汇总下级子任务；建议把具体小时落到各 L2 子任务上。</p>
+              )}
             </div>
             <div className="flex items-center justify-between pt-1">
               {(task.startAt || task.dueDate) ? (
@@ -428,6 +517,65 @@ export function TaskCardSheet<T extends TaskCardNode>({
               ) : <span />}
               <Button type="button" size="sm" className="h-7 px-3 text-xs" disabled={locked} onClick={saveSchedule}>保存时间</Button>
             </div>
+
+            {showAutoActivate && (
+              <div
+                data-testid="task-auto-activate-section"
+                className="space-y-2 border-t border-border/70 pt-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="task-auto-activate-toggle"
+                    className="flex min-w-0 items-center gap-1.5 font-medium text-foreground"
+                  >
+                    <AlarmClock className="size-3.5 shrink-0 text-primary" />
+                    <span>到点自动激活</span>
+                  </label>
+                  <Switch
+                    id="task-auto-activate-toggle"
+                    data-testid="task-auto-activate-toggle"
+                    aria-label="到点自动激活"
+                    checked={autoEnabled}
+                    disabled={autoToggleDisabled}
+                    onCheckedChange={(checked) => void handleAutoActivateChange(checked, missedPolicy)}
+                  />
+                </div>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  仅自动跑只读采集/起草，遇到对外发布、发客户或需你确认会自动停下并通知。
+                </p>
+                {task.sample ? (
+                  <p className="text-[11px] text-muted-foreground">示例任务不支持开启到点自动激活。</p>
+                ) : !hasExactStartHour ? (
+                  <p className="text-[11px] text-muted-foreground">先设好具体开始小时（如 21:15）后可开启。</p>
+                ) : null}
+                {autoEnabled && hasExactStartHour && !task.sample && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[11px] text-muted-foreground">过点策略</span>
+                    <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
+                      {([
+                        ['run_within_30m', '30 分钟内可补跑'],
+                        ['skip', '过点即跳过'],
+                      ] as const).map(([policy, label]) => (
+                        <button
+                          key={policy}
+                          type="button"
+                          disabled={locked || savingAuto}
+                          aria-pressed={missedPolicy === policy}
+                          onClick={() => void handleAutoActivateChange(true, policy)}
+                          className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                            missedPolicy === policy
+                              ? 'bg-card font-medium text-primary shadow-2xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* 母子级联关系（最多 6 层） */}

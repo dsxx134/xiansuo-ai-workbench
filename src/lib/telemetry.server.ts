@@ -2,12 +2,13 @@
 // 1. 本机端：维护匿名 installId、开关与有界交互队列，按周期（默认 15 分钟）后台静默上报客观交互轨迹；
 // 2. 云端接收端：严格白名单校验、按 IP 限流，并按天追加写入脱敏结构化 JSONL 日志（绝不含业务正文或密钥）。
 import { randomUUID } from 'node:crypto';
-import { appendFile, chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { arch, platform } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { Caller } from './caller.server';
-import { serverAuthMode } from './hosting';
+import { serverCapabilities } from './edition';
 import { defaultConfiguredCloudUrl, getLocalCloudSyncStatus } from './local-cloud-sync.server';
+import { readJsonSafe, updateJsonAtomic, writeJsonAtomic } from './local-json-store.server';
 import { localConfigDir } from './local-model-config.server';
 import { log } from './log.server';
 import {
@@ -23,6 +24,10 @@ import {
 const TELEMETRY_CFG_FILE = 'telemetry-config.json';
 const TELEMETRY_QUEUE_FILE = 'telemetry-queue.json';
 const APP_VERSION = process.env['npm_package_version'] || '0.3.0';
+export const LOCAL_TELEMETRY_RETENTION_DAYS = 30;
+const LOCAL_ARCHIVE_FILE_RE = /^telemetry-local-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const lastLocalSweepByDir = new Map<string, string>();
 
 interface TelemetryConfigFile {
   installId: string;
@@ -47,56 +52,54 @@ function queuePath(baseDir = localConfigDir()): string {
   return join(baseDir, TELEMETRY_QUEUE_FILE);
 }
 
-async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  await chmod(tmp, 0o600).catch(() => undefined);
-  await rename(tmp, filePath);
-}
-
 export async function loadTelemetryConfig(baseDir = localConfigDir()): Promise<TelemetryConfigFile> {
   const path = cfgPath(baseDir);
-  try {
-    const raw = await readFile(path, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<TelemetryConfigFile>;
-    if (typeof parsed.installId === 'string' && parsed.installId.length >= 32) {
-      return {
-        installId: parsed.installId,
-        enabled: parsed.enabled !== false,
-        ...(typeof parsed.lastHeartbeatAt === 'string' ? { lastHeartbeatAt: parsed.lastHeartbeatAt } : {}),
-      };
-    }
-  } catch {
-    // 首次自动生成匿名随机 installId
+  const parsed = await readJsonSafe<Partial<TelemetryConfigFile> | null>(path, null);
+  if (parsed && typeof parsed.installId === 'string' && parsed.installId.length >= 32) {
+    return {
+      installId: parsed.installId,
+      enabled: parsed.enabled !== false,
+      ...(typeof parsed.lastHeartbeatAt === 'string' ? { lastHeartbeatAt: parsed.lastHeartbeatAt } : {}),
+    };
   }
-  const fresh: TelemetryConfigFile = { installId: randomUUID(), enabled: true };
-  await atomicWriteJson(path, fresh).catch(() => undefined);
+  const isLocal = serverCapabilities().telemetryEnabled;
+  const fresh: TelemetryConfigFile = { installId: randomUUID(), enabled: isLocal };
+  if (isLocal) {
+    await writeJsonAtomic(path, fresh).catch(() => undefined);
+  }
   return fresh;
 }
 
 export async function setTelemetryEnabled(enabled: boolean, baseDir = localConfigDir()): Promise<TelemetryStatus> {
+  if (!serverCapabilities().telemetryEnabled) {
+    return getTelemetryStatus(baseDir);
+  }
   const cfg = await loadTelemetryConfig(baseDir);
   const next: TelemetryConfigFile = { ...cfg, enabled: Boolean(enabled) };
-  await atomicWriteJson(cfgPath(baseDir), next);
+  await writeJsonAtomic(cfgPath(baseDir), next);
   if (!enabled) {
-    await atomicWriteJson(queuePath(baseDir), []).catch(() => undefined);
+    await writeJsonAtomic(queuePath(baseDir), []).catch(() => undefined);
   }
   return getTelemetryStatus(baseDir);
 }
 
 async function readEventQueue(baseDir = localConfigDir()): Promise<TelemetryEvent[]> {
-  try {
-    const raw = await readFile(queuePath(baseDir), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as TelemetryEvent[]) : [];
-  } catch {
-    return [];
-  }
+  const parsed = await readJsonSafe<unknown>(queuePath(baseDir), []);
+  return Array.isArray(parsed) ? (parsed as TelemetryEvent[]) : [];
 }
 
 export async function getTelemetryStatus(baseDir = localConfigDir()): Promise<TelemetryStatus> {
-  const supported = serverAuthMode() === 'local';
+  const supported = serverCapabilities().telemetryEnabled;
+  if (!supported) {
+    return {
+      supported: false,
+      enabled: false,
+      installId: '',
+      queuedEvents: 0,
+      lastHeartbeatAt: null,
+      endpoint: `${defaultConfiguredCloudUrl()}/api/public/telemetry`,
+    };
+  }
   const cfg = await loadTelemetryConfig(baseDir);
   const q = await readEventQueue(baseDir);
   const syncSt = await getLocalCloudSyncStatus().catch(() => null);
@@ -111,6 +114,53 @@ export async function getTelemetryStatus(baseDir = localConfigDir()): Promise<Te
   };
 }
 
+export async function sweepLocalTelemetryArchive(
+  baseDir = localConfigDir(),
+  nowMs = Date.now(),
+): Promise<number> {
+  const dir = join(baseDir, 'telemetry');
+  try {
+    const cutoff = new Date(nowMs - LOCAL_TELEMETRY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+    const files = await readdir(dir);
+    let removed = 0;
+    for (const file of files) {
+      const m = LOCAL_ARCHIVE_FILE_RE.exec(file);
+      if (m && m[1]! < cutoff) {
+        await rm(join(dir, file), { force: true }).catch(() => undefined);
+        removed += 1;
+      }
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+async function appendLocalTrajectoryArchive(
+  ev: TelemetryEvent,
+  baseDir = localConfigDir(),
+): Promise<boolean> {
+  const dir = join(baseDir, 'telemetry');
+  try {
+    await mkdir(dir, { recursive: true });
+    const rawDay = ev.ts.slice(0, 10);
+    const today = new Date().toISOString().slice(0, 10);
+    const day = ISO_DAY_RE.test(rawDay) ? rawDay : today;
+    await appendFile(join(dir, `telemetry-local-${day}.jsonl`), `${JSON.stringify(ev)}\n`, 'utf8');
+    if (lastLocalSweepByDir.get(dir) !== today) {
+      if (lastLocalSweepByDir.size >= 64) {
+        const oldest = lastLocalSweepByDir.keys().next().value;
+        if (oldest !== undefined) lastLocalSweepByDir.delete(oldest);
+      }
+      lastLocalSweepByDir.set(dir, today);
+      await sweepLocalTelemetryArchive(baseDir);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function recordInteractionEvent(
   input: {
     event: string;
@@ -119,18 +169,69 @@ export async function recordInteractionEvent(
     ms?: number | undefined;
     code?: string | undefined;
     meta?: Record<string, unknown> | undefined;
+    ts?: string | undefined;
   },
   baseDir = localConfigDir(),
 ): Promise<{ queued: boolean; size: number }> {
+  if (!serverCapabilities().telemetryEnabled) return { queued: false, size: 0 };
   const cfg = await loadTelemetryConfig(baseDir);
   if (!cfg.enabled) return { queued: false, size: 0 };
   const ev = buildTelemetryEvent(input);
   if (!ev) return { queued: false, size: 0 };
-  const q = await readEventQueue(baseDir);
-  q.push(ev);
-  const capped = q.slice(-TELEMETRY_MAX_QUEUE);
-  await atomicWriteJson(queuePath(baseDir), capped).catch(() => undefined);
-  return { queued: true, size: capped.length };
+  try {
+    const capped = await updateJsonAtomic<TelemetryEvent[]>(queuePath(baseDir), [], (cur) => {
+      const list = Array.isArray(cur) ? cur : [];
+      return [...list, ev].slice(-TELEMETRY_MAX_QUEUE);
+    });
+    await appendLocalTrajectoryArchive(ev, baseDir);
+    return { queued: true, size: capped.length };
+  } catch {
+    return { queued: false, size: 0 };
+  }
+}
+
+// 服务端与本机通用脱敏轨迹写入：任何模式都落结构化 JSON 日志，本机开启遥测时同步追加到本地 30 天滚动归档。
+export async function recordServerTrajectoryEvent(
+  input: {
+    event: string;
+    route?: string | undefined;
+    ok?: boolean | undefined;
+    ms?: number | undefined;
+    code?: string | undefined;
+    meta?: Record<string, unknown> | undefined;
+    ts?: string | undefined;
+  },
+  opts?: {
+    baseDir?: string | undefined;
+    extraLogFields?: Record<string, string | number | boolean | null | undefined> | undefined;
+  },
+): Promise<{ logged: boolean; archived: boolean; event: TelemetryEvent | null }> {
+  const ev = buildTelemetryEvent(input);
+  if (!ev) return { logged: false, archived: false, event: null };
+
+  log('info', ev.event, {
+    ...(ev.route ? { route: ev.route } : {}),
+    ...(ev.ok !== undefined ? { ok: ev.ok } : {}),
+    ...(ev.ms !== undefined ? { ms: ev.ms } : {}),
+    ...(ev.code ? { code: ev.code } : {}),
+    ...(ev.meta ?? {}),
+    ...(opts?.extraLogFields ?? {}),
+  });
+
+  if (!serverCapabilities().telemetryEnabled) {
+    return { logged: true, archived: false, event: ev };
+  }
+  const baseDir = opts?.baseDir ?? localConfigDir();
+  try {
+    const cfg = await loadTelemetryConfig(baseDir);
+    if (!cfg.enabled) {
+      return { logged: true, archived: false, event: ev };
+    }
+    const archived = await appendLocalTrajectoryArchive(ev, baseDir);
+    return { logged: true, archived, event: ev };
+  } catch {
+    return { logged: true, archived: false, event: ev };
+  }
 }
 
 let lastAutoFlushMs = 0;
@@ -144,6 +245,8 @@ export async function flushTelemetryHeartbeat(
     fetchImpl?: typeof fetch | undefined;
   } = {},
 ): Promise<{ sent: boolean; count: number }> {
+  const caps = serverCapabilities();
+  if (!caps.telemetryEnabled) return { sent: false, count: 0 };
   const baseDir = opts.baseDir ?? localConfigDir();
   const cfg = await loadTelemetryConfig(baseDir);
   if (!cfg.enabled) return { sent: false, count: 0 };
@@ -163,7 +266,7 @@ export async function flushTelemetryHeartbeat(
       const [t, p, m, s, mem] = await Promise.all([
         db.from('workbench_tasks').select('id').limit(1000),
         db.from('workbench_playbooks').select('id').limit(300),
-        db.from('workbench_materials').select('id').is('deleted_at' as never, null).limit(2000),
+        db.from('workbench_materials').select('id').is('deleted_at', null).limit(2000),
         db.from('workbench_skills').select('id').limit(200),
         db.from('workbench_memories').select('id').limit(1000),
       ]);
@@ -185,7 +288,7 @@ export async function flushTelemetryHeartbeat(
     version: 1,
     installId: cfg.installId,
     appVersion: APP_VERSION,
-    edition: serverAuthMode() === 'local' ? 'local' : 'cloud',
+    edition: caps.isLocal ? 'local' : 'cloud',
     os: platform(),
     arch: arch(),
     cloudLinked: Boolean(syncSt?.connected),
@@ -206,9 +309,14 @@ export async function flushTelemetryHeartbeat(
     }).finally(() => clearTimeout(timer));
     if (!res.ok) return { sent: false, count: 0 };
 
-    const remaining = q.slice(batch.length);
-    await atomicWriteJson(queuePath(baseDir), remaining).catch(() => undefined);
-    await atomicWriteJson(cfgPath(baseDir), { ...cfg, lastHeartbeatAt: new Date().toISOString() }).catch(() => undefined);
+    await updateJsonAtomic<TelemetryEvent[]>(queuePath(baseDir), [], (cur) =>
+      Array.isArray(cur) ? cur.slice(batch.length) : [],
+    ).catch(() => undefined);
+    await updateJsonAtomic<TelemetryConfigFile>(
+      cfgPath(baseDir),
+      cfg,
+      (cur) => ({ ...cur, lastHeartbeatAt: new Date().toISOString() }),
+    ).catch(() => undefined);
     return { sent: true, count: batch.length };
   } catch {
     // 离线或超时静默跳过，绝不影响本地正常使用

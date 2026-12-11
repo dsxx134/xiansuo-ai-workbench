@@ -14,6 +14,7 @@ export const memoryEvidenceSchema = z.object({
   sourceType: z.enum(['result_edit', 'decision_note', 'ledger_file', 'pasted_pair', 'positive_exemplar']).default('result_edit'),
   signal: z.enum(['positive', 'negative']).optional(),
   exemplarRef: z.string().max(160).optional(),
+  remarkId: z.string().max(80).optional(),
   title: z.string().max(160).default(''),
   before: z.string().max(800).default(''),
   after: z.string().max(800).default(''),
@@ -96,18 +97,33 @@ export interface EvidenceSourceMaterial {
   updated_at: string;
 }
 
+export interface EvidenceSourceRemark {
+  id: string;
+  task_id: string;
+  step_id: string;
+  step_title: string;
+  kind: string;
+  said: string;
+  asked: string;
+  status: string;
+  created_at: string;
+}
+
 export interface CollectedEvidence {
   evidence: MemoryEvidenceItem[];
   ledgerIds: string[];
+  remarkIds: string[];
   stats: { taskCount: number; editCount: number; noteCount: number; ledgerCount: number };
 }
 
 const LEDGER_HINT = /(台账|改稿|复盘|偏好|差异|复审|迭代)/;
 const dayOf = (iso: string) => (iso || '').slice(0, 10);
+const squashNote = (s: string) => s.replace(/\s+/g, '').trim();
 
 export function collectPreferenceEvidence(input: {
   tasks: EvidenceSourceTask[];
   materials: EvidenceSourceMaterial[];
+  remarks?: readonly EvidenceSourceRemark[];
   playbookId: string | null;
   sopOutputPaths?: string[];
   windowDays: number;
@@ -127,10 +143,13 @@ export function collectPreferenceEvidence(input: {
     if (input.playbookId && t.state.playbookId !== input.playbookId) return false;
     return true;
   });
+  const matchedTaskById = new Map(matchedTasks.map((t) => [t.id, t]));
+  const allTaskById = new Map(input.tasks.map((t) => [t.id, t]));
 
   const evidence: MemoryEvidenceItem[] = [];
   let editCount = 0;
   let noteCount = 0;
+  const globalSeenNotes = new Set<string>();
 
   for (const t of matchedTasks) {
     const date = dayOf(t.updated_at);
@@ -157,6 +176,7 @@ export function collectPreferenceEvidence(input: {
     if (ans.length >= 4 && !seenNotes.has(ans)) {
       const clean = ans;
       seenNotes.add(clean);
+      globalSeenNotes.add(`${t.id}::${squashNote(clean)}`);
       noteCount += 1;
       evidence.push({
         date,
@@ -171,6 +191,7 @@ export function collectPreferenceEvidence(input: {
       const clean = sup.trim();
       if (clean.length < 4 || seenNotes.has(clean)) continue;
       seenNotes.add(clean);
+      globalSeenNotes.add(`${t.id}::${squashNote(clean)}`);
       noteCount += 1;
       evidence.push({
         date,
@@ -181,6 +202,40 @@ export function collectPreferenceEvidence(input: {
         snippet: clean.slice(0, 800),
       });
     }
+  }
+
+  // 合并来自 workbench_remarks 的有效未消化机主原话（status = 'raw'），与任务补充意见去重后纳入证据池
+  const remarkIds: string[] = [];
+  for (const r of input.remarks ?? []) {
+    if (r.status !== 'raw') continue;
+    if (!inWindow(r.created_at)) continue;
+    const ownerTask = allTaskById.get(r.task_id);
+    if (ownerTask?.state.sample) continue;
+    if (input.playbookId) {
+      if (!matchedTaskById.has(r.task_id)) continue;
+    }
+    const said = r.said.trim();
+    if (said.length < 4) continue;
+    const key = `${r.task_id}::${squashNote(said)}`;
+    if (globalSeenNotes.has(key)) {
+      remarkIds.push(r.id);
+      continue;
+    }
+    globalSeenNotes.add(key);
+    remarkIds.push(r.id);
+    noteCount += 1;
+    const taskTitle = ownerTask?.title ?? '任务';
+    const stepLabel = r.step_title?.trim() ? ` · ${r.step_title.trim()}` : '';
+    const snippet = (r.asked?.trim() ? `问：${r.asked.trim()}\n答：${said}` : said).slice(0, 800);
+    evidence.push({
+      date: dayOf(r.created_at),
+      sourceType: 'decision_note',
+      remarkId: r.id,
+      title: `${taskTitle}${stepLabel} · 机主原话`.slice(0, 160),
+      before: '',
+      after: '',
+      snippet,
+    });
   }
 
   const outputPaths = (input.sopOutputPaths ?? []).map((p) => p.trim()).filter(Boolean);
@@ -214,6 +269,7 @@ export function collectPreferenceEvidence(input: {
   return {
     evidence: evidence.slice(0, 40),
     ledgerIds,
+    remarkIds,
     stats: {
       taskCount: matchedTasks.length,
       editCount,
@@ -263,15 +319,22 @@ export function buildPositiveEvidence(input: {
   ];
 }
 
-// 只有老板确认并启用的偏好才会进入 AI 执行上下文；待确认建议和已忽略项绝不生效。
+// 只有老板确认并启用的「记忆偏好（target = preference）」才会进入 AI 执行上下文；
+// 已写进 SOP / Skill / 知识库的条目（target !== 'preference'）、待确认建议和已忽略项绝不重复塞进提示词配额。
 // 正向保留规则与避坑纠偏规则成对注入，并最多附带 3 条有样张片段的标杆参考，控制上下文不膨胀。
 export function activeMemoriesForRun(
-  memories: (Pick<MemoryRecord, 'playbook_id' | 'category' | 'rule' | 'status' | 'enabled'> & { evidence?: unknown })[],
+  memories: (Pick<MemoryRecord, 'playbook_id' | 'category' | 'rule' | 'status' | 'enabled'> & { target?: string | null; evidence?: unknown })[],
   playbookId: string | null,
 ): { 类别: string; 信号: '正向保留' | '避坑纠偏'; 偏好要求: string; 适用范围: string; 标杆样张?: string }[] {
   let exemplarBudget = 3;
   return memories
-    .filter((m) => m.enabled && (m.status === 'confirmed' || m.status === 'adopted') && (m.playbook_id === null || (playbookId !== null && m.playbook_id === playbookId)))
+    .filter((m) => {
+      if (!m.enabled) return false;
+      const target = m.target ?? 'preference';
+      if (target !== 'preference') return false;
+      if (m.status !== 'confirmed' && m.status !== 'adopted') return false;
+      return m.playbook_id === null || (playbookId !== null && m.playbook_id === playbookId);
+    })
     .slice(0, 20)
     .map((m) => {
       const sig = memorySignal(m.evidence);

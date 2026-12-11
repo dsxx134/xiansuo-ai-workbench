@@ -80,6 +80,93 @@ export const TMEET: CliConnector = {
   ],
 };
 
+export type ConnectorId = 'feishu' | 'tmeet' | 'dedao' | 'whisper';
+export type ConnectorAuthKind = 'cli_oauth' | 'openapi_oauth' | 'local_binary';
+
+export interface ConnectorDescriptor {
+  id: ConnectorId;
+  title: string;
+  authKind: ConnectorAuthKind;
+  supportsIncremental: boolean;
+  supportsMinutes: boolean;
+  syncHandler: 'feishu' | 'tmeet' | 'getnote' | 'whisper';
+  sourcePrefixes: readonly string[];
+  cli?: CliConnector | undefined;
+}
+
+const WHISPER_FILE: ParamRule = { pattern: /^[^-@\u0000-\u001f/\\][^/\u0000-\u001f\\]{0,119}$/, max: 120 };
+const WHISPER_MODEL: ParamRule = { pattern: /^(tiny|base|small)$/, max: 10 };
+
+export const WHISPER: CliConnector = {
+  id: 'whisper',
+  title: '语音转写',
+  exe: 'whisper',
+  fixedEnv: { NO_COLOR: '1' },
+  actions: [
+    {
+      id: 'transcribe',
+      title: '本机离线语音转写',
+      risk: 'read',
+      args: ['{file}', '--model', '{model}', '--language', 'Chinese', '--output_format', 'txt', '--output_dir', '.'],
+      params: { file: WHISPER_FILE, model: WHISPER_MODEL },
+      timeoutMs: 120_000,
+    },
+  ],
+};
+
+export const CONNECTOR_REGISTRY: readonly ConnectorDescriptor[] = [
+  {
+    id: 'feishu',
+    title: FEISHU.title,
+    authKind: 'cli_oauth',
+    supportsIncremental: true,
+    supportsMinutes: true,
+    syncHandler: 'feishu',
+    sourcePrefixes: ['feishu:'],
+    cli: FEISHU,
+  },
+  {
+    id: 'tmeet',
+    title: TMEET.title,
+    authKind: 'cli_oauth',
+    supportsIncremental: true,
+    supportsMinutes: true,
+    syncHandler: 'tmeet',
+    sourcePrefixes: ['tmeet:'],
+    cli: TMEET,
+  },
+  {
+    id: 'dedao',
+    title: DEDAO.title,
+    authKind: 'openapi_oauth',
+    supportsIncremental: true,
+    supportsMinutes: false,
+    syncHandler: 'getnote',
+    sourcePrefixes: ['getnote:'],
+  },
+  {
+    id: 'whisper',
+    title: WHISPER.title,
+    authKind: 'local_binary',
+    supportsIncremental: false,
+    supportsMinutes: false,
+    syncHandler: 'whisper',
+    sourcePrefixes: ['whisper:'],
+    cli: WHISPER,
+  },
+] as const;
+
+export function getConnectorDescriptor(id: ConnectorId): ConnectorDescriptor {
+  const hit = CONNECTOR_REGISTRY.find((c) => c.id === id);
+  if (!hit) throw new Error(`未知连接器：${id}`);
+  return hit;
+}
+
+export function connectorBySource(source: string): ConnectorDescriptor | null {
+  const lower = source.toLowerCase();
+  return CONNECTOR_REGISTRY.find((c) => c.sourcePrefixes.some((p) => lower.startsWith(p))) ?? null;
+}
+
 export const actionOf = (c: CliConnector, id: string): CliAction => {
   const a = c.actions.find((x) => x.id === id);
   if (!a) throw new Error(`连接器「${c.title}」没有开放动作 ${id}`);
@@ -126,6 +213,18 @@ export function failTextFor(connectorTitle: string, kind: FailKind): string {
   return map[kind];
 }
 export interface Failure { kind: FailKind; scopes: string[] }
+
+export class ConnectorError extends Error {
+  constructor(
+    public readonly connectorId: ConnectorId,
+    public readonly kind: FailKind,
+    message: string,
+    public readonly scopes: string[] = [],
+  ) {
+    super(message);
+    this.name = 'ConnectorError';
+  }
+}
 export function classifyFailure(input: { code?: string | undefined; timedOut?: boolean; truncated?: boolean; text: string }): Failure {
   const none: string[] = [];
   if (input.code === 'ENOENT' || input.code === 'EACCES') return { kind: 'missing', scopes: none };
@@ -215,7 +314,8 @@ export type ExternalSourceKind =
   | { kind: 'feishu_minute'; token: string }
   | { kind: 'tmeet_record'; recordFileId: string }
   | { kind: 'tmeet_minute'; minuteId: string }
-  | { kind: 'getnote'; noteId: string };
+  | { kind: 'getnote'; noteId: string }
+  | { kind: 'whisper'; hash: string };
 
 export function parseExternalSource(source: string): ExternalSourceKind | null {
   const f = parseSource(source);
@@ -229,6 +329,8 @@ export function parseExternalSource(source: string): ExternalSourceKind | null {
   if (tm?.[1]) return { kind: 'tmeet_minute', minuteId: tm[1] };
   const gn = /^getnote:note:([A-Za-z0-9_-]{1,100})$/.exec(source);
   if (gn?.[1]) return { kind: 'getnote', noteId: gn[1] };
+  const wh = /^whisper:audio:([A-Za-z0-9_-]{6,100})$/.exec(source);
+  if (wh?.[1]) return { kind: 'whisper', hash: wh[1] };
   return null;
 }
 
