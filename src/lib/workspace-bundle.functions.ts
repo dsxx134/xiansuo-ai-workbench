@@ -3,10 +3,10 @@ import { createServerFn } from '@tanstack/react-start';
 import { getRequest } from '@tanstack/react-start/server';
 import { z } from 'zod';
 import { requireUser } from './require-user';
+import { parseManualCloudSyncCallback } from './oauth-callback';
 import {
   WORKSPACE_BUNDLE_MAX_BYTES,
   buildWorkspaceBundleZip,
-  parseManualCloudSyncCallback,
   parseWorkspaceBundleZip,
 } from './workspace-bundle';
 
@@ -208,6 +208,9 @@ export const recordTelemetryEventFn = createServerFn({ method: 'POST' })
   .inputValidator((d) => recordEventSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { serverAuthMode } = await import('./hosting');
+    if (serverAuthMode() !== 'local') {
+      return { queued: false, size: 0 };
+    }
     const { flushTelemetryHeartbeat, recordInteractionEvent } = await import('./telemetry.server');
     const rec = await recordInteractionEvent({
       event: data.event,
@@ -217,11 +220,9 @@ export const recordTelemetryEventFn = createServerFn({ method: 'POST' })
       ...(data.code !== undefined ? { code: data.code } : {}),
       ...(data.meta !== undefined ? { meta: data.meta } : {}),
     });
-    if (serverAuthMode() === 'local') {
-      void flushTelemetryHeartbeat({
-        caller: { db: context.supabase, userId: context.userId },
-        ...(data.flush ? { force: true } : {}),
-      });
-    }
+    void flushTelemetryHeartbeat({
+      caller: { db: context.supabase, userId: context.userId },
+      ...(data.flush ? { force: true } : {}),
+    });
     return rec;
   });

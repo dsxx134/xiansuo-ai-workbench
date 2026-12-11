@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HUMAN_TEXT, deliverableOf, isHumanKind, partitionDeliverableNotes, splitDeliverable } from '@/lib/human-step';
+import { HUMAN_TEXT, copyableDeliverableText, deliverableOf, isHumanKind, partitionDeliverableNotes, splitDeliverable } from '@/lib/human-step';
 import type { StepOutput } from '@/lib/workbench-engine';
 
 const out = (stepId: string, held = false): StepOutput => ({ stepId, title: stepId, summary: '', content: stepId, questions: [], edited: false, items: [], ...(held ? { held } : {}) });
@@ -51,5 +51,22 @@ describe('轮到机主本人去做的步骤', () => {
     const { visible, folded } = partitionDeliverableNotes(notes);
     expect(visible.map((n) => n.label)).toEqual(['建议发布时间', '配图建议']);
     expect(folded.map((n) => n.label)).toEqual(['写法', '口径核对', '备注说明']);
+  });
+
+  it('无 --- 分隔线时也能自动剥离末尾发布时间/配图建议/写法/口径核对，一键复制只留纯净正文', () => {
+    const raw = [
+      '今天下午跟两位老板聊完，发现大家最缺的不是工具，而是把重复动作固定下来。',
+      '',
+      '先把每天必干的一件事跑顺，省下来的时间自然就出来了。',
+      '',
+      '建议发布时间：今天 17:00',
+      '配图建议：随手拍一张白板笔记',
+      '写法：认知圈｜痛点前置',
+      '口径核对：出自一线沟通笔记',
+    ].join('\n');
+    const split = splitDeliverable(raw);
+    expect(split.text).toBe('今天下午跟两位老板聊完，发现大家最缺的不是工具，而是把重复动作固定下来。\n\n先把每天必干的一件事跑顺，省下来的时间自然就出来了。');
+    expect(split.notes.map((n) => n.label)).toEqual(['建议发布时间', '配图建议', '写法', '口径核对']);
+    expect(copyableDeliverableText(raw)).toBe(split.text);
   });
 });

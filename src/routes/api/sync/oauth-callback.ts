@@ -1,17 +1,35 @@
 import { createFileRoute } from '@tanstack/react-router';
 
+export function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function html(title: string, body: string, ok: boolean): Response {
+  const safeTitle = escapeHtml(title);
+  const safeBody = escapeHtml(body);
   const color = ok ? '#0f766e' : '#b91c1c';
   const script = ok
     ? `<script>try{if(window.opener){window.opener.postMessage({type:'xiansuo-cloud-sync-done'},window.location.origin);}}catch(e){}</script>`
     : '';
   return new Response(
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${title}</title>
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safeTitle}</title>
 <style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a}
 .card{max-width:440px;padding:28px 32px;border-radius:16px;background:#fff;box-shadow:0 8px 30px rgba(15,23,42,.08);text-align:center}
 h1{font-size:20px;margin:0 0 10px;color:${color}}p{font-size:14px;color:#475569;line-height:1.6;margin:0}</style></head>
-<body><div class="card"><h1>${title}</h1><p>${body}</p></div>${script}</body></html>`,
-    { status: ok ? 200 : 400, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
+<body><div class="card"><h1>${safeTitle}</h1><p>${safeBody}</p></div>${script}</body></html>`,
+    {
+      status: ok ? 200 : 400,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    },
   );
 }
 
@@ -20,11 +38,11 @@ export const Route = createFileRoute('/api/sync/oauth-callback')({
   server: {
     handlers: {
       GET: async ({ request }) => {
-        const { serverAuthMode } = await import('@/lib/hosting');
+        const { serverCapabilities } = await import('@/lib/edition');
         const reqUrl = new URL(request.url);
         const host = (request.headers.get('host') ?? reqUrl.host).trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/:\d+$/, '');
         const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-        if (serverAuthMode() !== 'local' || !isLoopback) {
+        if (!serverCapabilities().cloudSyncEnabled || !isLoopback) {
           return new Response('Not found', { status: 404 });
         }
         const u = new URL(request.url);

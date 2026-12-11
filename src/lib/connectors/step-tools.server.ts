@@ -7,7 +7,7 @@ import { log } from '../log.server';
 import type { ExternalCall } from '../skills';
 import type { StepToolBinding, WorkflowStep } from '../workbench-engine';
 import { canAutoRunStepTool, ownerAllowed } from './connector';
-import { DEDAO_OPENAPI_BASE, extractDedaoSnippets } from './dedao';
+import { getGetnoteNoteDetail, listGetnoteNotes, searchGetnoteNotes } from './getnote-client.server';
 
 type Db = SupabaseClient<Database>;
 
@@ -54,38 +54,29 @@ async function runDedaoSproutArchive(
 }
 
 async function runDedaoOpenApi(
+  userId: string,
   actionId: 'recall' | 'notes' | 'detail',
   query: string,
 ): Promise<{ blocks: { title: string; content: string }[]; chars: number; ok: boolean }> {
-  const token = (process.env['DEDAO_OPENAPI_TOKEN'] ?? '').trim();
-  if (!token) return { blocks: [], chars: 0, ok: false };
-
-  const path =
-    actionId === 'notes'
-      ? '/open/api/v1/note/list'
-      : actionId === 'detail'
-        ? '/open/api/v1/note/detail'
-        : '/open/api/v1/note/search';
-  const payload =
-    actionId === 'notes'
-      ? { page: 1, page_size: 5 }
-      : actionId === 'detail'
-        ? { id: query.trim() }
-        : { query: query.trim().slice(0, 60), page: 1, page_size: 5 };
-
+  if (serverAuthMode() !== 'local' && !ownerAllowed(process.env['CONNECTOR_OWNER_IDS'], userId)) {
+    return { blocks: [], chars: 0, ok: false };
+  }
   try {
-    const res = await fetch(`${DEDAO_OPENAPI_BASE}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return { blocks: [], chars: 0, ok: false };
-    const jsonBody: unknown = await res.json();
-    const snippets = extractDedaoSnippets(jsonBody, 3);
+    if (actionId === 'notes') {
+      const res = await listGetnoteNotes({ pageSize: 5, timeoutMs: 8000 });
+      const blocks = res.snippets.map((s) => ({
+        title: `得到 · ${s.title}`,
+        content: s.content,
+      }));
+      return { blocks, chars: blocks.reduce((n, b) => n + b.content.length, 0), ok: true };
+    }
+    if (actionId === 'detail') {
+      const detail = await getGetnoteNoteDetail(query, '得到笔记', { timeoutMs: 8000 });
+      const content = detail.content.trim().slice(0, 1500);
+      const blocks = content ? [{ title: `得到 · ${detail.title}`, content }] : [];
+      return { blocks, chars: content.length, ok: true };
+    }
+    const snippets = await searchGetnoteNotes({ query, page: 1, pageSize: 5, timeoutMs: 8000 });
     const blocks = snippets.map((s) => ({
       title: `得到 · ${s.title}`,
       content: s.content,
@@ -158,7 +149,7 @@ export async function runBeforeStepTools(input: {
     }
 
     if (b.connectorId === 'dedao' && (b.actionId === 'recall' || b.actionId === 'notes' || b.actionId === 'detail')) {
-      const r = await runDedaoOpenApi(b.actionId, hint);
+      const r = await runDedaoOpenApi(input.userId, b.actionId, hint);
       allBlocks.push(...r.blocks);
       calls.push({ kind: 'connector', name: opt.title, at, ok: r.ok, chars: r.chars });
       log('info', 'step_tool.run', { connector: b.connectorId, action: b.actionId, ok: r.ok, chars: r.chars });

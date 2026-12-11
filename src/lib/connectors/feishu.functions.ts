@@ -5,8 +5,7 @@ import { getRequest } from '@tanstack/react-start/server';
 import { z } from 'zod';
 import { requireUser } from '../require-user';
 import { cleanCategory } from '../knowledge';
-import { FAIL_TEXT, folderFor, ownerAllowed, parseSource, type FailKind, type FeishuType } from './connector';
-import type { Db } from '../caller.server';
+import { folderFor, ownerAllowed, type FailKind, type FeishuType } from './connector';
 import type { FeishuItem, FeishuStatus } from './feishu.server';
 
 const token = z.string().regex(/^[A-Za-z0-9_]{1,80}$/);
@@ -68,20 +67,4 @@ export const importFeishu = createServerFn({ method: 'POST' }).middleware([requi
   if (!read.ok) return read;
   if (!read.value.length) return { ok: false as const, problem: { kind: 'other' as FailKind, message: '这份内容里没有读到文字' } };
   return { ok: true as const, value: await saveFeishuDocs(context.supabase, context.userId, read.value, cleanCategory(folderFor(data.trail))) };
-});
-
-// 重新同步：按这份资料记着的飞书来源重读一遍，只更新这一份。
-export const resyncFeishu = createServerFn({ method: 'POST' }).middleware([requireUser]).inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d)).handler(async ({ data, context }) => {
-  await guard(context.userId);
-  const db: Db = context.supabase;
-  const row = await db.from('workbench_materials').select('id,source,title').eq('id', data.id).eq('kind', 'knowledge').is('deleted_at' as never, null).limit(1);
-  const m = (row.data as { id: string; source: string; title: string }[] | null)?.[0];
-  const src = m ? parseSource(m.source) : null;
-  if (!m || !src) throw new Error('这份资料不是从飞书读来的');
-  const { readFeishu, saveFeishuDocs } = await import('./feishu.server');
-  const read = await attempt(() => readFeishu(src.ref, m.title, src.part));
-  if (!read.ok) return read;
-  const doc = read.value.find((x) => x.source === m.source);
-  if (!doc) return { ok: false as const, problem: { kind: 'notfound' as FailKind, message: FAIL_TEXT.notfound } };
-  return { ok: true as const, value: await saveFeishuDocs(db, context.userId, [doc], '') };
 });

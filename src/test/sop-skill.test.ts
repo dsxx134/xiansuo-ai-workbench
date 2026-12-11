@@ -4,7 +4,11 @@ import {
   buildSkillMarkdownFromSop,
   detectSpecificSopNameWarning,
   extractCardScheduleDate,
+  extractInheritedBrief,
   generalizeSopName,
+  partitionFanOutChildren,
+  resolveInheritedBrief,
+  shouldShowFanOutDispatchCard,
   stepSkillsOf,
 } from '@/lib/sop-skill';
 
@@ -102,5 +106,58 @@ describe('SOP 与 Skill 分层纯规则', () => {
       ['i2', '2026-12-12', true],
       ['i3', '2026-12-13', false],
     ]);
+  });
+
+  it('母任务名下 L2 子任务按日聚焦分桶：逾期与今天置顶、未来未开工折叠、已启动未来任务不埋没、已完成独立收起', () => {
+    const today = '2026-12-10';
+    const children = [
+      { id: 'c-mon', title: '12/14 选题5', stage: 'confirm' as const, startAt: '2026-12-14T09:00', dueDate: '2026-12-14T21:00', updatedAt: '2026-12-10T08:00:00Z' },
+      { id: 'c-fri-active', title: '12/11 选题2（提前启动）', stage: 'running' as const, startAt: '2026-12-11T09:00', dueDate: '2026-12-11T21:00', updatedAt: '2026-12-10T08:30:00Z' },
+      { id: 'c-sat', title: '12/12 选题3', stage: 'confirm' as const, startAt: '2026-12-12T09:00', dueDate: '2026-12-12T21:00', updatedAt: '2026-12-10T08:00:00Z' },
+      { id: 'c-today', title: '12/10 选题1', stage: 'confirm' as const, startAt: '2026-12-10T09:00', dueDate: '2026-12-10T21:00', updatedAt: '2026-12-10T09:00:00Z' },
+      { id: 'c-overdue', title: '12/09 逾期补录', stage: 'confirm' as const, startAt: '2026-12-09T09:00', dueDate: '2026-12-09T21:00', updatedAt: '2026-12-09T09:00:00Z' },
+      { id: 'c-unscheduled', title: '未排期备选', stage: 'confirm' as const, updatedAt: '2026-12-10T07:00:00Z' },
+      { id: 'c-sun-manual', title: '12/13 手动进行中', stage: 'confirm' as const, workflowStatus: 'in_progress' as const, startAt: '2026-12-13T09:00', dueDate: '2026-12-13T21:00', updatedAt: '2026-12-10T07:30:00Z' },
+      { id: 'c-done', title: '12/10 已发完', stage: 'done' as const, startAt: '2026-12-10T09:00', dueDate: '2026-12-10T21:00', updatedAt: '2026-12-10T10:00:00Z' },
+    ];
+
+    const res = partitionFanOutChildren(children, today);
+    expect(res.actionableNow.map((x) => x.id)).toEqual(['c-overdue', 'c-today', 'c-fri-active', 'c-sun-manual', 'c-unscheduled']);
+    expect(res.todayOrOverdue.map((x) => x.id)).toEqual(['c-overdue', 'c-today']);
+    expect(res.upcoming.map((x) => x.id)).toEqual(['c-sat', 'c-mon']);
+    expect(res.done.map((x) => x.id)).toEqual(['c-done']);
+    expect(res.primaryActionTask?.id).toBe('c-overdue');
+    expect(res.primaryActionBucket).toBe('overdue');
+    expect(res.upcomingDateSpan).toBe('12/12 – 12/14');
+  });
+
+  it('全部卡片派发后隐藏冗余扇出预览卡，并安全解析继承自母任务的交接正文（含书名号与防误标）', () => {
+    expect(shouldShowFanOutDispatchCard([])).toBe(false);
+    expect(shouldShowFanOutDispatchCard([
+      { itemId: '1', title: 'A', body: '', scheduleDate: '2026-12-10', alreadyDispatched: true, existingChildId: 'c1' },
+      { itemId: '2', title: 'B', body: '', scheduleDate: '2026-12-11', alreadyDispatched: true, existingChildId: 'c2' },
+    ])).toBe(false);
+    expect(shouldShowFanOutDispatchCard([
+      { itemId: '1', title: 'A', body: '', scheduleDate: '2026-12-10', alreadyDispatched: true, existingChildId: 'c1' },
+      { itemId: '2', title: 'B', body: '', scheduleDate: '2026-12-11', alreadyDispatched: false },
+    ])).toBe(true);
+
+    const brief = extractInheritedBrief(
+      '【来自母任务「本周「公域」短视频选题（L1）」派发】\n主题：12/10｜你只要比同行显得更专业\n\n原视频：https://www.douyin.com/video/7716854640385559834\n完整降重口播稿正文。',
+    );
+    expect(brief).toEqual({
+      parentTitle: '本周「公域」短视频选题（L1）',
+      topicTitle: '12/10｜你只要比同行显得更专业',
+      body: '原视频：https://www.douyin.com/video/7716854640385559834\n完整降重口播稿正文。',
+    });
+    expect(extractInheritedBrief('写今天的朋友圈')).toBeNull();
+    // 空正文标准头不泄露原始标记，非扇出普通子任务不误标为扇出交接，显式 isFanOut 保留原正文
+    expect(resolveInheritedBrief('【来自母任务「周更」派发】\n')).toBeNull();
+    expect(resolveInheritedBrief('这是一段超过四十个字的普通手动子任务需求说明，但并不是从母任务扇出卡片派发过来的。', { parentTitle: '普通母任务', isFanOut: false })).toBeNull();
+    expect(resolveInheritedBrief('已拍板定稿正文', { parentTitle: '周更母任务', isFanOut: true })).toEqual({
+      parentTitle: '周更母任务',
+      topicTitle: '',
+      body: '已拍板定稿正文',
+    });
   });
 });

@@ -1,6 +1,7 @@
 // 外部 Agent 增量回写聚合工具纯规则：校验增量入参、安全追加知识库文本、格式化显式同步回执。
 import { z } from 'zod';
 import { MAX_CHARS } from './knowledge';
+import { DATETIME_RE, HORIZONS, PRIORITIES, WORKFLOW_STATUSES, WORKFLOW_STATUS_LABEL } from './task-tree';
 
 export const deltaKnowledgeItemSchema = z.object({
   mode: z.enum(['create', 'append', 'replace']).default('create'),
@@ -10,6 +11,7 @@ export const deltaKnowledgeItemSchema = z.object({
   category: z.string().max(130).optional(),
   kind: z.enum(['knowledge', 'business', 'client']).optional(),
   source: z.string().max(200).optional(),
+  force_new: z.boolean().optional(),
 });
 
 export const deltaTuningItemSchema = z.object({
@@ -28,12 +30,19 @@ export const deltaTuningItemSchema = z.object({
 });
 
 export const deltaTaskItemSchema = z.object({
-  mode: z.enum(['create', 'attach']).default('attach'),
+  mode: z.enum(['create', 'attach', 'update']).default('attach'),
   input: z.string().min(1).max(20000).optional(),
   task_id: z.string().uuid().optional(),
   revision: z.number().int().nonnegative().optional(),
   note: z.string().max(2000).optional(),
   material_ids: z.array(z.string().uuid()).max(20).optional(),
+  parent_id: z.string().uuid().nullable().optional(),
+  start_at: z.string().regex(DATETIME_RE).nullable().optional(),
+  due_date: z.string().regex(DATETIME_RE).nullable().optional(),
+  project: z.string().max(60).optional(),
+  priority: z.enum(PRIORITIES).optional(),
+  horizon: z.enum(HORIZONS).optional(),
+  workflow_status: z.enum(WORKFLOW_STATUSES).nullable().optional(),
 });
 
 export const workbenchDeltaInputFields = {
@@ -50,9 +59,9 @@ export const workbenchDeltaInputFields = {
     .describe('Submit pending tuning/exemplar notes (never auto-adopted).'),
   task_updates: z
     .array(deltaTaskItemSchema)
-    .max(10)
+    .max(20)
     .default([])
-    .describe('Create new tasks (pending owner confirmation) or attach context/notes to existing tasks.'),
+    .describe('Create new tasks (pending owner confirmation), attach context/notes, or update board workflow_status/schedule/grouping on existing tasks.'),
 };
 
 export const workbenchDeltaInputSchema = z.object(workbenchDeltaInputFields);
@@ -61,7 +70,7 @@ export type WorkbenchDeltaInput = z.infer<typeof workbenchDeltaInputSchema>;
 export interface WorkbenchDeltaApplied {
   knowledge: { id: string; title: string; mode: 'create' | 'append' | 'replace'; folder: string }[];
   tuning: { id: string; rule: string; target: string; signal: 'positive' | 'negative' }[];
-  tasks: { id: string; title: string; mode: 'create' | 'attach'; revision?: number | undefined }[];
+  tasks: { id: string; title: string; mode: 'create' | 'attach' | 'update'; revision?: number | undefined; workflow_status?: string | null | undefined }[];
 }
 
 export interface WorkbenchDeltaResult {
@@ -116,7 +125,13 @@ export function formatSyncReceipt(res: WorkbenchDeltaResult): string {
     parts.push(`调优建议：${labels.join('、')}`);
   }
   if (res.applied.tasks.length) {
-    const labels = res.applied.tasks.map((t) => `${t.mode === 'create' ? '新建待确认任务' : '补充上下文'}「${t.title.slice(0, 32)}」`);
+    const labels = res.applied.tasks.map((t) => {
+      const wsLabel = t.workflow_status && t.workflow_status in WORKFLOW_STATUS_LABEL
+        ? `→${WORKFLOW_STATUS_LABEL[t.workflow_status as keyof typeof WORKFLOW_STATUS_LABEL]}`
+        : '';
+      const verb = t.mode === 'create' ? '新建待确认任务' : t.mode === 'update' ? '更新状态' : '补充上下文';
+      return `${verb}「${t.title.slice(0, 32)}」${wsLabel}`;
+    });
     parts.push(`任务清单：${labels.join('、')}`);
   }
   if (res.skipped.length) parts.push(`已跳过：${res.skipped.slice(0, 3).join('；')}`);

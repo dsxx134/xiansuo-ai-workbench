@@ -13,7 +13,9 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "test:db": "node scripts/test-db-isolated.mjs",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "eval": "tsx scripts/run-eval.mjs",
+    "insights": "tsx scripts/analyze-trajectory.mjs"
   },
   "overrides": {
     "rolldown": "1.2.1",

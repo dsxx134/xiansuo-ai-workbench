@@ -1,7 +1,8 @@
 // 超大文件对话式拆分服务端逻辑：两段式低额度 AI 拆法规划 + 可选分片提炼 + 安全批量入库与原文件标记。
 import { z } from 'zod';
-import type { Db } from './caller.server';
-import { mirrorIfLocal } from './kb-mirror.server';
+import type { Caller, Db } from './caller.server';
+import { runL3Json } from './cognitive-l3.server';
+import { KnowledgeRepository } from './knowledge-store.server';
 import { MAX_CHARS, cleanCategory } from './knowledge';
 import {
   MAX_SPLIT_PARTS,
@@ -9,11 +10,6 @@ import {
   type LargeFileInspection,
   type SplitSpec,
 } from './large-file-split';
-import { askJson } from './model.server';
-import { kbShape } from './settings-shape';
-import type { Json } from '@/integrations/supabase/types';
-
-const json = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
 
 const planOutputSchema = z.object({
   reply: z.string().max(600),
@@ -65,18 +61,21 @@ const planJsonSchema = {
   additionalProperties: false,
 };
 
-export async function planLargeFileSplit(input: {
-  inspection: LargeFileInspection;
-  instruction: string;
-  history: { role: 'user' | 'assistant'; text: string }[];
-  knownCategories: string[];
-}): Promise<{ reply: string; specs: SplitSpec[] }> {
+export async function planLargeFileSplit(
+  caller: Caller,
+  input: {
+    inspection: LargeFileInspection;
+    instruction: string;
+    history: { role: 'user' | 'assistant'; text: string }[];
+    knownCategories: string[];
+  },
+): Promise<{ reply: string; specs: SplitSpec[] }> {
   const { inspection } = input;
   const maxLine = Math.max(1, inspection.totalLines);
   const clampLine = (n: number | undefined, fallback: number) =>
     n === undefined ? fallback : Math.max(1, Math.min(maxLine, Math.round(n)));
 
-  const res = await askJson({
+  const l3 = await runL3Json(caller, {
     name: 'large_file_split_plan',
     schema: planJsonSchema,
     parse: (v) => planOutputSchema.parse(v),
@@ -97,6 +96,8 @@ export async function planLargeFileSplit(input: {
       机主这次要求: input.instruction,
     },
   });
+  if (!l3.ok) throw new Error(l3.reason);
+  const res = l3.data;
 
   const specs: SplitSpec[] = res.specs.map((s, idx) => {
     const cat = cleanCategory(s.category) || '其他';
@@ -168,15 +169,18 @@ const distillJsonSchema = {
   additionalProperties: false,
 };
 
-export async function distillSplitSlice(input: {
-  originName: string;
-  title: string;
-  lineRange: string;
-  rawSlice: string;
-  instruction: string;
-}): Promise<string> {
+export async function distillSplitSlice(
+  caller: Caller,
+  input: {
+    originName: string;
+    title: string;
+    lineRange: string;
+    rawSlice: string;
+    instruction: string;
+  },
+): Promise<string> {
   const clipped = input.rawSlice.slice(0, MAX_CHARS);
-  const res = await askJson({
+  const l3 = await runL3Json(caller, {
     name: 'large_file_split_distill',
     schema: distillJsonSchema,
     parse: (v) => distillOutputSchema.parse(v),
@@ -190,6 +194,8 @@ export async function distillSplitSlice(input: {
       片段原文: clipped,
     },
   });
+  if (!l3.ok) throw new Error(l3.reason);
+  const res = l3.data;
   const note = formatProvenanceNote(input.originName, input.lineRange, 'distill');
   return `${note}\n\n${res.distilled.trim()}`.slice(0, MAX_CHARS);
 }
@@ -205,64 +211,25 @@ export async function commitLargeFileSplit(
     parts: { title: string; category: string; content: string; lineRange: string }[];
   },
 ): Promise<{ savedIds: string[]; foldersAdded: number }> {
-  const newFolders = new Set<string>();
-  const rows = input.parts.map((p) => {
+  const parts = input.parts.map((p) => {
     const cleanCat = cleanCategory(p.category);
-    if (cleanCat) newFolders.add(cleanCat);
     const header = formatProvenanceNote(input.originName, p.lineRange, input.mode);
     const body = p.content.replace(/\u0000/g, '').trim();
     const withProvenance = body.startsWith('> 出处：')
       ? body
       : `${header}\n\n${body}`.slice(0, MAX_CHARS);
     return {
-      owner_id: userId,
-      kind: 'knowledge',
-      category: cleanCat,
       title: p.title.replace(/\u0000/g, '').trim().slice(0, 120) || '拆分片段',
+      category: cleanCat,
       content: withProvenance,
       source: `拆分自：${input.originName}${p.lineRange ? ` (${p.lineRange})` : ''}`.slice(0, 200),
-      path: '',
     };
   });
 
-  const savedIds: string[] = [];
-  for (let i = 0; i < rows.length; i += 20) {
-    const chunk = rows.slice(i, i + 20);
-    const ins = await db.from('workbench_materials').insert(chunk).select('id');
-    if (ins.error) throw new Error('保存拆分子文件失败，请重试');
-    for (const r of (ins.data ?? []) as { id: string }[]) savedIds.push(r.id);
-  }
-
-  let foldersAdded = 0;
-  if (newFolders.size > 0) {
-    const st = await db.from('workbench_settings').select('kb').maybeSingle();
-    const kb = kbShape.parse(st.data?.kb ?? {});
-    const before = kb.folders.length;
-    const merged = [...new Set([...kb.folders, ...newFolders])].slice(0, 200);
-    foldersAdded = Math.max(0, merged.length - before);
-    if (foldersAdded > 0) {
-      await db.from('workbench_settings').upsert({ owner_id: userId, kb: json({ ...kb, folders: merged }) });
-    }
-  }
-
-  if (input.originMaterialId && input.originAction !== 'ignore') {
-    if (input.originAction === 'trash') {
-      await db
-        .from('workbench_materials')
-        .update({ deleted_at: new Date().toISOString() } as never)
-        .eq('id', input.originMaterialId);
-    } else if (input.originAction === 'keep_marked') {
-      const orig = await db
-        .from('workbench_materials')
-        .select('source')
-        .eq('id', input.originMaterialId)
-        .maybeSingle();
-      const oldSrc = ((orig.data as { source?: string } | null)?.source ?? '').replace(/\s*·\s*已拆成 \d+ 份$/, '');
-      const marked = `${oldSrc ? `${oldSrc} · ` : ''}已拆成 ${rows.length} 份`.slice(0, 200);
-      await db.from('workbench_materials').update({ source: marked }).eq('id', input.originMaterialId);
-    }
-  }
-
-  await mirrorIfLocal(db, userId);
-  return { savedIds, foldersAdded };
+  return KnowledgeRepository.splitLargeFile(db, userId, {
+    originName: input.originName,
+    originMaterialId: input.originMaterialId,
+    originAction: input.originAction,
+    parts,
+  });
 }

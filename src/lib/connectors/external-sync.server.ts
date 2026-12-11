@@ -1,33 +1,33 @@
 // 三大外部记录源的统一只读拉取与同步（飞书妙记 / 腾讯会议 tmeet / 得到大脑 OAuth + 本机 Whisper 兜底）。
 // 只读外部，不向外部平台回写任何数据。
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
 import type { Db } from '../caller.server';
 import { serverAuthMode } from '../hosting';
-import { mirrorIfLocal } from '../kb-mirror.server';
+import { KnowledgeRepository } from '../knowledge-store.server';
 import { MAX_CHARS, cleanCategory } from '../knowledge';
-import { localConfigDir } from '../local-model-config.server';
 import { log } from '../log.server';
 import { childEnv, resolveBinaryPath, resolveExe, runAction, type CliResult } from './cli-runner.server';
 import {
+  ConnectorError,
   FEISHU,
   TMEET,
+  WHISPER,
   actionOf,
   buildArgs,
   failTextFor,
-  getnoteSource,
   parseExternalSource,
   parseFeishuUrl,
   sourceKey,
   tmeetMinuteSource,
   tmeetRecordSource,
   whisperSource,
+  type ConnectorId,
   type FailKind,
   type Failure,
 } from './connector';
-import { DEDAO_OPENAPI_BASE, formatGetnoteNote, parseGetnoteJson } from './dedao';
 import {
   formatFeishuMinuteDoc,
   formatTmeetMinuteDoc,
@@ -37,7 +37,18 @@ import {
   parseTmeetStatusText,
   type TmeetTranscriptParagraph,
 } from './external-format';
-import { readFeishu } from './feishu.server';
+import { FeishuError, readFeishu } from './feishu.server';
+import {
+  GetnoteClientError,
+  clearGetnoteCredentials,
+  getGetnoteNoteDetail,
+  listGetnoteNotes as listGetnoteNotesClient,
+  pollGetnoteDeviceAuth,
+  resolveGetnoteCred,
+  saveGetnoteCredentials,
+  startGetnoteDeviceAuth,
+  type GetnoteListItem,
+} from './getnote-client.server';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -68,12 +79,13 @@ export interface ConnectorProblem {
   message: string;
 }
 
-export class ExternalSyncError extends Error {
+export class ExternalSyncError extends ConnectorError {
   constructor(
-    public kind: FailKind,
+    kind: FailKind,
     message: string,
+    connectorId: ConnectorId = 'tmeet',
   ) {
-    super(message);
+    super(connectorId, kind, message);
   }
 }
 
@@ -108,68 +120,64 @@ export async function saveExternalDocs(
   userId: string,
   docs: ExternalSavedDoc[],
   defaultCategory: string,
+  opts?: { skipMirror?: boolean },
 ): Promise<ExternalSaveResult[]> {
-  const out: ExternalSaveResult[] = [];
   const cleanDefaultCat = cleanCategory(defaultCategory);
+  const prepared: {
+    source: string;
+    title: string;
+    content: string;
+    overCap: boolean;
+    totalChars: number;
+    fullText?: string | undefined;
+  }[] = [];
+
   for (const d of docs) {
     const cleanTitle = d.title.replace(/\u0000/g, '').trim().slice(0, 120) || '外部同步资料';
     const cleanFull = d.fullText.replace(/\u0000/g, '').trim();
     if (!cleanFull) continue;
     const overCap = cleanFull.length > MAX_CHARS;
-    const storedContent = cleanFull.slice(0, MAX_CHARS);
-
-    const old = await db
-      .from('workbench_materials')
-      .select('id')
-      .eq('kind', 'knowledge')
-      .eq('source', d.source)
-      .is('deleted_at' as never, null)
-      .limit(1);
-    const existingId = (old.data as { id: string }[] | null)?.[0]?.id;
-
-    if (existingId) {
-      const r = await db
-        .from('workbench_materials')
-        .update({ title: cleanTitle, content: storedContent, updated_at: new Date().toISOString() })
-        .eq('id', existingId);
-      if (r.error) throw new Error('资料更新失败，请重试');
-      out.push({
-        id: existingId,
-        title: cleanTitle,
-        source: d.source,
-        updated: true,
-        overCap,
-        totalChars: cleanFull.length,
-        ...(overCap ? { fullText: cleanFull.slice(0, SPLIT_TEXT_CAP) } : {}),
-      });
-    } else {
-      const r = await db
-        .from('workbench_materials')
-        .insert({
-          owner_id: userId,
-          kind: 'knowledge',
-          category: cleanDefaultCat,
-          title: cleanTitle,
-          content: storedContent,
-          source: d.source,
-          path: '',
-        })
-        .select('id')
-        .single();
-      if (r.error) throw new Error('资料保存失败，请重试');
-      out.push({
-        id: (r.data as { id: string }).id,
-        title: cleanTitle,
-        source: d.source,
-        updated: false,
-        overCap,
-        totalChars: cleanFull.length,
-        ...(overCap ? { fullText: cleanFull.slice(0, SPLIT_TEXT_CAP) } : {}),
-      });
-    }
+    prepared.push({
+      source: d.source,
+      title: cleanTitle,
+      content: cleanFull.slice(0, MAX_CHARS),
+      overCap,
+      totalChars: cleanFull.length,
+      ...(overCap ? { fullText: cleanFull.slice(0, SPLIT_TEXT_CAP) } : {}),
+    });
   }
-  if (out.length) await mirrorIfLocal(db, userId);
-  return out;
+  if (!prepared.length) return [];
+
+  const metaBySource = new Map(prepared.map((p) => [p.source, p]));
+  const saved = await KnowledgeRepository.saveBatch(
+    db,
+    userId,
+    prepared.map((p) => ({
+      kind: 'knowledge' as const,
+      category: cleanDefaultCat,
+      title: p.title,
+      content: p.content,
+      source: p.source,
+      path: '',
+    })),
+    {
+      dedupeBySource: true,
+      skipMirror: opts?.skipMirror,
+    },
+  );
+
+  return saved.items.map((item) => {
+    const meta = metaBySource.get(item.source);
+    return {
+      id: item.id,
+      title: item.title,
+      source: item.source,
+      updated: item.updated,
+      overCap: meta?.overCap ?? false,
+      totalChars: meta?.totalChars ?? 0,
+      ...(meta?.fullText ? { fullText: meta.fullText } : {}),
+    };
+  });
 }
 
 // ── 状态总览 ──
@@ -534,189 +542,37 @@ export async function readTmeetMinute(minuteId: string, hintTitle = ''): Promise
   };
 }
 
-// ── 3. 得到大脑 / Get笔记官方 OAuth & OpenAPI ──
-const GETNOTE_PUBLIC_CLIENT_ID = 'cli_a1b2c3d4e5f6789012345678abcdef90';
-interface GetnoteCred { clientId: string; apiKey: string; source: 'saved' | 'env' | 'cli' }
-
-function getnoteAuthPath(): string {
-  return join(localConfigDir(), 'getnote-auth.json');
-}
-
-async function resolveGetnoteCred(): Promise<GetnoteCred | null> {
-  try {
-    const raw = await readFile(getnoteAuthPath(), 'utf8');
-    const j = parseJsonSafe(raw);
-    if (isObj(j) && typeof j['apiKey'] === 'string' && j['apiKey'] && typeof j['clientId'] === 'string' && j['clientId']) {
-      return { clientId: j['clientId'], apiKey: j['apiKey'], source: 'saved' };
-    }
-  } catch { /* 未保存 */ }
-
-  const envKey = process.env['GETNOTE_API_KEY']?.trim() || process.env['DEDAO_OPENAPI_TOKEN']?.trim();
-  const envClient = process.env['GETNOTE_CLIENT_ID']?.trim() || process.env['DEDAO_CLIENT_ID']?.trim() || GETNOTE_PUBLIC_CLIENT_ID;
-  if (envKey) return { clientId: envClient, apiKey: envKey, source: 'env' };
-
-  try {
-    const raw = await readFile(join(homedir(), '.getnote', 'config.json'), 'utf8');
-    const j = parseJsonSafe(raw);
-    if (isObj(j) && typeof j['api_key'] === 'string' && j['api_key']) {
-      return {
-        clientId: str(j, 'client_id') || GETNOTE_PUBLIC_CLIENT_ID,
-        apiKey: j['api_key'],
-        source: 'cli',
-      };
-    }
-  } catch { /* 无 CLI 配置 */ }
-  return null;
-}
-
-export async function startGetnoteDeviceAuth(): Promise<{
-  code: string;
-  verificationUri: string;
-  userCode: string;
-  expiresIn: number;
-  interval: number;
-}> {
-  const res = await fetch(`${DEDAO_OPENAPI_BASE}/open/api/v1/oauth/device/code`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ client_id: GETNOTE_PUBLIC_CLIENT_ID }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`发起得到大脑授权失败（HTTP ${res.status}）`);
-  const j = parseJsonSafe(text);
-  const d = isObj(j) && isObj(j['data']) ? j['data'] : isObj(j) ? j : {};
-  const code = str(d, 'device_code', 'code');
-  const verificationUri = str(d, 'verification_uri_complete', 'verification_uri');
-  const userCode = str(d, 'user_code');
-  if (!code || !verificationUri) throw new Error('得到大脑没有返回有效的授权地址');
-  return {
-    code,
-    verificationUri,
-    userCode,
-    expiresIn: typeof d['expires_in'] === 'number' ? d['expires_in'] : 300,
-    interval: typeof d['interval'] === 'number' ? d['interval'] : 5,
-  };
-}
-
-export async function pollGetnoteDeviceAuth(deviceCode: string): Promise<{ status: 'pending' | 'ready' }> {
-  const res = await fetch(`${DEDAO_OPENAPI_BASE}/open/api/v1/oauth/token`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      grant_type: 'device_code',
-      device_code: deviceCode,
-      client_id: GETNOTE_PUBLIC_CLIENT_ID,
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const text = await res.text();
-  const j = parseJsonSafe(text);
-  const obj = isObj(j) ? j : {};
-  const d = isObj(obj['data']) ? obj['data'] : obj;
-  const errCode = str(obj, 'error', 'error_code');
-  if (errCode === 'authorization_pending' || errCode === 'slow_down' || (!res.ok && /pending|waiting/i.test(text))) {
-    return { status: 'pending' };
-  }
-  if (!res.ok) {
-    throw new Error(str(obj, 'error_description', 'message') || '得到大脑授权尚未通过或已过期，请重试');
-  }
-  const apiKey = str(d, 'api_key', 'access_token');
-  const clientId = str(d, 'client_id') || GETNOTE_PUBLIC_CLIENT_ID;
-  if (!apiKey) return { status: 'pending' };
-
-  await saveGetnoteCredentials(clientId, apiKey);
-  return { status: 'ready' };
-}
-
-export async function saveGetnoteCredentials(clientId: string, apiKey: string): Promise<void> {
-  const p = getnoteAuthPath();
-  await mkdir(dirname(p), { recursive: true, mode: 0o700 });
-  await writeFile(p, JSON.stringify({ clientId: clientId.trim(), apiKey: apiKey.trim(), updatedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
-  await chmod(p, 0o600).catch(() => undefined);
-}
-
-export async function clearGetnoteCredentials(): Promise<void> {
-  await unlink(getnoteAuthPath()).catch(() => undefined);
-}
-
-async function getnoteFetch(pathAndQuery: string): Promise<Obj> {
-  const cred = await resolveGetnoteCred();
-  if (!cred) throw new ExternalSyncError('login', '得到大脑还没有连接授权，请先点击授权或填写 API Key');
-  const res = await fetch(`${DEDAO_OPENAPI_BASE}${pathAndQuery}`, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${cred.apiKey}`,
-      'x-client-id': cred.clientId,
-      'content-type': 'application/json',
-    },
-    signal: AbortSignal.timeout(20_000),
-  });
-  const raw = await res.text();
-  const parsed = parseGetnoteJson(raw);
-  const obj = isObj(parsed) ? parsed : {};
-  if (res.status === 401 || res.status === 403) {
-    throw new ExternalSyncError('login', '得到大脑授权已失效，请重新连接授权');
-  }
-  if (res.status === 429 || obj['code'] === 10202) {
-    throw new ExternalSyncError('other', '得到大脑接口请求太快（触发限流），请等几秒再试');
-  }
-  if (!res.ok) {
-    throw new ExternalSyncError('other', str(obj, 'message') || `得到大脑读取失败（HTTP ${res.status}）`);
-  }
-  return isObj(obj['data']) ? obj['data'] : obj;
-}
-
-export interface GetnoteListItem {
-  id: string;
-  sourceKey: string;
-  title: string;
-  meta: string;
-  noteType: string;
-}
+// ── 3. 得到大脑 / Get笔记官方 OAuth & OpenAPI（统一委托 getnote-client.server.ts）──
+export {
+  clearGetnoteCredentials,
+  pollGetnoteDeviceAuth,
+  saveGetnoteCredentials,
+  startGetnoteDeviceAuth,
+  type GetnoteListItem,
+};
 
 export async function listGetnoteNotes(input: { query?: string; cursor?: string }): Promise<{ items: GetnoteListItem[]; nextCursor: string }> {
-  const qs = new URLSearchParams({ page_size: '20' });
-  if (input.cursor?.trim()) qs.set('cursor', input.cursor.trim());
-  const d = await getnoteFetch(`/open/api/v1/resource/note/list?${qs.toString()}`);
-  const rows = list(d, 'list', 'items', 'notes');
-  const q = (input.query ?? '').trim().toLowerCase();
-  const items = rows
-    .map((n) => {
-      const id = str(n, 'note_id', 'id');
-      const title = str(n, 'title') || str(n, 'preview').slice(0, 40) || `得到大脑笔记 ${id}`;
-      const noteType = str(n, 'note_type', 'type');
-      const created = str(n, 'created_at', 'updated_at').slice(0, 16);
-      const preview = str(n, 'preview').slice(0, 80);
-      return {
-        id,
-        sourceKey: getnoteSource(id),
-        title,
-        meta: [created, noteType, preview].filter(Boolean).join(' · '),
-        noteType,
-      };
-    })
-    .filter((x) => x.id && (!q || x.title.toLowerCase().includes(q) || x.meta.toLowerCase().includes(q)));
-
-  return {
-    items: items.slice(0, 40),
-    nextCursor: str(d, 'next_cursor', 'cursor'),
-  };
+  try {
+    const res = await listGetnoteNotesClient(input);
+    return { items: res.items, nextCursor: res.nextCursor };
+  } catch (e) {
+    if (e instanceof GetnoteClientError) throw new ExternalSyncError(e.kind, e.message);
+    throw e;
+  }
 }
 
 export async function readGetnoteNote(noteId: string, hintTitle = ''): Promise<ExternalSavedDoc> {
-  const cleanId = noteId.trim();
-  if (!/^[A-Za-z0-9_-]{1,80}$/.test(cleanId)) {
-    throw new ExternalSyncError('notfound', '笔记编号格式无效');
+  try {
+    const detail = await getGetnoteNoteDetail(noteId, hintTitle);
+    return {
+      source: detail.source,
+      title: detail.title,
+      fullText: detail.content,
+    };
+  } catch (e) {
+    if (e instanceof GetnoteClientError) throw new ExternalSyncError(e.kind, e.message);
+    throw e;
   }
-  const d = await getnoteFetch(`/open/api/v1/resource/note/detail?id=${encodeURIComponent(cleanId)}`);
-  const noteObj = isObj(d['note']) ? d['note'] : d;
-  const formatted = formatGetnoteNote(noteObj, hintTitle || `得到大脑笔记 ${cleanId}`);
-  return {
-    source: getnoteSource(cleanId),
-    title: formatted.title,
-    fullText: formatted.content,
-  };
 }
 
 // ── 4. 本机 Whisper 离线音频转写兜底 ──
@@ -735,7 +591,8 @@ export async function transcribeLocalAudio(input: {
   if (!exe) {
     throw new Error('这台机器上还没找到 whisper 命令行工具');
   }
-  const cleanName = input.fileName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fa5]/g, '_').slice(0, 100) || 'audio.mp3';
+  const sanitizedRaw = input.fileName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fa5]/g, '_').replace(/^[-@]+/, '').slice(0, 100);
+  const cleanName = sanitizedRaw || 'audio.mp3';
   const ext = cleanName.split('.').pop()?.toLowerCase() ?? '';
   if (!ALLOWED_AUDIO_EXT.has(ext)) {
     throw new Error('仅支持 .mp3 / .m4a / .wav / .mp4 / .ogg / .webm 音频文件');
@@ -750,18 +607,11 @@ export async function transcribeLocalAudio(input: {
   const audioPath = join(tmpDir, cleanName);
   try {
     await writeFile(audioPath, bytes);
-    const { execFile } = await import('node:child_process');
-    await new Promise<void>((resolveRun, rejectRun) => {
-      execFile(
-        exe,
-        [audioPath, '--model', model, '--language', 'Chinese', '--output_format', 'txt', '--output_dir', tmpDir],
-        { shell: false, windowsHide: true, timeout: 180_000, maxBuffer: 1024 * 1024, encoding: 'utf8' },
-        (err, _stdout, stderr) => {
-          if (err) return rejectRun(new Error(`本机语音转写失败：${String(stderr || err.message).slice(0, 200)}`));
-          resolveRun();
-        },
-      );
-    });
+    const r = await runAction(WHISPER, 'transcribe', { file: cleanName, model }, { cwd: tmpDir, limit: 1024 * 1024 });
+    if (!r.ok) {
+      if (r.failure?.kind === 'missing') throw new ExternalSyncError('missing', '这台机器上还没找到 whisper 命令行工具', 'whisper');
+      throw new ExternalSyncError(r.failure?.kind ?? 'other', `本机语音转写失败：${(r.stderr || r.stdout || '请重试').slice(0, 200)}`, 'whisper');
+    }
     const base = cleanName.replace(/\.[^.]+$/, '');
     const txt = (await readFile(join(tmpDir, `${base}.txt`), 'utf8').catch(() => '')).trim();
     if (!txt) throw new Error('语音转写结果为空，请确认录音中有清晰人声');
@@ -816,10 +666,16 @@ export async function resyncExternalBySource(
       const doc = await readTmeetMinute(parsed.minuteId, m.title);
       return { ok: true, value: await saveExternalDocs(db, userId, [doc], '') };
     }
+    if (parsed.kind === 'whisper') {
+      return { ok: false, problem: { kind: 'other', message: '本机离线语音转写文件不支持重新同步' } };
+    }
     const doc = await readGetnoteNote(parsed.noteId, m.title);
     return { ok: true, value: await saveExternalDocs(db, userId, [doc], '') };
   } catch (e) {
-    if (e instanceof ExternalSyncError) {
+    if (e instanceof ConnectorError) {
+      return { ok: false, problem: { kind: e.kind, message: e.message } };
+    }
+    if (e instanceof GetnoteClientError) {
       return { ok: false, problem: { kind: e.kind, message: e.message } };
     }
     throw e;

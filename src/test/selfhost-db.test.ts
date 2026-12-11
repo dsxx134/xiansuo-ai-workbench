@@ -202,6 +202,41 @@ describe.skipIf(!url)('自己服务器的数据层', () => {
   it('只接受认识的表和字段名', async () => {
     expect(() => dbA.from('pg_user' as 'workbench_tasks')).toThrow();
     expect((await dbA.from('workbench_tasks').select('id; drop table x' as 'id')).error).not.toBeNull();
+    expect((await dbA.from('workbench_settings').upsert({ owner_id: A }, { onConflict: 'id; drop table x' })).error).not.toBeNull();
+    expect((await dbA.from('workbench_settings').upsert({ owner_id: A }, { onConflict: '' })).error).not.toBeNull();
+  });
+
+  it('upsert 支持自定义逗号分隔 onConflict 目标列（单列与组合唯一键）', async () => {
+    const id = crypto.randomUUID();
+    const first = await dbA
+      .from('workbench_playbooks')
+      .upsert(
+        { id, owner_id: A, title: '初版 SOP', purpose: 'v1' },
+        { onConflict: 'id,owner_id' },
+      )
+      .select('id,title,purpose')
+      .single();
+    expect(first.error).toBeNull();
+    expect(first.data?.title).toBe('初版 SOP');
+
+    const second = await dbA
+      .from('workbench_playbooks')
+      .upsert(
+        { id, owner_id: A, title: '更新版 SOP', purpose: 'v2' },
+        { onConflict: 'id, owner_id' },
+      )
+      .select('id,title,purpose')
+      .single();
+    expect(second.error).toBeNull();
+    expect(second.data?.title).toBe('更新版 SOP');
+    expect(second.data?.purpose).toBe('v2');
+    expect((await dbA.from('workbench_playbooks').select('id').eq('id', id)).data).toHaveLength(1);
+
+    const setRes = await dbA
+      .from('workbench_settings')
+      .upsert({ owner_id: A, composer: '自定义冲突列' }, { onConflict: 'owner_id' });
+    expect(setRes.error).toBeNull();
+    expect((await dbA.from('workbench_settings').select('composer').maybeSingle()).data?.composer).toBe('自定义冲突列');
   });
 
   it('知识库回收站：移入回收站后不挡同路径重导、可恢复、彻底删除只清回收站且隔离他人', async () => {

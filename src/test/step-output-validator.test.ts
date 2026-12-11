@@ -69,4 +69,32 @@ describe('共用步骤产出校验器（step-output-validator）', () => {
     expect(out.questions).toEqual(['问题一？', '问题二？', '问题三？']);
     expect(out.calls?.[0]?.kind).toBe('agent');
   });
+
+  it('校验并保留每张卡片直接挂载的压缩配图（真实截图或脑图），拦截非法格式与超限', () => {
+    const validImg = { name: 'mindmap.webp', dataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQ' };
+    const out = validateAndBuildStepOutput({
+      stepId: 'final',
+      fallbackTitle: '朋友圈成稿',
+      title: '成稿',
+      summary: '说明',
+      items: [{ title: '卡片一', body: '正文内容', images: [validImg] }],
+      questions: [],
+      previouslyAsked: [],
+      allowedMaterials: materials,
+    });
+    expect(out.items[0]?.images).toEqual([validImg]);
+
+    expect(() =>
+      validateAndBuildStepOutput({
+        stepId: 'final',
+        fallbackTitle: '朋友圈成稿',
+        title: '成稿',
+        summary: '说明',
+        items: [{ title: '卡片一', body: '正文内容', images: [{ name: 'bad.png', dataUrl: 'https://example.com/a.png' }] }],
+        questions: [],
+        previouslyAsked: [],
+        allowedMaterials: materials,
+      }),
+    ).toThrow(StepOutputValidationError);
+  });
 });

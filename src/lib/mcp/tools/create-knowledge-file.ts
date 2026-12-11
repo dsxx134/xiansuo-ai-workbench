@@ -13,6 +13,7 @@ export default defineTool({
     category: z.string().max(130).default('').describe('Folder path such as "我的业务/产品" (up to 4 levels separated by /).'),
     source: z.string().max(200).optional().describe('Optional source label.'),
     path: z.string().max(300).optional().describe('Optional virtual file path.'),
+    force_new: z.boolean().optional().describe('Set true only when intentionally creating a separate branch instead of updating an existing matching document.'),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   handler: (input, ctx) =>
@@ -24,6 +25,7 @@ export default defineTool({
         category: input.category,
         ...(input.source ? { source: input.source } : {}),
         ...(input.path ? { path: input.path } : {}),
+        ...(input.force_new ? { force_new: true } : {}),
       }),
     ),
 });

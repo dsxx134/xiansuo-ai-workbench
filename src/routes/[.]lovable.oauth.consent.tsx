@@ -3,7 +3,7 @@ import { useState } from "react";
 import { PlugZap, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
-import { CLIENT_AUTH_MODE } from "@/lib/hosting";
+import { clientCapabilities } from "@/lib/edition";
 
 // Lovable Cloud 账号方式下，外部 Agent 工具第一次连接时的确认页（公众号登录方式用 /oauth/authorize）。
 interface Details { client?: { name?: string } | null; redirect_url?: string; redirect_to?: string }
@@ -15,7 +15,7 @@ export const Route = createFileRoute("/.lovable/oauth/consent")({
   ssr: false,
   validateSearch: (s: Record<string, unknown>) => ({ authorization_id: typeof s["authorization_id"] === "string" ? s["authorization_id"] : "" }),
   beforeLoad: async ({ search, location }) => {
-    if (CLIENT_AUTH_MODE !== "cloud") throw new Error("这个工作台不使用这种授权方式");
+    if (!clientCapabilities().isCloud) throw new Error("这个工作台不使用这种授权方式");
     if (!search.authorization_id) throw new Error("缺少授权编号，请回到 Agent 工具里重新发起连接");
     const { data } = await supabase.auth.getSession();
     if (!data.session) throw redirect({ to: "/auth", search: { next: location.pathname + location.searchStr } });

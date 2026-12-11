@@ -1,8 +1,7 @@
 // AI 选做法时的纯规则：以它交出的步骤为准，不以它的说法为准。
 // 说“要补一步”却没把这一步写进步骤，算不合格：先让它改一次，仍不一致就不展示这句说法。
-import { skillRefKey } from './skills';
+import { stepFieldChanges } from './sop-diff';
 import { stepSkillsOf } from './sop-skill';
-import { executorKey } from './device-bridge';
 import type { WorkflowStep } from './workbench-engine';
 
 export type DraftStep = Omit<WorkflowStep, 'id'>;
@@ -12,18 +11,13 @@ export interface StepDiff { added: string[]; changed: string[]; removed: string[
 
 // 给模型看的步骤说明最多这么长；它原样交回的截断文字要换回完整原文。
 export const DETAIL_SHOWN = 400;
-const FIELDS = ['detail', 'kind', 'requiresConfirmation', 'pauseOnQuestion', 'output', 'ask', 'outputName', 'outputPath'] as const;
 const key = (s: { title: string }) => s.title.trim();
-const skillKey = (s: DraftStep) => stepSkillsOf(s).map(skillRefKey).join('|');
-const execKey = (s: DraftStep) => executorKey(s.executor);
-const fanOutKey = (s: DraftStep) => (s.fanOut?.enabled ? JSON.stringify(s.fanOut) : '');
-const same = (a: DraftStep, b: DraftStep) => FIELDS.every((f) => String(a[f]).trim() === String(b[f]).trim()) && [...a.needs].sort().join() === [...b.needs].sort().join() && skillKey(a) === skillKey(b) && execKey(a) === execKey(b) && fanOutKey(a) === fanOutKey(b);
 
 // 没被改动的步骤换回原文（模型只看到了说明的开头）。
 export function restoreSteps(before: DraftStep[], after: DraftStep[]): DraftStep[] {
   return after.map((s) => {
     const o = before.find((b) => key(b) === key(s));
-    // 模型看不到也不改多 Skill、远程设备执行器、产前外部工具与子任务扇出配置：同名步骤沿用原来的配置。
+    // 模型看不到也不改多 Skill、远程设备执行器、产前外部工具、子任务扇出与未显式给出的目标/验收/执行方式：同名步骤沿用原来的配置。
     if (o) {
       const hasNewSkills = stepSkillsOf(s).length > 0;
       const oldSkills = stepSkillsOf(o);
@@ -31,6 +25,11 @@ export function restoreSteps(before: DraftStep[], after: DraftStep[]): DraftStep
       if (o.executor && s.executor === undefined) s = { ...s, executor: o.executor };
       if (o.tools?.length && !s.tools?.length) s = { ...s, tools: o.tools };
       if (o.fanOut?.enabled && !s.fanOut) s = { ...s, fanOut: o.fanOut };
+      if (o.goal && o.goal.trim() && !s.goal?.trim()) s = { ...s, goal: o.goal };
+      if (o.acceptance && o.acceptance.some((x) => x.trim()) && !(s.acceptance ?? []).some((x) => x.trim())) {
+        s = { ...s, acceptance: o.acceptance };
+      }
+      if (o.executionStyle && s.executionStyle === undefined) s = { ...s, executionStyle: o.executionStyle };
     }
     return o && o.detail.length > DETAIL_SHOWN && o.detail.slice(0, DETAIL_SHOWN).trim() === s.detail.trim() ? { ...s, detail: o.detail } : s;
   });
@@ -41,7 +40,7 @@ export function diffSteps(before: DraftStep[], after: DraftStep[]): StepDiff {
   const order = (list: DraftStep[]) => list.map(key).join('\n');
   const added = next.filter((s) => !before.some((b) => key(b) === key(s))).map(key);
   const removed = before.filter((b) => !next.some((s) => key(b) === key(s))).map(key);
-  const changed = next.filter((s) => { const o = before.find((b) => key(b) === key(s)); return !!o && !same(o, s); }).map(key);
+  const changed = next.filter((s) => { const o = before.find((b) => key(b) === key(s)); return !!o && stepFieldChanges(o, s).length > 0; }).map(key);
   // 只调了先后顺序也算改动。
   if (!added.length && !removed.length && !changed.length && order(before) !== order(next)) changed.push('步骤顺序');
   return { added, changed, removed };

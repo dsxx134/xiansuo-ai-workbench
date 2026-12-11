@@ -1,16 +1,18 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, Copy, Download, RotateCcw, Trash2, WandSparkles } from "lucide-react";
+import { ArrowLeft, Check, Copy, Download, Expand, Loader2, RotateCcw, Trash2, WandSparkles } from "lucide-react";
 import { ConfirmDelete } from "@/components/workbench/ConfirmDelete";
-import { useState } from "react";
+import { ImagePreviewDialog, notifyImageSaveOutcome } from "@/components/workbench/ImagePreviewDialog";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { plainText } from "@/lib/doc-text";
 import { copyText } from "@/lib/clipboard";
+import { copyableDeliverableText } from "@/lib/human-step";
+import { saveImagesToDevice } from "@/lib/image-save";
 import { DocArea } from "@/components/workbench/DocArea";
 import { ResultTools } from "@/components/workbench/PageTools";
 import { aiStream } from "@/lib/ai-stream";
-import { useWorkbench } from "@/lib/workbench-store";
+import { stateOf, useWorkbench } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/results/$id")({
   head: () => ({
@@ -38,11 +40,47 @@ function ResultPage() {
   const [status, setStatus] = useState("");
   const [proposal, setProposal] = useState<{ content: string; note: string } | null>(null);
   const [partial, setPartial] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [savingImages, setSavingImages] = useState(false);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+
+  const attachedImages = useMemo(() => {
+    if (!r?.taskId) return [];
+    const ownerTask = wb.tasks.find((t) => t.id === r.taskId);
+    if (!ownerTask) return [];
+    const st = stateOf(ownerTask);
+    const out = r.stepId ? st.outputs.find((o) => o.stepId === r.stepId) : undefined;
+    const pool = out ? out.items : st.outputs.flatMap((o) => o.items);
+    const matched = pool.find((it) => it.title === r.title && (it.images?.length ?? 0) > 0);
+    return matched?.images ?? [];
+  }, [r?.taskId, r?.stepId, r?.title, wb.tasks]);
+
   if (!r) return <div className="px-8 py-24 text-center text-muted-foreground">没找到这份成果。<Link to="/tasks" className="text-primary">回任务清单</Link></div>;
 
   const client = wb.materials.find((m) => m.id === r.materialId);
   const real = wb.userId && !r.sample;
   const shown = wb.mask(r.content);
+  const handleCopy = async () => {
+    const clean = copyableDeliverableText(shown);
+    if (await copyText(clean)) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+      toast.success("文案已复制（已自动去掉底部发布备注），可直接粘贴发布");
+    } else {
+      toast.error("无法复制，请手动选择文字复制");
+    }
+  };
+  const handleSaveImages = async () => {
+    if (!attachedImages.length || savingImages) return;
+    setSavingImages(true);
+    try {
+      const res = await saveImagesToDevice(attachedImages, { title: wb.mask(r.title) });
+      notifyImageSaveOutcome(res);
+      if (res.outcome === "wechat_longpress") setPreviewIdx(0);
+    } finally {
+      setSavingImages(false);
+    }
+  };
   const revise = async () => {
     if (revising) return;
     setRevising(true); setProposal(null); setPartial(""); setStatus("AI 正在准备…");
@@ -68,12 +106,33 @@ function ResultPage() {
 
       {mode === "view" && (
         <div className="mt-6 flex flex-wrap gap-2">
-          <Button variant="outline" onClick={async () => { if (await copyText(plainText(shown))) toast.success("已复制为纯文字，可以直接粘贴发布"); else toast.error("无法复制，请手动选择文字复制"); }}><Copy className="size-4" />复制</Button>
+          <Button data-testid="result-copy-btn" onClick={() => void handleCopy()}>
+            {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+            {copied ? "已复制文案" : "一键复制文案"}
+          </Button>
+          {attachedImages.length > 0 && (
+            <>
+              <Button variant="outline" data-testid="result-preview-images-btn" onClick={() => setPreviewIdx(0)}>
+                <Expand className="size-4" />
+                {attachedImages.length === 1 ? "一键预览图片" : `预览 ${attachedImages.length} 张图`}
+              </Button>
+              <Button
+                variant="outline"
+                data-testid="result-save-images-btn"
+                disabled={savingImages}
+                onClick={() => void handleSaveImages()}
+                className="border-primary/40 bg-primary-soft/35 text-primary hover:bg-primary-soft/65"
+              >
+                {savingImages ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+                {savingImages ? "保存中…" : attachedImages.length === 1 ? "一键保存图片" : `一键保存 ${attachedImages.length} 张图`}
+              </Button>
+            </>
+          )}
           <Button variant="outline" onClick={download}><Download className="size-4" />导出文档</Button>
           {real && !wb.demoMode && <Button variant="outline" onClick={() => { setDraft(r.content); setMode("edit"); }}>修改</Button>}
           {real && !wb.demoMode && <Button variant="outline" onClick={() => { setProposal(null); setMode("ask"); }}><WandSparkles className="size-4" />让 AI 改</Button>}
           {wb.tasks.some((t) => t.id === r.taskId) && <Button variant="outline" onClick={() => navigate({ to: "/tasks/$id", params: { id: r.taskId } })}>回到这件事</Button>}
-          <Button onClick={() => { wb.setComposer(`参考之前的成果「${r.title}」，再做一份：`); void navigate({ to: "/" }); }}><RotateCcw className="size-4" />据此再做一件事</Button>
+          <Button variant="outline" onClick={() => { wb.setComposer(`参考之前的成果「${r.title}」，再做一份：`); void navigate({ to: "/" }); }}><RotateCcw className="size-4" />据此再做一件事</Button>
           {real && <ConfirmDelete title={`删除成果「${wb.mask(r.title)}」？`} trigger={<Button variant="ghost" className="text-muted-foreground hover:text-destructive"><Trash2 className="size-4" />删除</Button>}
             onConfirm={async () => { const ok = await wb.removeResult(r.id); if (ok) { toast.success("已删除这份成果"); void navigate({ to: "/tasks" }); } return ok; }}>
             <p>只删这一份成果，删除后不能恢复。</p>
@@ -116,7 +175,34 @@ function ResultPage() {
         </div>
       )}
 
+      {mode !== "edit" && attachedImages.length > 0 && (
+        <div className="mt-5 flex flex-wrap gap-2.5" data-testid="result-images">
+          {attachedImages.map((im, i) => (
+            <button
+              key={`${im.name}-${i}`}
+              type="button"
+              onClick={() => setPreviewIdx(i)}
+              aria-label={`预览配图 ${im.name}`}
+              className="group relative size-24 overflow-hidden rounded-xl border border-border bg-muted/30 transition-all hover:border-primary/60"
+            >
+              <img src={im.dataUrl} alt={im.name} className="size-full object-cover transition-transform duration-200 group-hover:scale-105" />
+              <span aria-hidden="true" className="pointer-events-none absolute bottom-1 right-1 inline-flex size-5 items-center justify-center rounded-md bg-black/55 text-white">
+                <Expand className="size-3" />
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {mode !== "edit" && <DocArea value={shown} className="mt-6" label="成果内容" />}
+
+      <ImagePreviewDialog
+        images={attachedImages}
+        index={previewIdx}
+        title={wb.mask(r.title)}
+        onClose={() => setPreviewIdx(null)}
+        onIndexChange={setPreviewIdx}
+      />
     </div>
   );
 }

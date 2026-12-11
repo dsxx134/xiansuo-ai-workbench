@@ -1,25 +1,25 @@
 // 全工作台快照包服务端导出、水位计算、预览与状态收敛导入引擎：
 // 严格沿用 caller.db（由数据库 RLS / owner_id 隔离），绝不导出密钥/会话；
-// 支持离线 .xiansuo.zip 的只增不删导入（append_only）与云端双向状态收敛（converge）。
+// 实体规划与落库委派给 src/lib/sync/registry.ts，所有乐观锁更新均通过 .select('id') 校验并抛出 SyncConflictError。
 import { gunzipSync } from 'node:zlib';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import type { Database, Json } from '@/integrations/supabase/types';
+import type { Database } from '@/integrations/supabase/types';
 import type { Caller } from './caller.server';
 import { serverAuthMode } from './hosting';
-import { contentFingerprint, type BackupKind } from './kb-backup';
-import { cleanCategory } from './knowledge';
-import { kbShape } from './settings-shape';
-import { mergeSyncTombstones, type SyncTombstone } from './sync-tombstones';
-import { normalizeSteps, stepSchema, upgradeState } from './workbench-engine';
+import { contentFingerprint } from './kb-backup';
+import { mutateKb } from './kb-settings.server';
+import { checkRateLimit, rateLimitResponse, readBoundedBytes, readBoundedJson } from './rate-limit.server';
+import { kbShape, syncedKbSignature } from './settings-shape';
+import { applyAllSyncEntities, exportAllSyncEntities } from './sync/registry';
 import {
-  conflictKey,
-  planWorkspaceBundleImport,
+  SyncConflictError,
+  asKind,
   playbookStepsFingerprint,
   resultIdentityFingerprint,
+  sanitizeMemorySource,
   taskIdentityFingerprint,
   workspaceBundleSchema,
-  type BundleMaterial,
   type BundleMemory,
   type BundlePlaybook,
   type BundleResult,
@@ -27,16 +27,18 @@ import {
   type BundleTask,
   type ExistingMaterialRef,
   type ExistingWorkspaceState,
+  type LoadedMaterialRow,
+  type LoadedWorkspaceSnapshot,
   type PlanImportOptions,
+  type SyncApplyContext,
   type WorkspaceBundle,
   type WorkspaceImportPreview,
-} from './workspace-bundle';
+} from './sync/types';
+import { mergeSyncTombstones, type SyncTombstone } from './sync-tombstones';
+import { stepSchema, upgradeState } from './workbench-engine';
+import { exportPrimaryEngineForBundle, planWorkspaceBundleImport } from './workspace-bundle';
 
-const asJson = (v: unknown): NonNullable<Json> => JSON.parse(JSON.stringify(v));
-const asKind = (k: string): BackupKind => (k === 'business' || k === 'client' ? k : 'knowledge');
-const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const isUuid = (s?: string | null): s is string => Boolean(s && UUID_RE.test(s.trim()));
+export { SyncConflictError };
 
 export async function resolveSyncCaller(request: Request): Promise<Caller | null> {
   const { verifySyncBearer } = await import('@/cloud/oauth-server.server');
@@ -57,7 +59,7 @@ export async function computeWorkspaceWatermark(
     db.from('workbench_skills').select('updated_at', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
     db.from('workbench_results').select('created_at', { count: 'exact' }).order('created_at', { ascending: false }).limit(1),
     db.from('workbench_memories').select('updated_at,status', { count: 'exact' }).order('updated_at', { ascending: false }).limit(1),
-    db.from('workbench_settings').select('updated_at').maybeSingle(),
+    db.from('workbench_settings').select('kb').maybeSingle(),
   ]);
   for (const r of [tasks, mats, pbs, skills, res, mems, st]) {
     if (r.error) throw new Error(r.error.message);
@@ -65,6 +67,7 @@ export async function computeWorkspaceWatermark(
   const pbSig = (pbs.data ?? [])
     .map((p) => `${p.revision ?? 0}:${p.current_version ?? 1}:${p.status ?? 'trial'}`)
     .join(',');
+  const kbSig = syncedKbSignature(kbShape.parse(st.data?.kb ?? {}));
   return [
     `${tasks.count ?? 0}:${tasks.data?.[0]?.updated_at ?? ''}:${tasks.data?.[0]?.revision ?? 0}`,
     `${mats.count ?? 0}:${mats.data?.[0]?.updated_at ?? ''}:${(mats.data?.[0] as { deleted_at?: string | null } | undefined)?.deleted_at ?? ''}`,
@@ -72,7 +75,7 @@ export async function computeWorkspaceWatermark(
     `${skills.count ?? 0}:${skills.data?.[0]?.updated_at ?? ''}`,
     `${res.count ?? 0}:${res.data?.[0]?.created_at ?? ''}`,
     `${mems.count ?? 0}:${mems.data?.[0]?.updated_at ?? ''}:${mems.data?.[0]?.status ?? ''}`,
-    st.data?.updated_at ?? '',
+    kbSig,
   ].join('|');
 }
 
@@ -83,21 +86,17 @@ export async function recordSyncTombstones(
 ): Promise<void> {
   if (!entries.length) return;
   try {
-    const st = await db.from('workbench_settings').select('kb').maybeSingle();
-    const kb = kbShape.parse(st.data?.kb ?? {});
-    const nextTombstones = mergeSyncTombstones(kb.syncTombstones, entries);
-    await db
-      .from('workbench_settings')
-      .upsert(
-        { owner_id: userId, kb: asJson({ ...kb, syncTombstones: nextTombstones }), updated_at: new Date().toISOString() },
-        { onConflict: 'owner_id' },
-      );
+    await mutateKb(db, userId, (kb) => ({
+      patch: { syncTombstones: mergeSyncTombstones(kb.syncTombstones, entries) },
+      result: undefined,
+      touchUpdatedAt: true,
+    }));
   } catch {
     // 墓碑记录失败不阻断主删除流程
   }
 }
 
-async function loadExistingState(caller: Caller) {
+async function loadExistingState(caller: Caller): Promise<LoadedWorkspaceSnapshot> {
   const { db } = caller;
   const [matRes, pbRes, verRes, skillRes, memRes, taskRes, resRes, stRes] = await Promise.all([
     db
@@ -121,7 +120,7 @@ async function loadExistingState(caller: Caller) {
       .limit(200),
     db
       .from('workbench_memories')
-      .select('id,rule,said,rationale,status,confirmed_at,enabled,target,category,playbook_title,step_title,target_ref,source,evidence,updated_at')
+      .select('id,rule,said,rationale,status,confirmed_at,enabled,target,category,playbook_title,step_id,step_title,target_ref,source,evidence,updated_at')
       .order('updated_at', { ascending: false })
       .limit(2000),
     db
@@ -131,7 +130,7 @@ async function loadExistingState(caller: Caller) {
       .limit(2000),
     db
       .from('workbench_results')
-      .select('id,task_id,title,kind,summary,content,sample,created_at')
+      .select('id,task_id,step_id,material_id,title,kind,summary,content,sample,created_at')
       .eq('sample', false)
       .order('created_at', { ascending: false })
       .limit(3000),
@@ -145,21 +144,7 @@ async function loadExistingState(caller: Caller) {
   const kb = kbShape.parse(stRes.data?.kb ?? {});
   const sysIds = new Set(Object.values(kb.systemDefaultSops ?? {}).filter((x): x is string => !!x));
 
-  const allMaterials = (matRes.data ?? []) as unknown as {
-    id: string;
-    kind: string;
-    title: string;
-    category: string;
-    proposed_category?: string | null;
-    path: string;
-    source: string;
-    content: string;
-    alias: string;
-    real_name: string;
-    updated_at: string;
-    deleted_at?: string | null;
-  }[];
-
+  const allMaterials = (matRes.data ?? []) as unknown as LoadedMaterialRow[];
   const rawMaterials = allMaterials.filter((m) => !m.deleted_at);
   const trashedRawMaterials = allMaterials.filter((m) => Boolean(m.deleted_at));
 
@@ -224,9 +209,10 @@ async function loadExistingState(caller: Caller) {
         m.target === 'sop' || m.target === 'knowledge' || m.target === 'skill' ? m.target : 'preference',
       category: m.category ?? '其他',
       playbook_title: m.playbook_title ?? '',
+      step_id: m.step_id ?? '',
       step_title: m.step_title ?? '',
       target_ref: m.target_ref ?? '',
-      source: m.source ?? 'sync',
+      source: sanitizeMemorySource(m.source),
       evidence: m.evidence ?? null,
       updated_at: m.updated_at ?? '',
     }));
@@ -255,6 +241,8 @@ async function loadExistingState(caller: Caller) {
     id: r.id,
     task_id: r.task_id ?? '',
     task_title: r.task_id ? (taskTitleById.get(r.task_id) ?? '') : '',
+    step_id: r.step_id ?? '',
+    material_id: r.material_id ?? null,
     title: r.title,
     kind: r.kind ?? '文档',
     summary: r.summary ?? '',
@@ -262,7 +250,7 @@ async function loadExistingState(caller: Caller) {
     created_at: r.created_at ?? '',
   }));
 
-  const toMaterialRef = (m: (typeof allMaterials)[number]): ExistingMaterialRef => ({
+  const toMaterialRef = (m: LoadedMaterialRow): ExistingMaterialRef => ({
     id: m.id,
     kind: asKind(m.kind),
     title: m.title,
@@ -316,6 +304,7 @@ async function loadExistingState(caller: Caller) {
       rationale: m.rationale,
       category: m.category,
       playbook_title: m.playbook_title,
+      step_id: m.step_id,
       step_title: m.step_title,
       target_ref: m.target_ref,
       confirmed_at: m.confirmed_at,
@@ -342,6 +331,7 @@ async function loadExistingState(caller: Caller) {
     dupOk: kb.dupOk,
     taskMeta: kb.taskMeta,
     tombstones: kb.syncTombstones,
+    primaryEngine: exportPrimaryEngineForBundle(kb.bridge.primaryEngine, kb.bridge.devices),
   };
 
   return {
@@ -363,39 +353,13 @@ async function loadExistingState(caller: Caller) {
 export async function exportWorkspaceBundle(caller: Caller): Promise<WorkspaceBundle> {
   const loaded = await loadExistingState(caller);
   const mode = serverAuthMode();
-  const toBundleMat = (m: (typeof loaded.allMaterials)[number]): BundleMaterial => ({
-    id: m.id,
-    kind: asKind(m.kind),
-    title: m.title,
-    category: cleanCategory(m.category ?? ''),
-    proposed_category: m.proposed_category?.trim() ? cleanCategory(m.proposed_category) : null,
-    content: m.content,
-    source: m.source ?? '',
-    path: m.path ?? '',
-    alias: m.alias ?? '',
-    real_name: m.real_name ?? '',
-    updated_at: m.updated_at ?? '',
-    deleted_at: m.deleted_at ?? null,
-  });
-
+  const exported = exportAllSyncEntities(loaded);
   return workspaceBundleSchema.parse({
     version: 1,
     exportedAt: new Date().toISOString(),
     sourceEdition: mode === 'local' || mode === 'cloud' || mode === 'wechat' ? mode : 'unknown',
     deviceLabel: mode === 'local' ? '本地设备' : '云端',
-    folders: loaded.kb.folders,
-    materials: loaded.rawMaterials.filter((m) => m.content?.trim()).map(toBundleMat),
-    trashedMaterials: loaded.trashedRawMaterials.filter((m) => m.content?.trim()).map(toBundleMat),
-    playbooks: loaded.playbooks,
-    skills: loaded.skills,
-    memories: loaded.memories,
-    tasks: loaded.tasks,
-    results: loaded.results,
-    conflicts: loaded.kb.conflicts,
-    conflictMutedPairs: loaded.kb.conflictMutedPairs,
-    dupOk: loaded.kb.dupOk,
-    taskMeta: loaded.kb.taskMeta,
-    tombstones: loaded.kb.syncTombstones,
+    ...exported,
   });
 }
 
@@ -419,436 +383,32 @@ export async function applyWorkspaceBundleImport(
   const plan = planWorkspaceBundleImport(bundle, loaded.existing, opts);
   const { db, userId } = caller;
 
-  // 1a. 活跃资料新增（保留跨端统一 UUID，避免 path 撞车）
-  const takenPaths = new Set(loaded.rawMaterials.filter((m) => m.path).map((m) => m.path));
-  const existingMatIds = new Set(loaded.allMaterials.map((m) => m.id));
-  for (let i = 0; i < plan.materialsToInsert.length; i += 40) {
-    const chunk = plan.materialsToInsert.slice(i, i + 40).map((item) => {
-      let nextPath = item.path.trim();
-      if (nextPath) {
-        if (takenPaths.has(nextPath)) nextPath = '';
-        else takenPaths.add(nextPath);
-      }
-      const keepId = isUuid(item.id) && !existingMatIds.has(item.id) ? item.id : undefined;
-      if (keepId) existingMatIds.add(keepId);
-      return {
-        ...(keepId ? { id: keepId } : {}),
-        owner_id: userId,
-        kind: item.kind,
-        title: item.title,
-        category: cleanCategory(item.category),
-        ...(item.proposed_category ? { proposed_category: cleanCategory(item.proposed_category) } : {}),
-        content: item.content,
-        source: item.source || '全工作台同步导入',
-        path: nextPath,
-        alias: item.alias,
-        real_name: item.real_name,
-        ...(item.updated_at ? { updated_at: item.updated_at } : {}),
-      };
-    });
-    const r = await db.from('workbench_materials').insert(chunk);
-    if (r.error) throw new Error('导入知识库资料失败，请重试');
-  }
-
-  // 1b. 资料原地更新 / 恢复 / 移入回收站
-  const matById = new Map(loaded.allMaterials.map((m) => [m.id, m]));
-  for (const upd of plan.materialsToUpdate) {
-    const cur = matById.get(upd.id);
-    const patch: Record<string, unknown> = { updated_at: upd.updated_at };
-    if (upd.title !== undefined) patch['title'] = upd.title;
-    if (upd.category !== undefined) patch['category'] = cleanCategory(upd.category);
-    if (upd.proposed_category !== undefined) patch['proposed_category'] = upd.proposed_category;
-    if (upd.content !== undefined) patch['content'] = upd.content;
-    if (upd.alias !== undefined) patch['alias'] = upd.alias;
-    if (upd.real_name !== undefined) patch['real_name'] = upd.real_name;
-    if (upd.source !== undefined) patch['source'] = upd.source;
-    if (upd.deleted_at !== undefined) patch['deleted_at'] = upd.deleted_at;
-    // 从回收站恢复时如原 path 已被别的活跃资料占用，清空 path 避免撞唯一索引
-    if (upd.isRestore && cur?.path && takenPaths.has(cur.path)) {
-      patch['path'] = '';
-    } else if (upd.isRestore && cur?.path) {
-      takenPaths.add(cur.path);
-    }
-    const r = await db.from('workbench_materials').update(patch as never).eq('id', upd.id);
-    if (r.error) throw new Error('同步更新知识库资料失败，请重试');
-  }
-
-  // 2a. Skills 新增 / 原地更新 / 墓碑删除（先落 Skill，便于后续 SOP 步骤里的 Skill UUID 重映射）
-  const existingSkillIds = new Set(loaded.skills.map((s) => s.id));
-  const skillIdByNormName = new Map<string, string>(loaded.skills.map((s) => [norm(s.name), s.id]));
-  const skillIdByOldId = new Map<string, string>();
-  for (const sk of bundle.skills) {
-    const targetId = skillIdByNormName.get(norm(sk.name));
-    if (sk.id && targetId) skillIdByOldId.set(sk.id, targetId);
-  }
-  for (const sk of plan.skillsToInsert) {
-    const keepId = isUuid(sk.id) && !existingSkillIds.has(sk.id) ? sk.id : undefined;
-    const r = await db
-      .from('workbench_skills')
-      .insert({
-        ...(keepId ? { id: keepId } : {}),
-        owner_id: userId,
-        name: sk.name,
-        description: sk.description,
-        content: sk.content,
-        ...(sk.updated_at ? { updated_at: sk.updated_at } : {}),
-      })
-      .select('id')
-      .single();
-    if (r.error || !r.data) throw new Error(`导入 Skill《${sk.name}》失败`);
-    existingSkillIds.add(r.data.id);
-    skillIdByNormName.set(norm(sk.name), r.data.id);
-    if (sk.id) skillIdByOldId.set(sk.id, r.data.id);
-  }
-
-  for (const upd of plan.skillsToUpdate) {
-    const r = await db
-      .from('workbench_skills')
-      .update({
-        name: upd.name,
-        description: upd.description,
-        content: upd.content,
-        updated_at: upd.updated_at,
-      })
-      .eq('id', upd.id);
-    if (r.error) throw new Error(`同步更新 Skill《${upd.name}》失败`);
-    skillIdByNormName.set(norm(upd.name), upd.id);
-  }
-
-  if (plan.skillIdsToDelete.length) {
-    const dr = await db.from('workbench_skills').delete().in('id', plan.skillIdsToDelete);
-    if (dr.error) throw new Error('同步清理已删除 Skill 失败');
-  }
-
-  // 3a. SOP + 版本新增（两阶段：先建 playbook 行汇总 pbIdByOldId，再落版本以便步骤里的 fanOut.targetPlaybookId 与 Skill ID 完整重映射）
-  const pbIdByNormTitle = new Map<string, string>();
-  const existingPbIds = new Set<string>();
-  for (const [id, title] of loaded.pbTitleById) {
-    pbIdByNormTitle.set(norm(title), id);
-    existingPbIds.add(id);
-  }
-  const pbIdByOldId = new Map<string, string>();
-  for (const pb of bundle.playbooks) {
-    const hit = pbIdByNormTitle.get(norm(pb.title));
-    if (pb.id && hit) pbIdByOldId.set(pb.id, hit);
-  }
-
-  const insertedPlaybooks: { pb: (typeof plan.playbooksToInsert)[number]; newPbId: string }[] = [];
-  for (const pb of plan.playbooksToInsert) {
-    const keepId = isUuid(pb.id) && !existingPbIds.has(pb.id) ? pb.id : undefined;
-    const ins = await db
-      .from('workbench_playbooks')
-      .insert({
-        ...(keepId ? { id: keepId } : {}),
-        owner_id: userId,
-        title: pb.title,
-        purpose: pb.purpose,
-        status: pb.status,
-        current_version: pb.current_version,
-        revision: pb.revision,
-      })
-      .select('id')
-      .single();
-    if (ins.error || !ins.data) throw new Error(`导入 SOP《${pb.title}》失败`);
-    const newPbId = ins.data.id;
-    existingPbIds.add(newPbId);
-    pbIdByNormTitle.set(norm(pb.title), newPbId);
-    if (pb.id) pbIdByOldId.set(pb.id, newPbId);
-    insertedPlaybooks.push({ pb, newPbId });
-  }
-
-  const remapSkillRef = (ref: { id: string; name: string } | { dir: string; name: string }) => {
-    if ('dir' in ref) return ref;
-    const mapped = skillIdByOldId.get(ref.id) ?? skillIdByNormName.get(norm(ref.name));
-    return mapped ? { ...ref, id: mapped } : ref;
-  };
-  const remapVersionSteps = (rawSteps: (typeof plan.playbooksToInsert)[number]['versions'][number]['steps']) => {
-    const normList = rawSteps.length ? normalizeSteps(rawSteps) : rawSteps;
-    return normList.map((st) => {
-      const nextSkill = st.skill ? remapSkillRef(st.skill) : null;
-      const nextSkills = st.skills?.length ? st.skills.map(remapSkillRef) : undefined;
-      const nextFanOut = st.fanOut
-        ? {
-            ...st.fanOut,
-            targetPlaybookId: st.fanOut.targetPlaybookId
-              ? (pbIdByOldId.get(st.fanOut.targetPlaybookId)
-                ?? (st.fanOut.targetPlaybookTitle ? pbIdByNormTitle.get(norm(st.fanOut.targetPlaybookTitle)) : undefined)
-                ?? st.fanOut.targetPlaybookId)
-              : null,
-            targetSkills: st.fanOut.targetSkills.map(remapSkillRef),
-          }
-        : undefined;
-      return {
-        ...st,
-        skill: nextSkill,
-        ...(nextSkills ? { skills: nextSkills } : {}),
-        ...(nextFanOut ? { fanOut: nextFanOut } : {}),
-      };
-    });
+  const ctx: SyncApplyContext = {
+    db,
+    userId,
+    bundle,
+    loaded,
+    mutateKb,
+    takenPaths: new Set(loaded.rawMaterials.filter((m) => m.path).map((m) => m.path)),
+    materialIdByOldId: new Map<string, string>(),
+    knownMaterialIds: new Set(loaded.allMaterials.map((m) => m.id)),
+    skillIdByOldId: new Map<string, string>(),
+    skillIdByNormName: new Map<string, string>(),
+    pbIdByOldId: new Map<string, string>(),
+    pbIdByNormTitle: new Map<string, string>(),
+    taskIdByOldId: new Map<string, string>(),
+    taskIdByNormTitle: new Map<string, string>(),
+    settingsDirty: false,
   };
 
-  for (const { pb, newPbId } of insertedPlaybooks) {
-    const verRows = pb.versions.map((v) => ({
-      owner_id: userId,
-      playbook_id: newPbId,
-      version: v.version,
-      steps: asJson(remapVersionSteps(v.steps)),
-      change_note: v.change_note || '全工作台同步导入',
-      ...(v.created_at ? { created_at: v.created_at } : {}),
-    }));
-    const vr = await db.from('workbench_versions').insert(verRows);
-    if (vr.error) throw new Error(`导入 SOP《${pb.title}》版本失败`);
-  }
+  await applyAllSyncEntities(ctx, plan);
 
-  // 3b. SOP 版本链原地升级与状态收敛（带乐观 revision 校验，步骤经 normalizeSteps 守住高风险确认红线）
-  for (const upd of plan.playbooksToUpdate) {
-    if (upd.versionsToInsert.length) {
-      const verRows = upd.versionsToInsert.map((v) => ({
-        owner_id: userId,
-        playbook_id: upd.id,
-        version: v.version,
-        steps: asJson(remapVersionSteps(v.steps)),
-        change_note: v.change_note || '跨端同步版本',
-        ...(v.created_at ? { created_at: v.created_at } : {}),
-      }));
-      const vr = await db.from('workbench_versions').insert(verRows);
-      if (vr.error) throw new Error('同步 SOP 缺失版本失败');
-    }
-    const pr = await db
-      .from('workbench_playbooks')
-      .update({
-        purpose: upd.purpose,
-        status: upd.status,
-        current_version: upd.current_version,
-        revision: upd.revision,
-      })
-      .eq('id', upd.id)
-      .eq('revision', upd.expectedRevision);
-    if (pr.error) throw new Error('同步更新 SOP 状态失败');
-  }
-
-  // 3c. SOP 墓碑删除
-  if (plan.playbookIdsToDelete.length) {
-    const dr = await db.from('workbench_playbooks').delete().in('id', plan.playbookIdsToDelete);
-    if (dr.error) throw new Error('同步清理已删除 SOP 失败');
-  }
-
-  // 4a. 记忆偏好新增
-  const existingMemIds = new Set(loaded.memories.map((m) => m.id).filter(Boolean));
-  if (plan.memoriesToInsert.length) {
-    for (let i = 0; i < plan.memoriesToInsert.length; i += 50) {
-      const chunk = plan.memoriesToInsert.slice(i, i + 50).map((m) => {
-        const keepId = isUuid(m.id) && !existingMemIds.has(m.id) ? m.id : undefined;
-        if (keepId) existingMemIds.add(keepId);
-        return {
-          ...(keepId ? { id: keepId } : {}),
-          owner_id: userId,
-          rule: m.rule,
-          said: m.said,
-          rationale: m.rationale,
-          status: m.status,
-          ...(m.confirmed_at ? { confirmed_at: m.confirmed_at } : {}),
-          enabled: m.status === 'dismissed' ? false : m.enabled,
-          target: m.target,
-          category: m.category,
-          playbook_id: m.playbook_title ? (pbIdByNormTitle.get(norm(m.playbook_title)) ?? null) : null,
-          playbook_title: m.playbook_title,
-          step_title: m.step_title,
-          target_ref: m.target_ref,
-          source: m.source || 'sync',
-          ...(m.evidence !== null && m.evidence !== undefined ? { evidence: asJson(m.evidence) } : {}),
-          ...(m.updated_at ? { updated_at: m.updated_at } : {}),
-        };
-      });
-      const r = await db.from('workbench_memories').insert(chunk);
-      if (r.error) throw new Error('导入写作偏好与调优记录失败');
-    }
-  }
-
-  // 4b. 记忆偏好单调状态收敛原地更新
-  for (const upd of plan.memoriesToUpdate) {
-    const r = await db
-      .from('workbench_memories')
-      .update({
-        rule: upd.rule,
-        said: upd.said,
-        rationale: upd.rationale,
-        status: upd.status,
-        confirmed_at: upd.confirmed_at,
-        enabled: upd.enabled,
-        category: upd.category,
-        playbook_id: upd.playbook_title ? (pbIdByNormTitle.get(norm(upd.playbook_title)) ?? null) : null,
-        playbook_title: upd.playbook_title,
-        step_title: upd.step_title,
-        target_ref: upd.target_ref,
-        updated_at: upd.updated_at,
-      })
-      .eq('id', upd.id);
-    if (r.error) throw new Error('同步更新写作偏好状态失败');
-  }
-
-  // 4c. 记忆墓碑删除
-  if (plan.memoryIdsToDelete.length) {
-    const dr = await db.from('workbench_memories').delete().in('id', plan.memoryIdsToDelete);
-    if (dr.error) throw new Error('同步清理已删除记忆失败');
-  }
-
-  // 5a. 非示例任务新增
-  const taskIdByOldId = new Map<string, string>(Object.entries(plan.taskIdRemap));
-  const taskIdByNormTitle = new Map<string, string>();
-  const existingTaskIds = new Set<string>();
-  for (const [id, title] of loaded.taskTitleById) {
-    taskIdByNormTitle.set(norm(title), id);
-    existingTaskIds.add(id);
-  }
-
-  for (const t of plan.tasksToInsert) {
-    const st = upgradeState(t.state);
-    const mappedPbId = t.playbook_title ? (pbIdByNormTitle.get(norm(t.playbook_title)) ?? null) : null;
-    const cleanState = {
-      ...st,
-      sample: false,
-      ...(mappedPbId ? { playbookId: mappedPbId } : { playbookId: null }),
-    };
-    const keepId = isUuid(t.id) && !existingTaskIds.has(t.id) ? t.id : undefined;
-    const ins = await db
-      .from('workbench_tasks')
-      .insert({
-        ...(keepId ? { id: keepId } : {}),
-        owner_id: userId,
-        title: t.title,
-        state: asJson(cleanState),
-        revision: t.revision,
-        project: t.project,
-        priority: t.priority,
-        horizon: t.horizon,
-        ...(t.created_at ? { created_at: t.created_at } : {}),
-        ...(t.updated_at ? { updated_at: t.updated_at } : {}),
-      })
-      .select('id')
-      .single();
-    if (ins.error || !ins.data) throw new Error(`导入任务「${t.title}」失败`);
-    existingTaskIds.add(ins.data.id);
-    if (t.id) taskIdByOldId.set(t.id, ins.data.id);
-    taskIdByNormTitle.set(norm(t.title), ins.data.id);
-  }
-
-  // 5b. 任务进度原地更新
-  for (const upd of plan.tasksToUpdate) {
-    const st = upgradeState(upd.state);
-    const mappedPbId = upd.playbook_title ? (pbIdByNormTitle.get(norm(upd.playbook_title)) ?? null) : null;
-    const cleanState = {
-      ...st,
-      sample: false,
-      ...(mappedPbId ? { playbookId: mappedPbId } : { playbookId: st.playbookId ?? null }),
-    };
-    const r = await db
-      .from('workbench_tasks')
-      .update({
-        title: upd.title,
-        state: asJson(cleanState),
-        revision: upd.revision,
-        project: upd.project,
-        priority: upd.priority,
-        horizon: upd.horizon,
-        updated_at: upd.updated_at,
-      })
-      .eq('id', upd.id)
-      .eq('revision', upd.expectedRevision);
-    if (r.error) throw new Error(`同步更新任务「${upd.title}」失败`);
-  }
-
-  // 5c. 任务墓碑删除（统一走原子 owner-scoped SQL 函数 delete_workbench_tasks）
-  if (plan.taskIdsToDelete.length) {
-    const dr = await db.rpc('delete_workbench_tasks', { p_ids: plan.taskIdsToDelete, p_with_files: false });
-    if (dr.error) throw new Error('同步清理已删除任务失败');
-  }
-
-  // 6. 历史成果新增
-  const existingResultIds = new Set(loaded.results.map((r) => r.id));
-  if (plan.resultsToInsert.length) {
-    for (let i = 0; i < plan.resultsToInsert.length; i += 40) {
-      const chunk = plan.resultsToInsert.slice(i, i + 40).map((r) => {
-        const linkedTaskId =
-          (r.task_id ? taskIdByOldId.get(r.task_id) : undefined)
-          ?? (r.task_title ? taskIdByNormTitle.get(norm(r.task_title)) : undefined)
-          ?? null;
-        const keepId = isUuid(r.id) && !existingResultIds.has(r.id) ? r.id : undefined;
-        if (keepId) existingResultIds.add(keepId);
-        return {
-          ...(keepId ? { id: keepId } : {}),
-          owner_id: userId,
-          task_id: linkedTaskId,
-          title: r.title,
-          kind: r.kind,
-          summary: r.summary,
-          content: r.content,
-          sample: false,
-          ...(r.created_at ? { created_at: r.created_at } : {}),
-        };
-      });
-      const ins = await db.from('workbench_results').insert(chunk);
-      if (ins.error) throw new Error('导入历史成果失败');
-    }
-  }
-
-  // 7. 仅在设置字段确实变化时合并写回 workbench_settings.kb（避免无变更时刷新水位引发循环同步）
-  const remappedTaskMeta: Record<string, (typeof plan.taskMetaToMerge)[string]> = {};
-  for (const [rawId, meta] of Object.entries(plan.taskMetaToMerge)) {
-    const tid = taskIdByOldId.get(rawId) ?? rawId;
-    const mappedParent = meta.parentId ? (taskIdByOldId.get(meta.parentId) ?? meta.parentId) : meta.parentId;
-    const mappedOrigin = meta.fanOutOrigin
-      ? {
-          ...meta.fanOutOrigin,
-          sourceTaskId: taskIdByOldId.get(meta.fanOutOrigin.sourceTaskId) ?? meta.fanOutOrigin.sourceTaskId,
-        }
-      : meta.fanOutOrigin;
-    remappedTaskMeta[tid] = {
-      ...meta,
-      ...(mappedParent !== undefined ? { parentId: mappedParent } : {}),
-      ...(mappedOrigin !== undefined ? { fanOutOrigin: mappedOrigin } : {}),
-    };
-  }
-  const tombstonesChanged =
-    JSON.stringify(plan.tombstonesMerged) !== JSON.stringify(loaded.kb.syncTombstones);
-
-  const settingsDirty =
-    plan.foldersToAdd.length > 0
-    || plan.conflictsToAdd.length > 0
-    || plan.conflictsToUpdate.length > 0
-    || plan.conflictMutedPairsToAdd.length > 0
-    || plan.dupOkToAdd.length > 0
-    || Object.keys(remappedTaskMeta).length > 0
-    || tombstonesChanged;
-
-  if (settingsDirty) {
-    const nextFolders = [...new Set([...loaded.kb.folders, ...plan.foldersToAdd])].slice(0, 300);
-    const updateByKey = new Map(plan.conflictsToUpdate.map((c) => [conflictKey(c), c]));
-    const updatedConflicts = loaded.kb.conflicts.map((c) => updateByKey.get(conflictKey(c)) ?? c);
-    const nextConflicts = [...updatedConflicts, ...plan.conflictsToAdd].slice(0, 200);
-    const nextMuted = [...new Set([...loaded.kb.conflictMutedPairs, ...plan.conflictMutedPairsToAdd])].slice(0, 200);
-    const nextDupOk = [...new Set([...loaded.kb.dupOk, ...plan.dupOkToAdd])].slice(0, 500);
-    const nextTaskMeta = { ...loaded.kb.taskMeta, ...remappedTaskMeta };
-    const nextKb = {
-      ...loaded.kb,
-      folders: nextFolders,
-      conflicts: nextConflicts,
-      conflictMutedPairs: nextMuted,
-      dupOk: nextDupOk,
-      taskMeta: nextTaskMeta,
-      syncTombstones: plan.tombstonesMerged,
-    };
-    await db
-      .from('workbench_settings')
-      .upsert({ owner_id: userId, kb: asJson(nextKb), updated_at: new Date().toISOString() }, { onConflict: 'owner_id' });
-  }
-
-  // 8. 本机模式下若有实质变更则顺手刷新仓外镜像与 Agent 热快照（best-effort）
+  // 本机模式下若有实质变更则顺手刷新仓外镜像与 Agent 热快照（best-effort）
   const hasAnyMutation =
     plan.preview.totalAdded > 0
     || plan.preview.totalUpdated > 0
     || plan.preview.totalDeleted > 0
-    || settingsDirty;
+    || ctx.settingsDirty;
 
   if (serverAuthMode() === 'local' && hasAnyMutation) {
     const [{ mirrorIfLocal }, { refreshLocalAgentSnapshotSafe }] = await Promise.all([
@@ -864,15 +424,27 @@ export async function applyWorkspaceBundleImport(
 const MAX_SYNC_COMPRESSED_BYTES = 15 * 1024 * 1024;
 const MAX_SYNC_DECOMPRESSED_BYTES = 30 * 1024 * 1024;
 
-// 解析同步接口请求体：兼容普通 JSON 与 Content-Encoding: gzip 压缩体（防御压缩炸弹）。
-export async function decodeSyncRequestJson(request: Request): Promise<unknown> {
+export function checkSyncRateLimit(userId: string): Response | null {
+  const rl = checkRateLimit('sync', userId);
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec, '同步请求过于频繁，请稍后再试');
+  return null;
+}
+
+// 解析同步接口请求体：同时对普通 JSON（30 MB）与 Content-Encoding: gzip 压缩体（压缩前 15 MB / 解压后 30 MB）强制字节硬上限，防御 OOM 与压缩炸弹。
+export async function decodeSyncRequestJson(
+  request: Request,
+  opts?: { maxBytes?: number | undefined; maxCompressedBytes?: number | undefined },
+): Promise<unknown> {
+  const maxBytes = opts?.maxBytes ?? MAX_SYNC_DECOMPRESSED_BYTES;
+  const maxCompressedBytes = opts?.maxCompressedBytes ?? MAX_SYNC_COMPRESSED_BYTES;
   const enc = (request.headers.get('content-encoding') ?? '').toLowerCase();
   const isGzip = enc.split(',').some((part) => part.trim() === 'gzip');
-  if (!isGzip) return request.json();
-  const buf = Buffer.from(await request.arrayBuffer());
-  if (!buf.byteLength || buf.byteLength > MAX_SYNC_COMPRESSED_BYTES) {
+  if (!isGzip) return readBoundedJson(request, maxBytes);
+  const bytes = await readBoundedBytes(request, maxCompressedBytes);
+  if (!bytes.byteLength) {
     throw new Error('同步压缩请求体为空或超过大小限制');
   }
-  const text = gunzipSync(buf, { maxOutputLength: MAX_SYNC_DECOMPRESSED_BYTES }).toString('utf8');
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const text = gunzipSync(buf, { maxOutputLength: maxBytes }).toString('utf8');
   return JSON.parse(text) as unknown;
 }

@@ -1,6 +1,6 @@
 // 知识库统一「从外部同步」四标签弹窗：飞书文档 | 飞书妙记 | 腾讯会议 | 得到大脑（含本机 Whisper 离线兜底）。
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useServerFn } from '@tanstack/react-start';
 import {
   Check,
@@ -15,11 +15,13 @@ import {
   Scissors,
   Search,
   Video,
+  type LucideIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { useKnowledgeIntake, type ExternalImportOutcome } from '@/hooks/use-knowledge-intake';
 import {
   disconnectGetnoteFn,
   getExternalSyncStatusFn,
@@ -33,7 +35,6 @@ import {
   saveGetnoteKeyFn,
   startGetnoteAuthFn,
   startTmeetLoginFn,
-  transcribeLocalAudioFn,
   type ExternalSaveResult,
   type FeishuMinuteItem,
   type GetnoteListItem,
@@ -41,7 +42,7 @@ import {
 } from '@/lib/connectors/external-sync.functions';
 import { startFeishuStep } from '@/lib/connectors/feishu.functions';
 import { useWorkbench } from '@/lib/workbench-store';
-import { FeishuDocsPanel } from './FeishuImport';
+import { FeishuDocsPanel } from './FeishuDocsPanel';
 
 export type ExternalSyncTab = 'feishu-docs' | 'feishu-minutes' | 'tmeet' | 'getnote';
 
@@ -49,6 +50,12 @@ export interface SplitTransferPayload {
   title: string;
   text: string;
   materialId?: string | undefined;
+}
+
+export interface ConnectorListItem {
+  title: string;
+  meta: string;
+  sourceKey: string;
 }
 
 export function ExternalSyncDialog({
@@ -222,6 +229,141 @@ function SyncResultBanner({
   );
 }
 
+// ── 通用外部连接器列表 Tab 渲染器（飞书妙记 / 腾讯会议 / 得到大脑共享） ──
+function ConnectorListTab<T extends ConnectorListItem>({
+  icon: Icon,
+  header,
+  searchSlot,
+  items,
+  keyOf,
+  picked,
+  onTogglePick,
+  loading,
+  loadingText,
+  emptyText,
+  problem,
+  importing,
+  selectionHint,
+  emptySelectionHint,
+  onImport,
+  outcome,
+  onDone,
+  onResetOutcome,
+  onRequestSplit,
+  footerSticky = true,
+}: {
+  icon: LucideIcon;
+  header: ReactNode;
+  searchSlot: ReactNode;
+  items: T[];
+  keyOf: (item: T) => string;
+  picked: Set<string>;
+  onTogglePick: (key: string) => void;
+  loading: boolean;
+  loadingText: string;
+  emptyText: string;
+  problem: string | null;
+  importing: boolean;
+  selectionHint: (count: number) => string;
+  emptySelectionHint: string;
+  onImport: () => void;
+  outcome: ExternalImportOutcome | null;
+  onDone: () => void;
+  onResetOutcome: () => void;
+  onRequestSplit?: ((payload: SplitTransferPayload) => void) | undefined;
+  footerSticky?: boolean;
+}) {
+  const wb = useWorkbench();
+  const syncedSources = useMemo(() => new Set(wb.materials.map((m) => m.source)), [wb.materials]);
+
+  if (outcome) {
+    return (
+      <SyncResultBanner
+        results={outcome.results}
+        failed={outcome.failed}
+        onDone={onDone}
+        onReset={onResetOutcome}
+        onRequestSplit={onRequestSplit}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-3 py-1">
+      {header}
+      {searchSlot}
+      {problem && (
+        <p className="rounded-xl border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground">
+          {problem}
+        </p>
+      )}
+      {loading ? (
+        <p className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" />
+          {loadingText}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="py-4 text-xs text-muted-foreground">{emptyText}</p>
+      ) : (
+        <ul className="space-y-1">
+          {items.map((it) => {
+            const k = keyOf(it);
+            const synced = syncedSources.has(it.sourceKey);
+            return (
+              <li key={k} className="rounded-xl border border-border bg-card px-3 py-2 text-sm hover:bg-muted/40">
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={picked.has(k)}
+                    onChange={() => onTogglePick(k)}
+                    className="mt-1 size-3.5 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 font-medium">
+                      <Icon className="size-3.5 shrink-0 text-primary" />
+                      <span className="truncate">{it.title}</span>
+                      {synced && (
+                        <span className="shrink-0 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-normal text-primary">
+                          已同步 · 点导入可更新
+                        </span>
+                      )}
+                    </p>
+                    {it.meta && <p className="mt-0.5 truncate text-xs text-muted-foreground">{it.meta}</p>}
+                  </div>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div
+        className={
+          footerSticky
+            ? 'sticky bottom-0 -mb-1 flex items-center justify-between gap-3 border-t border-border bg-background pb-1 pt-3'
+            : 'flex items-center justify-between gap-3 border-t border-border pt-3'
+        }
+      >
+        <span className="text-xs text-muted-foreground">
+          {picked.size ? selectionHint(picked.size) : emptySelectionHint}
+        </span>
+        <Button type="button" size="sm" disabled={!picked.size || importing} onClick={onImport}>
+          {importing ? <Loader2 className="size-3.5 animate-spin" /> : null}
+          导入所选记录（{picked.size} 条）
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function toggleKey(setter: React.Dispatch<React.SetStateAction<Set<string>>>, key: string) {
+  setter((old) => {
+    const next = new Set(old);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+}
+
 // ── 飞书妙记 Tab ──
 function FeishuMinutesTab({
   status,
@@ -234,8 +376,7 @@ function FeishuMinutesTab({
   onDone: () => void;
   onRequestSplit?: ((payload: SplitTransferPayload) => void) | undefined;
 }) {
-  const wb = useWorkbench();
-  const qc = useQueryClient();
+  const intake = useKnowledgeIntake();
   const listFn = useServerFn(listFeishuMinutesFn);
   const importFn = useServerFn(importFeishuMinutesFn);
   const startAuth = useServerFn(startFeishuStep);
@@ -249,9 +390,7 @@ function FeishuMinutesTab({
   const [problem, setProblem] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
-  const [outcome, setOutcome] = useState<{ results: ExternalSaveResult[]; failed: { title: string; message: string }[] } | null>(null);
-
-  const syncedSources = useMemo(() => new Set(wb.materials.map((m) => m.source)), [wb.materials]);
+  const [outcome, setOutcome] = useState<ExternalImportOutcome | null>(null);
 
   const loadList = async (opts?: { q?: string; url?: string }) => {
     setLoading(true);
@@ -331,29 +470,15 @@ function FeishuMinutesTab({
     );
   }
 
-  if (outcome) {
-    return (
-      <SyncResultBanner
-        results={outcome.results}
-        failed={outcome.failed}
-        onDone={onDone}
-        onReset={() => { setOutcome(null); setPicked(new Set()); }}
-        onRequestSplit={onRequestSplit}
-      />
-    );
-  }
-
   const runImport = async () => {
     const selected = items.filter((it) => picked.has(it.token));
     if (!selected.length) return;
     setImporting(true);
     try {
-      const res = await importFn({
-        data: { items: selected.map((it) => ({ token: it.token, title: it.title })) },
-      });
-      await wb.refresh();
-      void qc.invalidateQueries({ queryKey: ['knowledge-duplicates'] });
-      if (res.results.length) toast.success(`已同步 ${res.results.length} 条飞书妙记到「飞书/妙记」`);
+      const res = await intake.syncExternalBatch(
+        () => importFn({ data: { items: selected.map((it) => ({ token: it.token, title: it.title })) } }),
+        { successMessage: (n) => `已同步 ${n} 条飞书妙记到「飞书/妙记」` },
+      );
       setOutcome(res);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '同步飞书妙记失败');
@@ -363,79 +488,46 @@ function FeishuMinutesTab({
   };
 
   return (
-    <div className="space-y-3 py-1">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>已连接飞书妙记{status.user ? ` · ${status.user}` : ''}</span>
-        <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={() => void loadList({ q: query })}>
-          <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
-          刷新列表
-        </Button>
-      </div>
-
-      <div className="grid gap-2 sm:grid-cols-2">
-        <form
-          className="flex gap-1.5"
-          onSubmit={(e) => { e.preventDefault(); void loadList({ q: query }); }}
-        >
-          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="按关键词搜最近妙记…" aria-label="搜索飞书妙记" className="h-8 text-xs" />
-          <Button type="submit" size="sm" variant="outline" disabled={loading}><Search className="size-3.5" /></Button>
-        </form>
-        <form
-          className="flex gap-1.5"
-          onSubmit={(e) => { e.preventDefault(); if (urlInput.trim()) void loadList({ url: urlInput.trim() }); }}
-        >
-          <Input value={urlInput} onChange={(e) => setUrlInput(e.target.value)} placeholder="或粘贴妙记链接 /minutes/..." aria-label="飞书妙记链接" className="h-8 text-xs" />
-          <Button type="submit" size="sm" variant="outline" disabled={loading || !urlInput.trim()}>定位</Button>
-        </form>
-      </div>
-
-      {problem && <p className="rounded-xl border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground">{problem}</p>}
-
-      {loading ? (
-        <p className="flex items-center gap-2 py-6 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在加载最近妙记…</p>
-      ) : items.length === 0 ? (
-        <p className="py-6 text-xs text-muted-foreground">最近 30 天内没有找到妙记，可输入关键词或粘贴妙记链接。</p>
-      ) : (
-        <ul className="space-y-1">
-          {items.map((it) => {
-            const synced = syncedSources.has(it.sourceKey);
-            return (
-              <li key={it.token} className="rounded-xl border border-border bg-card px-3 py-2 text-sm hover:bg-muted/40">
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={picked.has(it.token)}
-                    onChange={() => setPicked((old) => {
-                      const next = new Set(old);
-                      if (next.has(it.token)) next.delete(it.token);
-                      else next.add(it.token);
-                      return next;
-                    })}
-                    className="mt-1 size-3.5 shrink-0"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-1.5 font-medium">
-                      <FileText className="size-3.5 shrink-0 text-primary" />
-                      <span className="truncate">{it.title}</span>
-                      {synced && <span className="shrink-0 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-normal text-primary">已同步 · 点导入可更新</span>}
-                    </p>
-                    {it.meta && <p className="mt-0.5 truncate text-xs text-muted-foreground">{it.meta}</p>}
-                  </div>
-                </label>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      <div className="sticky bottom-0 -mb-1 flex items-center justify-between gap-3 border-t border-border bg-background pb-1 pt-3">
-        <span className="text-xs text-muted-foreground">{picked.size ? `已选 ${picked.size} 条妙记` : '勾选要导入知识库的飞书妙记'}</span>
-        <Button type="button" size="sm" disabled={!picked.size || importing} onClick={() => void runImport()}>
-          {importing ? <Loader2 className="size-3.5 animate-spin" /> : null}
-          导入所选记录（{picked.size} 条）
-        </Button>
-      </div>
-    </div>
+    <ConnectorListTab
+      icon={FileText}
+      header={
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>已连接飞书妙记{status.user ? ` · ${status.user}` : ''}</span>
+          <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={() => void loadList({ q: query })}>
+            <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新列表
+          </Button>
+        </div>
+      }
+      searchSlot={
+        <div className="grid gap-2 sm:grid-cols-2">
+          <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); void loadList({ q: query }); }}>
+            <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="按关键词搜最近妙记…" aria-label="搜索飞书妙记" className="h-8 text-xs" />
+            <Button type="submit" size="sm" variant="outline" disabled={loading}><Search className="size-3.5" /></Button>
+          </form>
+          <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (urlInput.trim()) void loadList({ url: urlInput.trim() }); }}>
+            <Input value={urlInput} onChange={(e) => setUrlInput(e.target.value)} placeholder="或粘贴妙记链接 /minutes/..." aria-label="飞书妙记链接" className="h-8 text-xs" />
+            <Button type="submit" size="sm" variant="outline" disabled={loading || !urlInput.trim()}>定位</Button>
+          </form>
+        </div>
+      }
+      items={items}
+      keyOf={(it) => it.token}
+      picked={picked}
+      onTogglePick={(k) => toggleKey(setPicked, k)}
+      loading={loading}
+      loadingText="正在加载最近妙记…"
+      emptyText="最近 30 天内没有找到妙记，可输入关键词或粘贴妙记链接。"
+      problem={problem}
+      importing={importing}
+      selectionHint={(n) => `已选 ${n} 条妙记`}
+      emptySelectionHint="勾选要导入知识库的飞书妙记"
+      onImport={() => void runImport()}
+      outcome={outcome}
+      onDone={onDone}
+      onResetOutcome={() => { setOutcome(null); setPicked(new Set()); }}
+      onRequestSplit={onRequestSplit}
+    />
   );
 }
 
@@ -451,8 +543,7 @@ function TmeetTab({
   onDone: () => void;
   onRequestSplit?: ((payload: SplitTransferPayload) => void) | undefined;
 }) {
-  const wb = useWorkbench();
-  const qc = useQueryClient();
+  const intake = useKnowledgeIntake();
   const startLogin = useServerFn(startTmeetLoginFn);
   const listFn = useServerFn(listTmeetRecordsFn);
   const importFn = useServerFn(importTmeetRecordsFn);
@@ -466,9 +557,7 @@ function TmeetTab({
   const [problem, setProblem] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
-  const [outcome, setOutcome] = useState<{ results: ExternalSaveResult[]; failed: { title: string; message: string }[] } | null>(null);
-
-  const syncedSources = useMemo(() => new Set(wb.materials.map((m) => m.source)), [wb.materials]);
+  const [outcome, setOutcome] = useState<ExternalImportOutcome | null>(null);
 
   const loadList = async (nextMode = mode, q = query) => {
     setLoading(true);
@@ -547,37 +636,25 @@ function TmeetTab({
     );
   }
 
-  if (outcome) {
-    return (
-      <SyncResultBanner
-        results={outcome.results}
-        failed={outcome.failed}
-        onDone={onDone}
-        onReset={() => { setOutcome(null); setPicked(new Set()); }}
-        onRequestSplit={onRequestSplit}
-      />
-    );
-  }
-
   const runImport = async () => {
     const selected = items.filter((it) => picked.has(it.sourceKey));
     if (!selected.length) return;
     setImporting(true);
     try {
-      const res = await importFn({
-        data: {
-          items: selected.map((it) => ({
-            id: it.id,
-            itemKind: it.itemKind,
-            title: it.title,
-            startTime: it.startTime,
-            durationSeconds: it.durationSeconds,
-          })),
-        },
-      });
-      await wb.refresh();
-      void qc.invalidateQueries({ queryKey: ['knowledge-duplicates'] });
-      if (res.results.length) toast.success(`已同步 ${res.results.length} 条腾讯会议记录到「腾讯会议」`);
+      const res = await intake.syncExternalBatch(
+        () => importFn({
+          data: {
+            items: selected.map((it) => ({
+              id: it.id,
+              itemKind: it.itemKind,
+              title: it.title,
+              startTime: it.startTime,
+              durationSeconds: it.durationSeconds,
+            })),
+          },
+        }),
+        { successMessage: (n) => `已同步 ${n} 条腾讯会议记录到「腾讯会议」` },
+      );
       setOutcome(res);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '导入腾讯会议记录失败');
@@ -587,78 +664,51 @@ function TmeetTab({
   };
 
   return (
-    <div className="space-y-3 py-1">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>已连接腾讯会议{status.user ? ` · ${status.user}` : ''}</span>
-        <div className="flex items-center gap-1 rounded-lg bg-muted p-0.5">
-          {([['record', '云录制（纪要+逐字稿）'], ['minute', '元宝纪要（仅摘要）']] as const).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => { setMode(id); void loadList(id, query); }}
-              className={`rounded-md px-2 py-1 text-xs ${mode === id ? 'bg-card font-medium text-foreground shadow-xs' : 'text-muted-foreground'}`}
-            >
-              {label}
-            </button>
-          ))}
+    <ConnectorListTab
+      icon={Video}
+      header={
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>已连接腾讯会议{status.user ? ` · ${status.user}` : ''}</span>
+          <div className="flex items-center gap-1 rounded-lg bg-muted p-0.5">
+            {([['record', '云录制（纪要+逐字稿）'], ['minute', '元宝纪要（仅摘要）']] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => { setMode(id); void loadList(id, query); }}
+                className={`rounded-md px-2 py-1 text-xs ${mode === id ? 'bg-card font-medium text-foreground shadow-xs' : 'text-muted-foreground'}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
-
-      <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void loadList(mode, query); }}>
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索会议主题、说话人或关键词…" aria-label="搜索腾讯会议记录" className="h-8 text-xs" />
-        <Button type="submit" size="sm" variant="outline" disabled={loading}>
-          {loading ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
-          查询
-        </Button>
-      </form>
-
-      {problem && <p className="rounded-xl border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground">{problem}</p>}
-
-      {loading ? (
-        <p className="flex items-center gap-2 py-6 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在查询腾讯会议记录…</p>
-      ) : items.length === 0 ? (
-        <p className="py-6 text-xs text-muted-foreground">最近没有找到符合条件的{mode === 'record' ? '云录制' : '元宝纪要'}。</p>
-      ) : (
-        <ul className="space-y-1">
-          {items.map((it) => {
-            const synced = syncedSources.has(it.sourceKey);
-            return (
-              <li key={it.sourceKey} className="rounded-xl border border-border bg-card px-3 py-2 text-sm hover:bg-muted/40">
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={picked.has(it.sourceKey)}
-                    onChange={() => setPicked((old) => {
-                      const next = new Set(old);
-                      if (next.has(it.sourceKey)) next.delete(it.sourceKey);
-                      else next.add(it.sourceKey);
-                      return next;
-                    })}
-                    className="mt-1 size-3.5 shrink-0"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-1.5 font-medium">
-                      <Video className="size-3.5 shrink-0 text-primary" />
-                      <span className="truncate">{it.title}</span>
-                      {synced && <span className="shrink-0 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-normal text-primary">已同步 · 点导入可更新</span>}
-                    </p>
-                    {it.meta && <p className="mt-0.5 truncate text-xs text-muted-foreground">{it.meta}</p>}
-                  </div>
-                </label>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      <div className="sticky bottom-0 -mb-1 flex items-center justify-between gap-3 border-t border-border bg-background pb-1 pt-3">
-        <span className="text-xs text-muted-foreground">{picked.size ? `已选 ${picked.size} 条录制` : '勾选要导入的云录制或元宝纪要'}</span>
-        <Button type="button" size="sm" disabled={!picked.size || importing} onClick={() => void runImport()}>
-          {importing ? <Loader2 className="size-3.5 animate-spin" /> : null}
-          导入所选记录（{picked.size} 条）
-        </Button>
-      </div>
-    </div>
+      }
+      searchSlot={
+        <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void loadList(mode, query); }}>
+          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索会议主题、说话人或关键词…" aria-label="搜索腾讯会议记录" className="h-8 text-xs" />
+          <Button type="submit" size="sm" variant="outline" disabled={loading}>
+            {loading ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
+            查询
+          </Button>
+        </form>
+      }
+      items={items}
+      keyOf={(it) => it.sourceKey}
+      picked={picked}
+      onTogglePick={(k) => toggleKey(setPicked, k)}
+      loading={loading}
+      loadingText="正在查询腾讯会议记录…"
+      emptyText={`最近没有找到符合条件的${mode === 'record' ? '云录制' : '元宝纪要'}。`}
+      problem={problem}
+      importing={importing}
+      selectionHint={(n) => `已选 ${n} 条录制`}
+      emptySelectionHint="勾选要导入的云录制或元宝纪要"
+      onImport={() => void runImport()}
+      outcome={outcome}
+      onDone={onDone}
+      onResetOutcome={() => { setOutcome(null); setPicked(new Set()); }}
+      onRequestSplit={onRequestSplit}
+    />
   );
 }
 
@@ -676,15 +726,13 @@ function GetnoteTab({
   onDone: () => void;
   onRequestSplit?: ((payload: SplitTransferPayload) => void) | undefined;
 }) {
-  const wb = useWorkbench();
-  const qc = useQueryClient();
+  const intake = useKnowledgeIntake();
   const startAuth = useServerFn(startGetnoteAuthFn);
   const pollAuth = useServerFn(pollGetnoteAuthFn);
   const saveKey = useServerFn(saveGetnoteKeyFn);
   const disconnect = useServerFn(disconnectGetnoteFn);
   const listFn = useServerFn(listGetnoteNotesFn);
   const importFn = useServerFn(importGetnoteNotesFn);
-  const whisperFn = useServerFn(transcribeLocalAudioFn);
 
   const [device, setDevice] = useState<{ code: string; verificationUri: string; userCode: string } | null>(null);
   const [startingAuth, setStartingAuth] = useState(false);
@@ -700,13 +748,11 @@ function GetnoteTab({
   const [problem, setProblem] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
-  const [outcome, setOutcome] = useState<{ results: ExternalSaveResult[]; failed: { title: string; message: string }[] } | null>(null);
+  const [outcome, setOutcome] = useState<ExternalImportOutcome | null>(null);
 
   const [whisperModel, setWhisperModel] = useState<'tiny' | 'base' | 'small'>('small');
   const [transcribing, setTranscribing] = useState(false);
   const audioRef = useRef<HTMLInputElement>(null);
-
-  const syncedSources = useMemo(() => new Set(wb.materials.map((m) => m.source)), [wb.materials]);
 
   const loadList = async (q = query) => {
     setLoading(true);
@@ -781,26 +827,29 @@ function GetnoteTab({
   };
 
   const handleAudioPick = async (file: File) => {
-    if (file.size > 25 * 1024 * 1024) {
-      toast.error('单个音频请控制在 25 MB 以内');
-      return;
-    }
     setTranscribing(true);
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      let bin = '';
-      for (let i = 0; i < buf.length; i += 8192) {
-        bin += String.fromCharCode(...buf.subarray(i, i + 8192));
-      }
-      const base64 = btoa(bin);
-      const saved = await whisperFn({ data: { fileName: file.name, base64, model: whisperModel } });
-      await wb.refresh();
-      toast.success(`已用本机 Whisper 转写「${file.name}」并入库`);
-      setOutcome({ results: saved, failed: [] });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '离线音频转写失败');
+      const saved = await intake.transcribeAudio(file, whisperModel);
+      if (saved) setOutcome({ results: saved, failed: [] });
     } finally {
       setTranscribing(false);
+    }
+  };
+
+  const runImport = async () => {
+    const selected = items.filter((it) => picked.has(it.id));
+    if (!selected.length) return;
+    setImporting(true);
+    try {
+      const res = await intake.syncExternalBatch(
+        () => importFn({ data: { items: selected.map((it) => ({ id: it.id, title: it.title })) } }),
+        { successMessage: (n) => `已同步 ${n} 条得到大脑笔记到「得到大脑」` },
+      );
+      setOutcome(res);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '同步失败');
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -867,94 +916,47 @@ function GetnoteTab({
           )}
         </div>
       ) : (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>已连接得到大脑（{status.clientIdMasked}）</span>
-            <div className="flex gap-2">
-              <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={() => void loadList(query)}>
-                <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
-                刷新
-              </Button>
-              {status.source === 'saved' && (
-                <Button type="button" size="sm" variant="ghost" onClick={() => void disconnect().then(onRefreshStatus)}>
-                  断开重连
+        <ConnectorListTab
+          icon={Mic}
+          header={
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>已连接得到大脑（{status.clientIdMasked}）</span>
+              <div className="flex gap-2">
+                <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={() => void loadList(query)}>
+                  <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  刷新
                 </Button>
-              )}
+                {status.source === 'saved' && (
+                  <Button type="button" size="sm" variant="ghost" onClick={() => void disconnect().then(onRefreshStatus)}>
+                    断开重连
+                  </Button>
+                )}
+              </div>
             </div>
-          </div>
-
-          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void loadList(query); }}>
-            <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="按标题或摘要关键词过滤…" aria-label="过滤得到大脑笔记" className="h-8 text-xs" />
-            <Button type="submit" size="sm" variant="outline" disabled={loading}><Search className="size-3.5" /></Button>
-          </form>
-
-          {problem && <p className="rounded-xl border border-attention/50 bg-attention-soft p-2.5 text-xs text-attention-foreground">{problem}</p>}
-
-          {loading ? (
-            <p className="flex items-center gap-2 py-4 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在读取得到大脑笔记…</p>
-          ) : items.length === 0 ? (
-            <p className="py-4 text-xs text-muted-foreground">暂无匹配的笔记。</p>
-          ) : (
-            <ul className="space-y-1">
-              {items.map((it) => {
-                const synced = syncedSources.has(it.sourceKey);
-                return (
-                  <li key={it.id} className="rounded-xl border border-border bg-card px-3 py-2 text-sm hover:bg-muted/40">
-                    <label className="flex cursor-pointer items-start gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={picked.has(it.id)}
-                        onChange={() => setPicked((old) => {
-                          const next = new Set(old);
-                          if (next.has(it.id)) next.delete(it.id);
-                          else next.add(it.id);
-                          return next;
-                        })}
-                        className="mt-1 size-3.5 shrink-0"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="flex items-center gap-1.5 font-medium">
-                          <Mic className="size-3.5 shrink-0 text-primary" />
-                          <span className="truncate">{it.title}</span>
-                          {synced && <span className="shrink-0 rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-normal text-primary">已同步 · 点导入可更新</span>}
-                        </p>
-                        {it.meta && <p className="mt-0.5 truncate text-xs text-muted-foreground">{it.meta}</p>}
-                      </div>
-                    </label>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
-            <span className="text-xs text-muted-foreground">{picked.size ? `已选 ${picked.size} 条笔记` : '勾选要导入的语音/会议笔记'}</span>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!picked.size || importing}
-              onClick={async () => {
-                const selected = items.filter((it) => picked.has(it.id));
-                if (!selected.length) return;
-                setImporting(true);
-                try {
-                  const res = await importFn({ data: { items: selected.map((it) => ({ id: it.id, title: it.title })) } });
-                  await wb.refresh();
-                  void qc.invalidateQueries({ queryKey: ['knowledge-duplicates'] });
-                  if (res.results.length) toast.success(`已同步 ${res.results.length} 条得到大脑笔记到「得到大脑」`);
-                  setOutcome(res);
-                } catch (e) {
-                  toast.error(e instanceof Error ? e.message : '同步失败');
-                } finally {
-                  setImporting(false);
-                }
-              }}
-            >
-              {importing ? <Loader2 className="size-3.5 animate-spin" /> : null}
-              导入所选记录（{picked.size} 条）
-            </Button>
-          </div>
-        </div>
+          }
+          searchSlot={
+            <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void loadList(query); }}>
+              <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="按标题或摘要关键词过滤…" aria-label="过滤得到大脑笔记" className="h-8 text-xs" />
+              <Button type="submit" size="sm" variant="outline" disabled={loading}><Search className="size-3.5" /></Button>
+            </form>
+          }
+          items={items}
+          keyOf={(it) => it.id}
+          picked={picked}
+          onTogglePick={(k) => toggleKey(setPicked, k)}
+          loading={loading}
+          loadingText="正在读取得到大脑笔记…"
+          emptyText="暂无匹配的笔记。"
+          problem={problem}
+          importing={importing}
+          selectionHint={(n) => `已选 ${n} 条笔记`}
+          emptySelectionHint="勾选要导入的语音/会议笔记"
+          onImport={() => void runImport()}
+          outcome={null}
+          onDone={onDone}
+          onResetOutcome={() => undefined}
+          footerSticky={false}
+        />
       )}
 
       {whisperAvailable && (

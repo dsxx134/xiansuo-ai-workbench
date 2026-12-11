@@ -8,6 +8,7 @@ import {
   BRIDGE_RECORD_SEC_MAX,
   BRIDGE_RECORD_SEC_MIN,
 } from './device-bridge';
+import { ownerNotifyChannelSchema } from './owner-notify';
 import { requireUser } from './require-user';
 
 export const getBridgeStateFn = createServerFn({ method: 'GET' })
@@ -78,6 +79,7 @@ export const updatePrimaryEngineFn = createServerFn({ method: 'POST' })
         deviceId: z.string().max(80).optional(),
         agentId: z.string().max(80).optional(),
         model: z.string().max(120).optional(),
+        strictNoFallback: z.boolean().optional(),
       })
       .parse(d),
   )
@@ -100,6 +102,7 @@ export const dispatchTaskStepFn = createServerFn({ method: 'POST' })
         cwd: z.string().max(300).optional(),
         cwdMode: z.enum(BRIDGE_CWD_MODES).optional(),
         resumeConversationId: z.string().max(120).optional(),
+        forceFreshSession: z.boolean().optional(),
         allowOfflineQueue: z.boolean().optional(),
         prompt: z.string().max(8000).optional(),
         recordSeconds: z.number().int().min(BRIDGE_RECORD_SEC_MIN).max(BRIDGE_RECORD_SEC_MAX).optional(),
@@ -121,6 +124,7 @@ export const dispatchTaskUnderstandFn = createServerFn({ method: 'POST' })
         deviceId: z.string().max(80).optional(),
         agentId: z.string().max(80).optional(),
         model: z.string().max(120).optional(),
+        forceFreshSession: z.boolean().optional(),
       })
       .parse(d),
   )
@@ -143,6 +147,7 @@ export const dispatchTaskReviseFn = createServerFn({ method: 'POST' })
         deviceId: z.string().max(80).optional(),
         agentId: z.string().max(80).optional(),
         model: z.string().max(120).optional(),
+        forceFreshSession: z.boolean().optional(),
       })
       .parse(d),
   )
@@ -168,6 +173,9 @@ export const dispatchChatTurnFn = createServerFn({ method: 'POST' })
         deviceId: z.string().max(80).optional(),
         agentId: z.string().max(80).optional(),
         model: z.string().max(120).optional(),
+        forceFreshSession: z.boolean().optional(),
+        isExplicitNewChat: z.boolean().optional(),
+        originConversationId: z.string().max(120).optional(),
       })
       .parse(d),
   )
@@ -197,10 +205,16 @@ export const dispatchProbeFn = createServerFn({ method: 'POST' })
 
 export const cancelBridgeJobFn = createServerFn({ method: 'POST' })
   .middleware([requireUser])
-  .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
+  .inputValidator((d) =>
+    z.object({ id: z.string().uuid(), forFallback: z.boolean().optional() }).parse(d),
+  )
   .handler(async ({ data, context }) => {
     const { cancelBridgeJob } = await import('./bridge.server');
-    await cancelBridgeJob({ db: context.supabase, userId: context.userId }, data.id);
+    await cancelBridgeJob(
+      { db: context.supabase, userId: context.userId },
+      data.id,
+      data.forFallback ? { forFallback: true } : undefined,
+    );
     return { ok: true };
   });
 
@@ -209,4 +223,59 @@ export const clearBridgeJobsFn = createServerFn({ method: 'POST' })
   .handler(async ({ context }) => {
     const { clearFinishedBridgeJobs } = await import('./bridge.server');
     return clearFinishedBridgeJobs({ db: context.supabase, userId: context.userId });
+  });
+
+export const saveOwnerNotifyConfigFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        enabled: z.boolean(),
+        notifyOnTaskDone: z.boolean().optional(),
+        channels: ownerNotifyChannelSchema,
+        quietHours: z.object({
+          enabled: z.boolean(),
+          start: z.string().regex(/^\d{2}:\d{2}$/),
+          end: z.string().regex(/^\d{2}:\d{2}$/),
+        }),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { saveOwnerNotifyConfig } = await import('./bridge.server');
+    return saveOwnerNotifyConfig({ db: context.supabase, userId: context.userId }, data);
+  });
+
+export const sendTestOwnerNotificationFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .handler(async ({ context }) => {
+    const { resolveNotifyBaseUrl, sendTestOwnerNotification } = await import('./bridge.server');
+    let reqUrl: string | undefined;
+    try {
+      const { getRequest } = await import('@tanstack/react-start/server');
+      reqUrl = getRequest()?.url;
+    } catch {
+      /* ignore outside request context */
+    }
+    return sendTestOwnerNotification(
+      { db: context.supabase, userId: context.userId },
+      { baseUrl: resolveNotifyBaseUrl(reqUrl) },
+    );
+  });
+
+export const setTaskAutoActivateFn = createServerFn({ method: 'POST' })
+  .middleware([requireUser])
+  .inputValidator((d) =>
+    z
+      .object({
+        taskId: z.string().uuid(),
+        enabled: z.boolean(),
+        missedPolicy: z.enum(['run_within_30m', 'skip']).optional(),
+        deviceId: z.string().max(80).optional(),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const { setTaskAutoActivate } = await import('./bridge.server');
+    return setTaskAutoActivate({ db: context.supabase, userId: context.userId }, data);
   });

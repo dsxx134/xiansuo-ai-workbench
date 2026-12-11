@@ -47,7 +47,7 @@ try {
   if (migCode !== 0) throw new Error(`临时测试库迁移失败（退出码 ${migCode}）`);
 
   const vitestBin = join(root, 'node_modules/.bin', process.platform === 'win32' ? 'vitest.cmd' : 'vitest');
-  exitCode = await runStep(vitestBin, ['run', 'src/test/selfhost-db.test.ts', '--maxWorkers=1'], {
+  exitCode = await runStep(vitestBin, ['run', 'src/test/selfhost-db.test.ts', 'src/test/pglite-seams.test.ts', '--maxWorkers=1'], {
     SELFHOST_TEST_DATABASE_URL: databaseUrl,
     PG_POOL_MAX: '1',
   });

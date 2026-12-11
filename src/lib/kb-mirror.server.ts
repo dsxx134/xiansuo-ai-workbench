@@ -1,7 +1,7 @@
 // 本机模式仓外可读「知识库备份镜像」引擎：
 // 绝不修改代码仓库内部或机主挂载的原本源文件夹，仅写入独立的仓外镜像目录（默认 ~/Documents/线索AI知识库备份）。
 // 任何非 local 模式（cloud / wechat）绝不访问本机文件系统。
-import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -18,6 +18,7 @@ import {
   type BackupMaterialItem,
 } from './kb-backup';
 import { serverAuthMode } from './hosting';
+import { readJsonSafe, writeJsonAtomic } from './local-json-store.server';
 import { localConfigDir } from './local-model-config.server';
 import { log } from './log.server';
 import { kbShape } from './settings-shape';
@@ -48,27 +49,19 @@ function mirrorConfigPath(): string {
 }
 
 export async function readLocalMirrorFile(): Promise<{ enabled?: boolean; dir?: string; updatedAt?: string } | null> {
-  try {
-    const raw = await readFile(mirrorConfigPath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const obj = parsed as Record<string, unknown>;
-    return {
-      ...(typeof obj['enabled'] === 'boolean' ? { enabled: obj['enabled'] } : {}),
-      ...(typeof obj['dir'] === 'string' ? { dir: obj['dir'] } : {}),
-      ...(typeof obj['updatedAt'] === 'string' ? { updatedAt: obj['updatedAt'] } : {}),
-    };
-  } catch {
-    return null;
-  }
+  const parsed = await readJsonSafe<unknown>(mirrorConfigPath(), null);
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as Record<string, unknown>;
+  return {
+    ...(typeof obj['enabled'] === 'boolean' ? { enabled: obj['enabled'] } : {}),
+    ...(typeof obj['dir'] === 'string' ? { dir: obj['dir'] } : {}),
+    ...(typeof obj['updatedAt'] === 'string' ? { updatedAt: obj['updatedAt'] } : {}),
+  };
 }
 
 export async function saveLocalMirrorFile(input: { enabled: boolean; dir: string }): Promise<void> {
-  const path = mirrorConfigPath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const payload = { version: 1, enabled: input.enabled, dir: input.dir, updatedAt: new Date().toISOString() };
-  await writeFile(path, JSON.stringify(payload, null, 2), { mode: 0o600 });
-  await chmod(path, 0o600).catch(() => undefined);
+  await writeJsonAtomic(mirrorConfigPath(), payload);
 }
 
 export async function resolveMirrorConfig(kbRaw?: unknown): Promise<LocalMirrorConfig> {
@@ -204,9 +197,7 @@ export async function writeMirrorTreeToDisk(
     } catch { /* ignore */ }
   }
 
-  const tmpPath = `${manifestFull}.tmp-${Date.now()}`;
-  await writeFile(tmpPath, JSON.stringify(manifest, null, 2), 'utf8');
-  await rename(tmpPath, manifestFull);
+  await writeJsonAtomic(manifestFull, manifest);
 
   return { count: manifest.items.length, written, removed, syncedAt: now, skippedEmptyGuard: false };
 }
@@ -334,14 +325,11 @@ export async function syncMirrorNow(
   }));
 
   const res = await writeMirrorTreeToDisk(checked.normalized, items, kb.folders);
-  await db.from('workbench_settings').upsert({
-    owner_id: userId,
-    kb: json({
-      ...kb,
-      mirrorEnabled: overrideDir ? true : cfg.enabled,
-      mirrorDir: checked.normalized,
-      mirrorSyncedAt: res.syncedAt,
-    }),
+  const { patchKb } = await import('./kb-settings.server');
+  await patchKb(db, userId, {
+    mirrorEnabled: overrideDir ? true : cfg.enabled,
+    mirrorDir: checked.normalized,
+    mirrorSyncedAt: res.syncedAt,
   });
   log('info', 'kb.mirror_synced', { count: res.count, written: res.written, removed: res.removed });
   return { enabled: true, dir: checked.normalized, ...res };

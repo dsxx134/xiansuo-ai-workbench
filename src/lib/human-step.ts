@@ -1,4 +1,5 @@
 // 「轮到你本人去做」的步骤（发布、联系客户、花钱）在任务页上怎么说、给你看哪份成品。纯规则，不碰界面和数据库。
+import { plainText } from './doc-text';
 import { RISKY_DONE_LABEL, RISKY_KINDS, type StepOutput } from './workbench-engine';
 
 export type HumanKind = (typeof RISKY_KINDS)[number];
@@ -24,15 +25,12 @@ export function deliverableOf<S extends { id: string; status: string; output?: s
 
 export interface DeliverableNote { label: string; text: string; long: boolean }
 const NOTE_LONG = 120;
-// 正文里独占一行的 --- 以上是可以直接拿去用的正文，以下是附注（每个「标签：」起一条）。没有分隔线时整段都是正文。
-export function splitDeliverable(body: string): { text: string; notes: DeliverableNote[] } {
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
-  const cut = lines.findIndex((l) => /^\s*-{3,}\s*$/.test(l));
-  if (cut < 0) return { text: body.trim(), notes: [] };
-  const text = lines.slice(0, cut).join('\n').trim();
-  if (!text) return { text: body.trim(), notes: [] };
+const TRAILING_META_LINE_RE =
+  /^\s*(建议发布时间|发布时间|配图建议|配图|写法|结构|口径核对|引用口径|预审改动|依据|出处|来源|备注|标签)[：:]\s*(.*)$/;
+
+function parseNoteLines(lines: string[]): DeliverableNote[] {
   const notes: DeliverableNote[] = [];
-  for (const line of lines.slice(cut + 1)) {
+  for (const line of lines) {
     if (!line.trim()) continue;
     const m = /^\s*([^：:\s][^：:]{0,19})[：:]\s*(.*)$/.exec(line);
     const last = notes[notes.length - 1];
@@ -40,7 +38,43 @@ export function splitDeliverable(body: string): { text: string; notes: Deliverab
     else if (last) last.text = `${last.text}\n${line.trim()}`.trim();
     else notes.push({ label: '附注', text: line.trim(), long: false });
   }
-  return { text, notes: notes.map((n) => ({ ...n, long: n.text.length > NOTE_LONG })) };
+  return notes.map((n) => ({ ...n, long: n.text.length > NOTE_LONG }));
+}
+
+// 正文里独占一行的 --- 以上是可以直接拿去用的正文，以下是附注（每个「标签：」起一条）；
+// 若没有分隔线但末尾连续出现发布备注行（如「建议发布时间：」「配图建议：」「写法：」「口径核对：」），也自动拆进附注，避免复制正文时带进发布说明。
+export function splitDeliverable(body: string): { text: string; notes: DeliverableNote[] } {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const cut = lines.findIndex((l) => /^\s*-{3,}\s*$/.test(l));
+  if (cut >= 0) {
+    const text = lines.slice(0, cut).join('\n').trim();
+    if (!text) return { text: body.trim(), notes: [] };
+    return { text, notes: parseNoteLines(lines.slice(cut + 1)) };
+  }
+
+  let metaStart = lines.length;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]?.trim() ?? '';
+    if (!trimmed) continue;
+    if (TRAILING_META_LINE_RE.test(trimmed)) {
+      metaStart = i;
+    } else {
+      break;
+    }
+  }
+  if (metaStart < lines.length && metaStart > 0) {
+    const text = lines.slice(0, metaStart).join('\n').trim();
+    if (text) {
+      return { text, notes: parseNoteLines(lines.slice(metaStart)) };
+    }
+  }
+
+  return { text: body.trim(), notes: [] };
+}
+
+/** 提取可直接粘贴发布的纯正文（自动剥离 --- 以下或末尾的发布时间/配图/口径附注，以及 Markdown 标记） */
+export function copyableDeliverableText(body: string): string {
+  return plainText(splitDeliverable(body).text);
 }
 
 const FOLDED_NOTE_LABEL = /(写法|口径|核对|预审|改动|依据|出处|参考|思路|策略|结构|复盘|合规|检查|说明|理由)/;

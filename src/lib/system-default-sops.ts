@@ -1,14 +1,14 @@
-// 工作台 3 套「默认自整理 SOP」的纯定义与提示词整形工具：分别驱动 知识库 / 业务 SOP / 任务清单 右侧对话栏。
+// 工作台 4 套「默认自整理 SOP」的纯定义与提示词整形工具：分别驱动 知识库 / 业务 SOP / 任务清单 右侧对话栏，以及「工作台健康自检 → 任务区按 SOP 闭环修复」。
 import type { WorkflowStep } from './workbench-engine';
 
-export type SystemSopKey = 'knowledge' | 'sop' | 'tasks';
+export type SystemSopKey = 'knowledge' | 'sop' | 'tasks' | 'audit';
 
 export interface SystemSopDef {
   key: SystemSopKey;
   title: string;
   purpose: string;
   boardLabel: string;
-  boardRoute: '/materials' | '/playbooks' | '/tasks';
+  boardRoute: '/materials' | '/playbooks' | '/tasks' | '/settings';
   defaultSteps: WorkflowStep[];
 }
 
@@ -36,7 +36,7 @@ export const SYSTEM_SOP_DEFS: readonly SystemSopDef[] = [
       {
         id: 'sys-kb-2',
         title: '按统一格式起好文件名',
-        detail: '检查标题是否清楚可读，建议命名统一按「【主题/类型】核心内容（日期或对象）」整理，提议清单供人勾选确认后改名，绝不改动电脑原文件夹里的真实文件名。',
+        detail: '检查标题是否清楚可读，严格按统一命名规范「YYYY-MM-DD｜场景｜主题」补齐真实日期与场次（杜绝「本场 / 文案一 / 初稿 / 哪天海报」等模糊指代），提议清单供人勾选确认后改名，绝不改动电脑原文件夹里的真实文件名。',
         kind: 'work',
         requiresConfirmation: true,
         pauseOnQuestion: false,
@@ -84,7 +84,7 @@ export const SYSTEM_SOP_DEFS: readonly SystemSopDef[] = [
       {
         id: 'sys-sop-1',
         title: '先查重与复用已有 SOP',
-        detail: '收到新流程或想调整做法时，先核对机主现有「我的 SOP」里是否已有同类流程；优先在原 SOP 上优化出一版新的试跑版本，避免同一种事建出一堆重复流程。',
+        detail: '收到新流程或想调整做法时，先核对机主现有「我的 SOP」里是否已有同类流程；SOP 名称必须泛化可复用（严禁带具体日期、场次或人名，单步能力直接沉淀为 Skill），优先在原 SOP 上优化出一版新的试跑版本，避免同一种事建出一堆重复流程。',
         kind: 'work',
         requiresConfirmation: true,
         pauseOnQuestion: false,
@@ -157,21 +157,21 @@ export const SYSTEM_SOP_DEFS: readonly SystemSopDef[] = [
       },
       {
         id: 'sys-tasks-2',
-        title: '判断高/中/低优先级与近/长期',
-        detail: '依据截止时间、轮到谁处理以及业务紧迫度，区分现在要盯的近期重要任务和可延后规划的长期事项，避免所有事都标成高优。',
+        title: '按小时时段拆细排期并定优先级',
+        detail: '按「09:00–23:00 活跃作息（上午 09–12 / 下午 14–18 / 晚间 19–23）」为每张原子执行卡落成对的精确小时起止（YYYY-MM-DDTHH:00），常规 1–2 小时、硬上限 ≤ 3 小时；严禁给单张执行卡笼统排 09:00–23:00 或 09:00–18:00 全天大块，超过 3 小时的事必须拆成多张小时子任务挂在 L1 母任务下，并错峰排查同日小时撞车与高/中/低优先级。',
         kind: 'work',
         requiresConfirmation: true,
         pauseOnQuestion: false,
         needs: [],
         output: '文档',
         ask: '',
-        outputName: '优先级与节奏建议',
+        outputName: '小时排期与优先级方案',
         outputPath: '',
       },
       {
         id: 'sys-tasks-3',
-        title: '发现重复、过期或可归档任务',
-        detail: '找出标题重复、长期停滞无进展或只建了测试草稿的任务，只列出来由机主在列表里逐条勾选确认新建或删除，AI 不直接删除。',
+        title: '按统一规范改名并清理重复旧任务',
+        detail: '严格对照统一命名规范检查标题：按日任务用「MM-DD｜主题」（跨年带年份），按周任务用「MM-DD周｜主题」，长期持续任务不加日期与【阶段/长期】方括号前缀，消除「今天/昨天/明天/本周」相对时间词与多行截断；同时找出同日同主题重复旧卡（保留最新/产出最深项，先将旧母卡下活跃子任务迁挂到保留卡再归档旧卡），列出对照清单由机主确认后执行，AI 不直接删除。',
         kind: 'work',
         requiresConfirmation: true,
         pauseOnQuestion: false,
@@ -196,6 +196,67 @@ export const SYSTEM_SOP_DEFS: readonly SystemSopDef[] = [
       },
     ],
   },
+  {
+    key: 'audit',
+    title: '工作台健康治理与提分',
+    purpose: '把工作台低分自检结果变成闭环操作链路：拆解扣分项 → 逐项给出修复意见 → 汇总统一执行清单 → 复测健康度验收提分。',
+    boardLabel: '用于工作台自检',
+    boardRoute: '/settings',
+    defaultSteps: [
+      {
+        id: 'sys-audit-1',
+        title: '拆解扣分项与提分优先级',
+        detail: '核对本次工作台自检的当前分数、目标分数与每类问题的精确扣分，按「误报保留 / 可一键处置 / 需人工拍板」分成三组，先排除合理共存的目录或刻意保留的资产，按提分幅度从高到低排好处理顺序。',
+        kind: 'work',
+        requiresConfirmation: true,
+        pauseOnQuestion: false,
+        needs: ['knowledge'],
+        output: '文档',
+        ask: '',
+        outputName: '健康扣分拆解与提分优先级清单',
+        outputPath: '',
+      },
+      {
+        id: 'sys-audit-2',
+        title: '逐项给出具体修复意见',
+        detail: '针对确认要修的 SOP、Skill、知识库目录/新旧版本链与任务命名/重复旧卡，逐条写出可直接照做的修复方案（例如改归记忆偏好、单步转 Skill、SOP 去日期泛化改名、知识库按「YYYY-MM-DD｜场景｜主题」命名并将旧稿移入回收站、任务按「MM-DD｜主题 / MM-DD周｜主题」改名、保留最新任务并迁挂子任务后清理重复旧卡、释放超时锁或归档草稿），不写空话、不擅自改动真实数据。',
+        kind: 'work',
+        requiresConfirmation: true,
+        pauseOnQuestion: false,
+        needs: ['knowledge'],
+        output: '文档',
+        ask: '',
+        outputName: '四板块逐项修复方案',
+        outputPath: '',
+      },
+      {
+        id: 'sys-audit-3',
+        title: '汇总统一修复清单与安全核对',
+        detail: '把机主拍板采纳的修复项整理为按顺序执行的统一操作清单，逐项标注操作入口（任务页内快捷处置 / 自检页一键按钮 / 知识库或 Skill 库手动确认）、可恢复边界（回收站软删 / 布局备份）及预计恢复分值，确保每一步都由机主本人确认生效。',
+        kind: 'work',
+        requiresConfirmation: true,
+        pauseOnQuestion: false,
+        needs: [],
+        output: '文档',
+        ask: '',
+        outputName: '统一修复执行核对表',
+        outputPath: '',
+      },
+      {
+        id: 'sys-audit-4',
+        title: '复测健康度并验收提分闭环',
+        detail: '按统一清单处置完毕后，对照修复前分数与预计目标分数复测最新工作台健康度，核对每一项扣分是否已清零或合理保留，并把反复出现的误判或整理规矩沉淀为长期偏好。',
+        kind: 'work',
+        requiresConfirmation: true,
+        pauseOnQuestion: false,
+        needs: [],
+        output: '文档',
+        ask: '',
+        outputName: '健康度复测验收单',
+        outputPath: '',
+      },
+    ],
+  },
 ];
 
 export function systemSopDefByKey(key: SystemSopKey): SystemSopDef {
@@ -209,7 +270,7 @@ export function systemSopKeyForPlaybook(
   map: SystemSopMap | undefined,
 ): SystemSopKey | null {
   if (!map || !playbookId) return null;
-  for (const key of ['knowledge', 'sop', 'tasks'] as const) {
+  for (const key of ['knowledge', 'sop', 'tasks', 'audit'] as const) {
     if (map[key] === playbookId) return key;
   }
   return null;

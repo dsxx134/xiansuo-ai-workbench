@@ -273,7 +273,7 @@ export function CloudSyncCard() {
             ? `双向对齐完成：本机更新 ${pullN} 项，云端更新 ${pushN} 项`
             : "本机与云端状态已完全一致",
         );
-        void recordEv({ data: { event: "sync.bidirectional_ok", ok: true, meta: { pullN, pushN } } }).catch(() => undefined);
+        void recordEv({ data: { event: "sync.bidirectional_ok", ok: true, meta: { count: pullN + pushN, mode: "bidirectional" } } }).catch(() => undefined);
         await Promise.all([
           wb.refresh(),
           qc.invalidateQueries({ queryKey: ["saved-skills"] }),

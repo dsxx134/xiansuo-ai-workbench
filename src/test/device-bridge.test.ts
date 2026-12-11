@@ -15,6 +15,7 @@ import {
   executorKey,
   executorLabel,
   formatBridgeToken,
+  formatDeviceShortLabel,
   formatInstallToken,
   isBridgeJobStale,
   isDeviceExecutor,
@@ -25,6 +26,7 @@ import {
   parseBridgeToken,
   parseInstallToken,
   runtimeStatusOf,
+  shortenDirLabel,
   stripBridgeSecrets,
   type BridgeState,
 } from '@/lib/device-bridge';
@@ -798,5 +800,15 @@ describe('bridge.server lifecycle', () => {
     expect(latestConversationForTask([poisonedJob], taskId, devId)).toBeNull();
     expect(latestConversationForTask([poisonedJob, goodJob], taskId, devId)?.conversationId).toBe(realConvId);
     expect(latestJobForRevise([poisonedJob, goodJob], taskId, 'final', 2)?.id).toBe(poisonedJob.id);
+  });
+
+  it('formatDeviceShortLabel 去重设备名与角色词，shortenDirLabel 压缩深层工程路径', () => {
+    expect(formatDeviceShortLabel({ name: '开发机', role: 'dev' })).toBe('开发机');
+    expect(formatDeviceShortLabel({ name: '张老板 iMac', role: 'dev' })).toBe('张老板 iMac · 开发机');
+    expect(formatDeviceShortLabel({ name: '家用电脑', role: 'general' })).toBe('家用电脑');
+
+    expect(shortenDirLabel('/Users/imac/.gemini/config/sidecars/xiansuo-bridge')).toBe('~/…/xiansuo-bridge');
+    expect(shortenDirLabel('/Users/imac/Desktop')).toBe('~/Desktop');
+    expect(shortenDirLabel('C:\\Users\\admin\\src\\xiansuo-work')).toBe('~\\…\\xiansuo-work');
   });
 });

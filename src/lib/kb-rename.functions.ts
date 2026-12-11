@@ -32,7 +32,7 @@ export const proposeAiRenameFn = createServerFn({ method: 'POST' })
   }).parse(d ?? {}))
   .handler(async ({ data, context }) => {
     const { proposeAiRename } = await import('./kb-rename.server');
-    return proposeAiRename(context.supabase, {
+    return proposeAiRename(context.supabase, context.userId, {
       ...(data.ids ? { ids: data.ids } : {}),
       ...(data.folder ? { folder: data.folder } : {}),
       ...(data.customRule ? { customRule: data.customRule } : {}),

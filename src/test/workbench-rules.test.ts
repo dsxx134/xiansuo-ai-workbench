@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyAction, cleanRuns, dropResultItem, similarSops, initialTask, normalizeSteps, pendingWork, restoreTask, resultsFor, stepSchema, upgradeState, userActionSchema, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
+import { applyAction, carriedOutputsForDecision, cleanRuns, dropResultItem, similarSops, initialTask, normalizeSteps, pendingWork, restoreTask, resultsFor, stepSchema, upgradeState, userActionSchema, type TaskState, type WorkflowStep } from '@/lib/workbench-engine';
 import { BUILTIN_PLAYBOOKS } from '@/lib/builtin-playbooks';
 import { parseCsv, rowsToMaterials } from '@/lib/csv';
 import { buildTree, cleanCategory, makeIndex, readIndex } from '@/lib/knowledge';
@@ -77,13 +77,47 @@ describe('底座流转规则', () => {
     expect(applyAction(applyAction(confirmed, { type: 'tick' }), { type: 'tick' }).status).toBe('done');
   });
 
-  it('重做要确认的那一步后，问过的占位问题不再重复列', () => {
+  it('重做要确认的那一步后，问过的占位问题不再重复列（引擎与卡片一致）', () => {
     let s = generate(started([work('a'), work('c', true)]), 'a', ['客单价是多少？']);
     s = generate(applyAction(s, { type: 'tick' }), 'c');
-    expect(s.decisions[0]?.context).toContain('客单价是多少？');
+    const first = s.decisions[0]!;
+    expect(first.context).toContain('客单价是多少？');
+    expect(first.carriedStepIds).toEqual(['a']);
+    expect(carriedOutputsForDecision(s, first, 'c').map((o) => o.stepId)).toEqual(['a']);
+
     s = generate(applyAction(s, { type: 'redo', stepId: 'c', note: '客单价 399' }), 'c');
-    expect(s.decisions.filter((x) => !x.resolved)[0]?.context).not.toContain('客单价是多少？');
+    const second = s.decisions.filter((x) => !x.resolved)[0]!;
+    expect(second.context).not.toContain('客单价是多少？');
+    expect(second.carriedStepIds).toEqual([]);
+    expect(carriedOutputsForDecision(s, second, 'c')).toEqual([]);
+    // 兼容旧任务无 carriedStepIds 字段：context 里没提老问题，也不重复挂。
+    const legacyDecision = { context: second.context };
+    expect(carriedOutputsForDecision(s, legacyDecision, 'c')).toEqual([]);
     expect(s.outputs[0]?.held).toBe(true);
+  });
+
+  it('补齐占位卡片里的全部【待补充】后，旧遗留问题同步清空且不提前放行 held', () => {
+    let s = started([work('a'), work('c', true)]);
+    s = applyAction(s, { type: 'claim', target: 'a' });
+    s = applyAction(s, {
+      type: 'output',
+      payload: {
+        stepId: 'a',
+        title: '盘点',
+        summary: '摘要',
+        content: '',
+        items: [{ title: '盘点单', body: '主号在售【待补充：实查结果】' }],
+        questions: ['主号实查结果是什么？'],
+      },
+    });
+    s = generate(applyAction(s, { type: 'tick' }), 'c');
+    const dec = s.decisions[0]!;
+    expect(carriedOutputsForDecision(s, dec, 'c').map((o) => o.stepId)).toEqual(['a']);
+
+    const filled = applyAction(s, { type: 'editItem', stepId: 'a', itemId: 'a-1', body: '主号在售 4 件（Ydisks 实查）' });
+    expect(filled.outputs[0]?.held).toBe(true);
+    expect(filled.outputs[0]?.questions).toEqual([]);
+    expect(carriedOutputsForDecision(filled, dec, 'c')).toEqual([]);
   });
 
   it('后面没有要确认的步骤：结束前停一次，看过才收尾', () => {

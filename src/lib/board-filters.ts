@@ -6,6 +6,127 @@ export type BoardMode = (typeof BOARD_MODES)[number];
 export const BOARD_MODE_LABEL: Record<BoardMode, string> = { gallery: '画册', table: '表格' };
 export const NO_SKILL_FILTER = '__none__';
 
+export interface BoardViewRuleBase<
+  TDim extends string = string,
+  TSortKey extends string = string,
+  TFilter = Record<string, unknown>,
+> {
+  by: TDim[];
+  desc: TDim[];
+  sortKey: TSortKey;
+  sortDesc: boolean;
+  filter: TFilter;
+}
+
+export function normalizeBoardFilter<TFilter extends object>(f: TFilter): TFilter {
+  const out: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(f as Record<string, unknown>)) {
+    if (typeof raw === 'string') {
+      const val = key === 'q' ? raw.trim() : raw;
+      if (val && val !== 'all') out[key] = val;
+    } else if (typeof raw === 'boolean') {
+      if (raw) out[key] = true;
+    } else if (raw !== undefined && raw !== null) {
+      out[key] = raw;
+    }
+  }
+  return out as TFilter;
+}
+
+function createByViewPrefSchema<TRule extends z.ZodTypeAny>(
+  ruleSchema: TRule,
+  legacyModeKey = 'view',
+) {
+  const v2Schema = z.object({
+    byView: z.object({
+      gallery: ruleSchema.optional(),
+      table: ruleSchema.optional(),
+    }).default({}),
+  });
+  return z.preprocess((raw) => {
+    if (!raw || typeof raw !== 'object') return { byView: {} };
+    const obj = raw as Record<string, unknown>;
+    if ('byView' in obj && obj['byView'] && typeof obj['byView'] === 'object') return obj;
+    const bm = BOARD_MODES.find((k) => k === obj[legacyModeKey]);
+    if (bm) {
+      const parsedRule = ruleSchema.safeParse(obj);
+      if (parsedRule.success) return { byView: { [bm]: parsedRule.data } };
+    }
+    return { byView: {} };
+  }, v2Schema);
+}
+
+export interface CreateBoardViewPrefOptions<
+  TFilter extends object,
+  TMode extends string = BoardMode,
+  TRule extends BoardViewRuleBase<any, any, TFilter> = BoardViewRuleBase<string, string, TFilter>,
+  TPref = { byView: Partial<Record<TMode, TRule>> },
+> {
+  defaultMode?: TMode;
+  defaultRule: TRule;
+  countFilters?: (filter: TFilter) => number;
+  normalizeFilter?: (filter: TFilter) => TFilter;
+  normalizeRule?: (rule: TRule) => TRule;
+  getRule?: (pref: TPref | null | undefined, mode: TMode) => TRule | null;
+  setRule?: (pref: TPref | null | undefined, mode: TMode, rule: TRule | null) => TPref | null;
+}
+
+export interface BoardViewPrefConfig<
+  TFilter extends object,
+  TMode extends string = BoardMode,
+  TRule extends BoardViewRuleBase<any, any, TFilter> = BoardViewRuleBase<string, string, TFilter>,
+  TPref = { byView: Partial<Record<TMode, TRule>> },
+> {
+  storageKey: string;
+  defaultMode: TMode;
+  defaultRule: TRule;
+  countFilters: (filter: TFilter) => number;
+  normalizeFilter: (filter: TFilter) => TFilter;
+  normalizeRule: (rule: TRule) => TRule;
+  getRule: (pref: TPref | null | undefined, mode: TMode) => TRule | null;
+  setRule: (pref: TPref | null | undefined, mode: TMode, rule: TRule | null) => TPref | null;
+}
+
+export function createBoardViewPref<
+  TFilter extends object,
+  TMode extends string = BoardMode,
+  TRule extends BoardViewRuleBase<any, any, TFilter> = BoardViewRuleBase<string, string, TFilter>,
+  TPref = { byView: Partial<Record<TMode, TRule>> },
+>(
+  storageKey: string,
+  defaults: CreateBoardViewPrefOptions<TFilter, TMode, TRule, TPref>,
+): BoardViewPrefConfig<TFilter, TMode, TRule, TPref> {
+  const normalizeFilter = defaults.normalizeFilter ?? ((f: TFilter) => normalizeBoardFilter(f));
+  const countFilters = defaults.countFilters ?? ((f: TFilter) => Object.keys(normalizeFilter(f)).length);
+  const normalizeRule = defaults.normalizeRule ?? ((rule: TRule) => ({
+    ...rule,
+    desc: rule.desc.filter((d: string) => rule.by.includes(d)),
+    filter: normalizeFilter((rule.filter ?? {}) as TFilter),
+  }));
+  const getRule = defaults.getRule ?? ((pref: TPref | null | undefined, mode: TMode): TRule | null => {
+    const bag = pref as { byView?: Partial<Record<TMode, TRule>> } | null | undefined;
+    return bag?.byView?.[mode] ?? null;
+  });
+  const setRule = defaults.setRule ?? ((pref: TPref | null | undefined, mode: TMode, rule: TRule | null): TPref | null => {
+    const bag = pref as { byView?: Partial<Record<TMode, TRule>> } | null | undefined;
+    const nextByView: Partial<Record<TMode, TRule>> = { ...(bag?.byView ?? {}) };
+    if (rule === null) delete nextByView[mode];
+    else nextByView[mode] = rule;
+    return Object.values(nextByView).some(Boolean) ? ({ byView: nextByView } as TPref) : null;
+  });
+
+  return {
+    storageKey,
+    defaultMode: (defaults.defaultMode ?? 'gallery') as TMode,
+    defaultRule: defaults.defaultRule,
+    countFilters,
+    normalizeFilter,
+    normalizeRule,
+    getRule,
+    setRule,
+  };
+}
+
 export interface NestedBoardGroup<D extends string, T> {
   dim: D;
   key: string;
@@ -117,39 +238,27 @@ export const DEFAULT_SOP_VIEW_RULE: SingleSopViewRule = {
   sortDesc: false,
   filter: {},
 };
-const sopViewPrefV2Schema = z.object({
-  byView: z.object({
-    gallery: singleSopViewRuleSchema.optional(),
-    table: singleSopViewRuleSchema.optional(),
-  }).default({}),
-});
-export const sopViewPrefSchema = z.preprocess((raw) => {
-  if (!raw || typeof raw !== 'object') return { byView: {} };
-  const obj = raw as Record<string, unknown>;
-  if ('byView' in obj && obj['byView'] && typeof obj['byView'] === 'object') return obj;
-  const bm = BOARD_MODES.find((k) => k === obj['view']);
-  if (bm) {
-    const parsedRule = singleSopViewRuleSchema.safeParse(obj);
-    if (parsedRule.success) return { byView: { [bm]: parsedRule.data } };
-  }
-  return { byView: {} };
-}, sopViewPrefV2Schema);
+export const sopViewPrefSchema = createByViewPrefSchema(singleSopViewRuleSchema);
 export type SopViewPref = z.infer<typeof sopViewPrefSchema>;
 
-export function getSopViewRule(pref: SopViewPref | null | undefined, mode: BoardMode): SingleSopViewRule | null {
-  return pref?.byView?.[mode] ?? null;
+export function countSopFilters(f: SopFilter): number {
+  let n = 0;
+  if (f.q?.trim()) n += 1;
+  if (f.status && f.status !== 'all') n += 1;
+  if (f.usage && f.usage !== 'all') n += 1;
+  if (f.skill) n += 1;
+  if (f.onlyTunable) n += 1;
+  if (f.onlyFixable) n += 1;
+  return n;
 }
 
-export function setSopViewRule(
-  pref: SopViewPref | null | undefined,
-  mode: BoardMode,
-  rule: SingleSopViewRule | null,
-): SopViewPref | null {
-  const nextByView = { ...(pref?.byView ?? {}) };
-  if (rule === null) delete nextByView[mode];
-  else nextByView[mode] = rule;
-  return Object.values(nextByView).some(Boolean) ? { byView: nextByView } : null;
-}
+export const sopBoardViewPref = createBoardViewPref<SopFilter, BoardMode, SingleSopViewRule, SopViewPref>('playbooks', {
+  defaultMode: 'gallery',
+  defaultRule: DEFAULT_SOP_VIEW_RULE,
+  countFilters: countSopFilters,
+});
+export const getSopViewRule = sopBoardViewPref.getRule;
+export const setSopViewRule = sopBoardViewPref.setRule;
 
 export interface SopRowMeta {
   id: string;
@@ -165,17 +274,6 @@ export interface SopRowMeta {
   pendingTuning: number;
   skillKeys: string[];
   skillNames: string[];
-}
-
-export function countSopFilters(f: SopFilter): number {
-  let n = 0;
-  if (f.q?.trim()) n += 1;
-  if (f.status && f.status !== 'all') n += 1;
-  if (f.usage && f.usage !== 'all') n += 1;
-  if (f.skill) n += 1;
-  if (f.onlyTunable) n += 1;
-  if (f.onlyFixable) n += 1;
-  return n;
 }
 
 export function filterSops<T extends SopRowMeta>(items: T[], f: SopFilter): T[] {
@@ -320,39 +418,26 @@ export const DEFAULT_SKILL_VIEW_RULE: SingleSkillViewRule = {
   sortDesc: false,
   filter: {},
 };
-const skillViewPrefV2Schema = z.object({
-  byView: z.object({
-    gallery: singleSkillViewRuleSchema.optional(),
-    table: singleSkillViewRuleSchema.optional(),
-  }).default({}),
-});
-export const skillViewPrefSchema = z.preprocess((raw) => {
-  if (!raw || typeof raw !== 'object') return { byView: {} };
-  const obj = raw as Record<string, unknown>;
-  if ('byView' in obj && obj['byView'] && typeof obj['byView'] === 'object') return obj;
-  const bm = BOARD_MODES.find((k) => k === obj['view']);
-  if (bm) {
-    const parsedRule = singleSkillViewRuleSchema.safeParse(obj);
-    if (parsedRule.success) return { byView: { [bm]: parsedRule.data } };
-  }
-  return { byView: {} };
-}, skillViewPrefV2Schema);
+export const skillViewPrefSchema = createByViewPrefSchema(singleSkillViewRuleSchema);
 export type SkillViewPref = z.infer<typeof skillViewPrefSchema>;
 
-export function getSkillViewRule(pref: SkillViewPref | null | undefined, mode: BoardMode): SingleSkillViewRule | null {
-  return pref?.byView?.[mode] ?? null;
+export function countSkillFilters(f: SkillFilter): number {
+  let n = 0;
+  if (f.q?.trim()) n += 1;
+  if (f.usage && f.usage !== 'all') n += 1;
+  if (f.sop) n += 1;
+  if (f.size && f.size !== 'all') n += 1;
+  if (f.onlyTunable) n += 1;
+  return n;
 }
 
-export function setSkillViewRule(
-  pref: SkillViewPref | null | undefined,
-  mode: BoardMode,
-  rule: SingleSkillViewRule | null,
-): SkillViewPref | null {
-  const nextByView = { ...(pref?.byView ?? {}) };
-  if (rule === null) delete nextByView[mode];
-  else nextByView[mode] = rule;
-  return Object.values(nextByView).some(Boolean) ? { byView: nextByView } : null;
-}
+export const skillBoardViewPref = createBoardViewPref<SkillFilter, BoardMode, SingleSkillViewRule, SkillViewPref>('skills', {
+  defaultMode: 'gallery',
+  defaultRule: DEFAULT_SKILL_VIEW_RULE,
+  countFilters: countSkillFilters,
+});
+export const getSkillViewRule = skillBoardViewPref.getRule;
+export const setSkillViewRule = skillBoardViewPref.setRule;
 
 export interface SkillRowMeta {
   id: string;
@@ -363,16 +448,6 @@ export interface SkillRowMeta {
   usedBySteps: string[];
   usedBySops: string[];
   pendingTuning: number;
-}
-
-export function countSkillFilters(f: SkillFilter): number {
-  let n = 0;
-  if (f.q?.trim()) n += 1;
-  if (f.usage && f.usage !== 'all') n += 1;
-  if (f.sop) n += 1;
-  if (f.size && f.size !== 'all') n += 1;
-  if (f.onlyTunable) n += 1;
-  return n;
 }
 
 export function filterSkills<T extends SkillRowMeta>(items: T[], f: SkillFilter): T[] {

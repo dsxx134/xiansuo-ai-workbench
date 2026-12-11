@@ -1,38 +1,84 @@
-// 跨设备 CLI 桥与多设备实例管理纯规则（零 Node / DB 依赖，浏览器与服务端共用）。
+// 跨设备 CLI 桥与多设备实例管理纯规则（浏览器与服务端共用；客户端轮询 Hook 位于 src/hooks/use-bridge-state.ts）。
 // 所有内部地址、tokenHash / installTokenHash 永不出服务端；危险步骤（publish/contact/spend）永远不能委派给外部设备。
 import { z } from 'zod';
 
 export const BRIDGE_DEVICE_LIMIT = 20;
 export const BRIDGE_JOB_LIMIT = 40;
 export const BRIDGE_LOG_LIMIT = 20;
+export const BRIDGE_TRACE_LIMIT = 30;
 export const DEVICE_ONLINE_TTL_MS = 45_000;
 export const DEVICE_RECONNECTING_TTL_MS = 120_000;
 export const INSTALL_TOKEN_TTL_MS = 15 * 60_000;
 export const BRIDGE_POLL_WAIT_MAX_SEC = 25;
-export const BRIDGE_MCP_ASYNC_TIMEOUT_MS = 10 * 60_000;
+export const BRIDGE_MCP_ASYNC_TIMEOUT_MS = 30 * 60_000;
+export const BRIDGE_EXEC_TIMEOUT_MS = 30 * 60_000;
 export const BRIDGE_CONCURRENCY_MAX = 8;
 export const BRIDGE_RECORD_SEC_MIN = 5;
 export const BRIDGE_RECORD_SEC_MAX = 300;
 export const BRIDGE_RECORD_SEC_DEFAULT = 15;
 export const DEFAULT_PRIMARY_ENGINE_MODEL = 'gemini-4-neon-xhigh';
+export const FORBIDDEN_BRIDGE_MODEL_RE = /(?:hydrogen|flash)/i;
+
+export function isForbiddenBridgeModel(model: string | null | undefined): boolean {
+  const clean = (model ?? '').trim();
+  return Boolean(clean && FORBIDDEN_BRIDGE_MODEL_RE.test(clean));
+}
+
+export function assertAllowedBridgeModel(model: string | null | undefined, fallback = ''): string {
+  const clean = (model ?? '').trim().slice(0, 120);
+  const resolved = clean || fallback.trim().slice(0, 120);
+  if (!resolved) return '';
+  if (FORBIDDEN_BRIDGE_MODEL_RE.test(resolved)) {
+    throw new Error(`拒绝使用或降级到模型「${resolved}」：根据 Gemini 4 Neon 锁定策略，禁止切换到 hydrogen / flash / flash_lite`);
+  }
+  return resolved;
+}
 
 export const primaryEngineSchema = z.object({
   mode: z.enum(['builtin', 'device']).default('builtin'),
   deviceId: z.string().max(80).default(''),
+  deviceHostname: z.string().max(120).default(''),
+  deviceName: z.string().max(80).default(''),
   agentId: z.string().max(80).default('agy-app'),
   model: z.string().max(120).default(DEFAULT_PRIMARY_ENGINE_MODEL),
+  strictNoFallback: z.boolean().default(true),
+  updatedAt: z.string().max(40).default(''),
 });
 export type PrimaryEngineConfig = z.infer<typeof primaryEngineSchema>;
 
 export const DEFAULT_PRIMARY_ENGINE: PrimaryEngineConfig = {
   mode: 'builtin',
   deviceId: '',
+  deviceHostname: '',
+  deviceName: '',
   agentId: 'agy-app',
   model: DEFAULT_PRIMARY_ENGINE_MODEL,
+  strictNoFallback: true,
+  updatedAt: '',
 };
 
 export function isPrimaryDeviceEngine(engine: PrimaryEngineConfig | null | undefined): boolean {
-  return !!engine && engine.mode === 'device' && !!engine.deviceId.trim();
+  return !!engine && engine.mode === 'device' && !!(engine.deviceId.trim() || engine.deviceHostname.trim());
+}
+
+export function isStrictAntigravityLock(engine: PrimaryEngineConfig | null | undefined): boolean {
+  return !!engine && engine.mode === 'device' && engine.strictNoFallback !== false;
+}
+
+export function formatEngineModelLabel(model?: string | null): string {
+  const m = (model ?? '').trim();
+  if (!m) return 'Gemini 4 Neon';
+  if (/gemini-4-neon-xhigh/i.test(m)) return 'Gemini 4 Neon (XHigh)';
+  if (/gemini-4-neon-high/i.test(m)) return 'Gemini 4 Neon (High)';
+  if (/gemini-4-neon/i.test(m)) return 'Gemini 4 Neon';
+  return m;
+}
+
+export function primaryEngineBadgeLabel(engine: PrimaryEngineConfig | null | undefined): string {
+  if (engine?.mode === 'device') {
+    return `Antigravity · ${formatEngineModelLabel(engine.model)}`;
+  }
+  return '内置 DeepSeek';
 }
 
 export const BRIDGE_DEVICE_ROLES = ['dev', 'test', 'general'] as const;
@@ -43,6 +89,30 @@ export const BRIDGE_ROLE_LABEL: Record<BridgeDeviceRole, string> = {
   test: '测试机',
   general: '通用电脑',
 };
+
+// 去重设备展示名：若设备名已包含角色词（如「开发机」），不再拼成「开发机（开发机）」。
+export function formatDeviceShortLabel(device: { name: string; role: BridgeDeviceRole }): string {
+  const name = device.name.trim() || '外部设备';
+  const roleLabel = BRIDGE_ROLE_LABEL[device.role];
+  if (device.role === 'general' || !roleLabel || name.includes(roleLabel)) return name;
+  return `${name} · ${roleLabel}`;
+}
+
+// 压缩深层工程路径用于快捷药丸展示，保留完整路径于 tooltip。
+export function shortenDirLabel(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  const home = clean
+    .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, '~');
+  const sep = home.includes('\\') && !home.includes('/') ? '\\' : '/';
+  const parts = home.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return home;
+  const head = parts[0] === '~' ? '~' : parts[0]!;
+  const tail = parts[parts.length - 1]!;
+  return `${head}${sep}…${sep}${tail}`;
+}
 
 export const BRIDGE_CWD_MODES = ['direct', 'worktree'] as const;
 export type BridgeCwdMode = (typeof BRIDGE_CWD_MODES)[number];
@@ -163,6 +233,7 @@ export const bridgeDeviceSchema = z.object({
   recentDirs: z.array(z.string().max(300)).max(20).catch([]).default([]),
   loadAvg: z.number().nonnegative().optional(),
   freeMemMb: z.number().int().nonnegative().optional(),
+  feishuReady: z.boolean().optional(),
   sessionVersion: z.number().int().nonnegative().default(1),
   createdAt: z.string().max(40).default(''),
   lastSeenAt: z.string().max(40).default(''),
@@ -182,6 +253,15 @@ export const bridgeArtifactSchema = z.object({
   durationSec: z.number().nonnegative().optional(),
 });
 export type BridgeArtifact = z.infer<typeof bridgeArtifactSchema>;
+
+export const bridgeAgentTraceItemSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  kind: z.enum(['thinking', 'tool', 'reply', 'user', 'error', 'status']),
+  title: z.string().max(120).default(''),
+  text: z.string().max(4500).default(''),
+  at: z.string().max(40).default(''),
+});
+export type BridgeAgentTraceItem = z.infer<typeof bridgeAgentTraceItemSchema>;
 
 export const bridgeChatReplySchema = z.object({
   reply: z.string().max(8000).default(''),
@@ -248,7 +328,7 @@ export type BridgeChatReply = z.infer<typeof bridgeChatReplySchema>;
 
 export const bridgeJobSchema = z.object({
   id: z.string().uuid(),
-  kind: z.enum(['task_understand', 'task_step', 'task_revise', 'chat_turn', 'probe']).default('task_step'),
+  kind: z.enum(['task_understand', 'task_step', 'task_revise', 'chat_turn', 'probe', 'l3_json']).default('task_step'),
   deviceId: z.string().uuid(),
   deviceName: z.string().max(80).default(''),
   agentId: z.string().min(1).max(80),
@@ -259,8 +339,13 @@ export const bridgeJobSchema = z.object({
   deliveryMode: z.enum(['bridge_complete', 'mcp_async']).default('bridge_complete'),
   conversationId: z.string().max(120).default(''),
   resumeConversationId: z.string().max(120).default(''),
+  parentConversationId: z.string().max(120).optional(),
+  sessionMode: z.string().max(40).optional(),
+  sessionReason: z.string().max(120).optional(),
+  sessionAnchorKey: z.string().max(240).optional(),
   queueReason: z.string().max(240).default(''),
   triggeredBy: z.string().max(80).default(''),
+  origin: z.enum(['manual', 'auto_schedule']).optional(),
   taskId: z.string().max(80).default(''),
   taskTitle: z.string().max(120).default(''),
   stepId: z.string().max(80).default(''),
@@ -268,7 +353,10 @@ export const bridgeJobSchema = z.object({
   itemIndex: z.number().int().min(0).optional(),
   chatScope: z.string().max(80).default(''),
   chatSessionId: z.string().max(60).default(''),
-  prompt: z.string().max(8000).default(''),
+  chatSurface: z.string().max(40).default(''),
+  playbookId: z.string().max(80).default(''),
+  citedMaterialIds: z.array(z.string().uuid()).max(20).catch([]).default([]),
+  prompt: z.string().max(16000).default(''),
   recordSeconds: z.number().int().min(BRIDGE_RECORD_SEC_MIN).max(BRIDGE_RECORD_SEC_MAX).optional(),
   status: z.enum(['queued', 'running', 'done', 'failed', 'cancelled']).default('queued'),
   createdAt: z.string().max(40).default(''),
@@ -279,6 +367,7 @@ export const bridgeJobSchema = z.object({
   resultSummary: z.string().max(2000).default(''),
   error: z.string().max(500).default(''),
   artifacts: z.array(bridgeArtifactSchema).max(20).catch([]).default([]),
+  agentTrace: z.array(bridgeAgentTraceItemSchema).max(BRIDGE_TRACE_LIMIT).optional(),
   replyPayload: bridgeChatReplySchema.optional(),
 });
 export type BridgeJob = z.infer<typeof bridgeJobSchema>;
@@ -378,10 +467,11 @@ export function activeJobForChat(jobs: readonly BridgeJob[], scope: string, sess
 }
 
 export function isBridgeJobStale(job: Pick<BridgeJob, 'status' | 'deliveryMode' | 'startedAt' | 'createdAt'>, nowMs = Date.now()): boolean {
-  if (job.status !== 'running' || job.deliveryMode !== 'mcp_async') return false;
+  if (job.status !== 'running') return false;
   const ts = Date.parse(job.startedAt || job.createdAt);
   if (!Number.isFinite(ts)) return false;
-  return nowMs - ts >= BRIDGE_MCP_ASYNC_TIMEOUT_MS;
+  const ttl = job.deliveryMode === 'mcp_async' ? BRIDGE_MCP_ASYNC_TIMEOUT_MS : BRIDGE_EXEC_TIMEOUT_MS;
+  return nowMs - ts >= ttl;
 }
 
 export function latestJobForStep(jobs: readonly BridgeJob[], taskId: string, stepId: string): BridgeJob | null {
@@ -423,17 +513,113 @@ export function latestConversationForTask(jobs: readonly BridgeJob[], taskId: st
   );
 }
 
+/**
+ * 裁剪跨设备任务列表时保底留存：
+ * 1) 所有运行中 / 排队中任务永不被 L3 治理任务冲掉；
+ * 2) 每个活跃任务最近一条携带 conversationId（或 agentTrace）的锚点记录（最多保底 10 个任务），防止切页回来丢会话关联；
+ * 3) 剩余名额优先留给非 l3_json 的业务任务，再补最近 l3_json，最终保持原始新到旧顺序。
+ */
+export function pruneBridgeJobs(jobs: readonly BridgeJob[], limit = BRIDGE_JOB_LIMIT): BridgeJob[] {
+  if (jobs.length <= limit) return [...jobs];
+  const keepIdx = new Set<number>();
+
+  // 1. 所有活跃（queued / running）任务强制保留
+  for (let i = 0; i < jobs.length; i += 1) {
+    const j = jobs[i]!;
+    if (j.status === 'queued' || j.status === 'running') keepIdx.add(i);
+  }
+
+  // 2. 保底每个任务最近一条带 conversationId 或 agentTrace 的锚点（最多 10 个任务）
+  const anchoredTasks = new Set<string>();
+  for (let i = 0; i < jobs.length && keepIdx.size < limit && anchoredTasks.size < 10; i += 1) {
+    const j = jobs[i]!;
+    if (!j.taskId || j.kind === 'l3_json' || j.kind === 'probe') continue;
+    const cid = j.conversationId.trim();
+    const hasValidConv = Boolean(cid && cid !== j.taskId && cid !== j.id);
+    const hasTrace = Boolean(j.agentTrace && j.agentTrace.length > 0);
+    if (!hasValidConv && !hasTrace) continue;
+    if (anchoredTasks.has(j.taskId)) continue;
+    anchoredTasks.add(j.taskId);
+    keepIdx.add(i);
+  }
+
+  // 3. 剩余槽位优先非 l3_json 业务作业
+  for (let i = 0; i < jobs.length && keepIdx.size < limit; i += 1) {
+    if (keepIdx.has(i)) continue;
+    if (jobs[i]!.kind !== 'l3_json') keepIdx.add(i);
+  }
+
+  // 4. 最后回填最近的 l3_json 作业
+  for (let i = 0; i < jobs.length && keepIdx.size < limit; i += 1) {
+    if (keepIdx.has(i)) continue;
+    keepIdx.add(i);
+  }
+
+  const ordered = [...keepIdx].sort((a, b) => a - b);
+  return ordered.slice(0, limit).map((i) => jobs[i]!);
+}
+
+/**
+ * 为任务右侧对话栏挑出可映射的 Agent 思考与历史会话记录：
+ * 按步骤去重（同 kind + stepId 保留最新），优先活跃进行中任务，其次当前步骤，再按时间倒序。
+ */
+export function mappedAgentJobsForTask(
+  jobs: readonly BridgeJob[],
+  taskId: string,
+  activeStepId?: string,
+): { primary: BridgeJob | null; jobs: BridgeJob[] } {
+  if (!taskId) return { primary: null, jobs: [] };
+  const candidates = jobs.filter((j) => {
+    if (j.taskId !== taskId) return false;
+    if (j.kind === 'l3_json' || j.kind === 'probe') return false;
+    const cid = j.conversationId.trim();
+    const hasConv = Boolean(cid && cid !== j.taskId && cid !== j.id);
+    const hasTrace = Boolean(j.agentTrace && j.agentTrace.length > 0);
+    const isActiveOrFailed = j.status === 'running' || j.status === 'queued' || j.status === 'failed';
+    return hasConv || hasTrace || isActiveOrFailed;
+  });
+
+  // 按 (kind, stepId) 保留每个步骤最近一条，但保留活跃任务优先
+  const byBucket = new Map<string, BridgeJob>();
+  for (const j of candidates) {
+    const bucket = j.kind === 'chat_turn' ? `chat:${j.conversationId || j.id}` : `${j.kind}:${j.stepId || ''}`;
+    const prev = byBucket.get(bucket);
+    if (!prev) {
+      byBucket.set(bucket, j);
+      continue;
+    }
+    const prevActive = prev.status === 'running' || prev.status === 'queued';
+    const curActive = j.status === 'running' || j.status === 'queued';
+    if (curActive && !prevActive) {
+      byBucket.set(bucket, j);
+    }
+  }
+
+  const deduped = [...byBucket.values()];
+  const rank = (j: BridgeJob): number => {
+    const isActive = j.status === 'running' || j.status === 'queued';
+    const isCurStep =
+      Boolean(activeStepId) &&
+      ((activeStepId === 'understand' && j.kind === 'task_understand') || j.stepId === activeStepId);
+    if (isActive && isCurStep) return 0;
+    if (isActive) return 1;
+    if (isCurStep) return 2;
+    if (j.agentTrace?.length) return 3;
+    return 4;
+  };
+  deduped.sort((a, b) => rank(a) - rank(b));
+  return { primary: deduped[0] ?? null, jobs: deduped };
+}
+
 export function latestConversationForScope(
   jobs: readonly BridgeJob[],
   sessions: readonly { id: string; scope: string; conversationId?: string; deviceId?: string }[],
   scope: string,
   sessionId: string,
   deviceId?: string,
+  opts?: { isExplicitNewChat?: boolean | undefined },
 ): string {
-  if (scope.startsWith('task:')) {
-    const taskId = scope.slice(5);
-    return latestConversationForTask(jobs, taskId, deviceId)?.conversationId.trim() ?? '';
-  }
+  if (opts?.isExplicitNewChat) return '';
   const bound = sessions.find(
     (s) => s.scope === scope && s.id === sessionId && !!s.conversationId?.trim() && (!deviceId || !s.deviceId || s.deviceId === deviceId),
   );
@@ -441,7 +627,79 @@ export function latestConversationForScope(
   const jobHit = jobs.find(
     (j) => j.chatScope === scope && j.chatSessionId === sessionId && !!j.conversationId.trim() && (!deviceId || j.deviceId === deviceId),
   );
-  return jobHit?.conversationId.trim() ?? '';
+  if (jobHit?.conversationId) return jobHit.conversationId.trim();
+  // 若该 sessionId 已经存在于 chatSessions 但尚未绑定独立 conversationId，说明它是用户显式新开的旁路会话，绝不强行劫持任务主会话
+  if (scope.startsWith('task:')) {
+    const existingOtherSessions = sessions.filter((s) => s.scope === scope);
+    const hasOwnRecord = existingOtherSessions.some((s) => s.id === sessionId);
+    if (hasOwnRecord && existingOtherSessions.length > 1) return '';
+    const taskId = scope.slice(5);
+    return latestConversationForTask(jobs, taskId, deviceId)?.conversationId.trim() ?? '';
+  }
+  return '';
+}
+
+/**
+ * 统一解析单个任务的专属执行 conversationId（严格按 taskId / `task:<taskId>` 隔离，绝不跨任务串用）：
+ * 优先级：持久化任务主锚点（sessionAnchors）→ 同任务活跃/最近有效 BridgeJob → 同任务 scope 已绑定会话。
+ */
+export function resolveTaskExecutionConversation(
+  jobs: readonly BridgeJob[],
+  sessions: readonly { id: string; scope: string; conversationId?: string; deviceId?: string }[],
+  taskId: string,
+  opts?: {
+    deviceId?: string | undefined;
+    agentId?: string | undefined;
+    anchors?: readonly {
+      kind?: string | undefined;
+      taskId?: string | undefined;
+      deviceId?: string | undefined;
+      agentId?: string | undefined;
+      conversationId?: string | undefined;
+      status?: string | undefined;
+    }[] | undefined;
+  },
+): { conversationId: string; deviceId: string } {
+  const cleanTaskId = taskId.trim();
+  if (!cleanTaskId) return { conversationId: '', deviceId: '' };
+  const devFilter = opts?.deviceId?.trim() || '';
+  const agentFilter = opts?.agentId?.trim() || '';
+  const valid = (cid?: string | null, extraExclude = '') => {
+    const c = (cid ?? '').trim();
+    return Boolean(c && c !== cleanTaskId && (!extraExclude || c !== extraExclude));
+  };
+
+  // 1. 优先读取持久化任务锚点（task_primary / task_runtime_fork，跳过 broken/superseded）
+  if (opts?.anchors?.length) {
+    const exactAnchor = opts.anchors.find(
+      (a) =>
+        a.taskId === cleanTaskId &&
+        (a.kind === 'task_primary' || a.kind === 'task_runtime_fork') &&
+        a.status === 'active' &&
+        valid(a.conversationId) &&
+        (!devFilter || a.deviceId === devFilter) &&
+        (!agentFilter || a.agentId === agentFilter),
+    );
+    if (exactAnchor?.conversationId) {
+      return { conversationId: exactAnchor.conversationId.trim(), deviceId: (exactAnchor.deviceId ?? '').trim() };
+    }
+  }
+
+  // 2. 其次取该任务最新有效 BridgeJob（严格限定 j.taskId === cleanTaskId）
+  const jobHit = latestConversationForTask(jobs, cleanTaskId, devFilter || undefined);
+  if (jobHit && valid(jobHit.conversationId, jobHit.id) && (!agentFilter || !jobHit.agentId || jobHit.agentId === agentFilter)) {
+    return { conversationId: jobHit.conversationId.trim(), deviceId: jobHit.deviceId.trim() };
+  }
+
+  // 3. 兜底读 `task:<taskId>` 绑定会话（严格按 scope === `task:${cleanTaskId}`）
+  const scope = `task:${cleanTaskId}`;
+  const sessHit = sessions.find(
+    (s) => s.scope === scope && valid(s.conversationId) && (!devFilter || !s.deviceId || s.deviceId === devFilter),
+  );
+  if (sessHit?.conversationId) {
+    return { conversationId: sessHit.conversationId.trim(), deviceId: (sessHit.deviceId ?? '').trim() };
+  }
+  return { conversationId: '', deviceId: '' };
 }
 
 export function computeJobQueueReason(
@@ -474,58 +732,9 @@ export function computeJobQueueReason(
   return '等待设备心跳领取…';
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const B64URL_RE = /^[A-Za-z0-9_-]{16,128}$/;
-
-function uuidToBase64Url(uuid: string): string {
-  const hex = uuid.replace(/-/g, '').toLowerCase();
-  const bytes = new Uint8Array(16);
-  for (let i = 0; i < 16; i += 1) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function base64UrlToUuid(raw: string): string | null {
-  if (!B64URL_RE.test(raw)) return null;
-  try {
-    const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4));
-    const bin = atob(raw.replace(/-/g, '+').replace(/_/g, '/') + pad);
-    if (bin.length !== 16) return null;
-    const hex = Array.from(bin, (ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  } catch {
-    return null;
-  }
-}
-
-function formatPrefixedToken(prefix: 'xsb_' | 'xbi_', ownerId: string, deviceId: string, secret: string): string {
-  if (!UUID_RE.test(ownerId) || !UUID_RE.test(deviceId) || !B64URL_RE.test(secret)) {
-    throw new Error('设备凭据参数不合法');
-  }
-  return `${prefix}${uuidToBase64Url(ownerId)}.${deviceId}.${secret}`;
-}
-
-function parsePrefixedToken(prefix: 'xsb_' | 'xbi_', raw: string): { ownerId: string; deviceId: string; secret: string } | null {
-  const token = raw.trim();
-  if (!token.startsWith(prefix) || token.length > 260) return null;
-  const parts = token.slice(prefix.length).split('.');
-  if (parts.length !== 3) return null;
-  const ownerId = base64UrlToUuid(parts[0] ?? '');
-  const deviceId = parts[1] ?? '';
-  const secret = parts[2] ?? '';
-  if (!ownerId || !UUID_RE.test(deviceId) || !B64URL_RE.test(secret)) return null;
-  return { ownerId, deviceId, secret };
-}
-
-export const formatBridgeToken = (ownerId: string, deviceId: string, secret: string): string =>
-  formatPrefixedToken('xsb_', ownerId, deviceId, secret);
-
-export const parseBridgeToken = (raw: string): { ownerId: string; deviceId: string; secret: string } | null =>
-  parsePrefixedToken('xsb_', raw);
-
-export const formatInstallToken = (ownerId: string, deviceId: string, secret: string): string =>
-  formatPrefixedToken('xbi_', ownerId, deviceId, secret);
-
-export const parseInstallToken = (raw: string): { ownerId: string; deviceId: string; secret: string } | null =>
-  parsePrefixedToken('xbi_', raw);
+export {
+  formatBridgeToken,
+  formatInstallToken,
+  parseBridgeToken,
+  parseInstallToken,
+} from './device-bridge-tokens';

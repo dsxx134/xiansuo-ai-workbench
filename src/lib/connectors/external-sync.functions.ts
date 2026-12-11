@@ -3,10 +3,11 @@ import { createServerFn } from '@tanstack/react-start';
 import { getRequest } from '@tanstack/react-start/server';
 import { z } from 'zod';
 import { requireUser } from '../require-user';
-import { ownerAllowed, type FailKind } from './connector';
+import { ConnectorError, ownerAllowed, type FailKind } from './connector';
 import type {
   ConnectorProblem,
   ExternalSaveResult,
+  ExternalSavedDoc,
   ExternalSyncStatus,
   FeishuMinuteItem,
   GetnoteListItem,
@@ -38,11 +39,10 @@ async function guard(userId: string): Promise<void> {
 async function attempt<T>(
   work: () => Promise<T>,
 ): Promise<{ ok: true; value: T } | { ok: false; problem: ConnectorProblem }> {
-  const { ExternalSyncError } = await import('./external-sync.server');
   try {
     return { ok: true, value: await work() };
   } catch (e) {
-    if (e instanceof ExternalSyncError) return { ok: false, problem: { kind: e.kind, message: e.message } };
+    if (e instanceof ConnectorError) return { ok: false, problem: { kind: e.kind, message: e.message } };
     return { ok: false, problem: { kind: 'other' as FailKind, message: e instanceof Error ? e.message : '操作未成功，请重试' } };
   }
 }
@@ -76,7 +76,7 @@ export const importFeishuMinutesFn = createServerFn({ method: 'POST' })
   .handler(async ({ data, context }) => {
     await guard(context.userId);
     const { readFeishuMinute, saveExternalDocs } = await import('./external-sync.server');
-    const results: ExternalSaveResult[] = [];
+    const docs: ExternalSavedDoc[] = [];
     const failed: { title: string; message: string }[] = [];
     for (const item of data.items) {
       const r = await attempt(() => readFeishuMinute(item.token, item.title));
@@ -84,9 +84,9 @@ export const importFeishuMinutesFn = createServerFn({ method: 'POST' })
         failed.push({ title: item.title || item.token, message: r.problem.message });
         continue;
       }
-      const saved = await saveExternalDocs(context.supabase, context.userId, [r.value], '飞书/妙记');
-      results.push(...saved);
+      docs.push(r.value);
     }
+    const results = docs.length ? await saveExternalDocs(context.supabase, context.userId, docs, '飞书/妙记') : [];
     return { results, failed };
   });
 
@@ -125,7 +125,7 @@ export const importTmeetRecordsFn = createServerFn({ method: 'POST' })
   .handler(async ({ data, context }) => {
     await guard(context.userId);
     const { readTmeetMinute, readTmeetRecord, saveExternalDocs } = await import('./external-sync.server');
-    const results: ExternalSaveResult[] = [];
+    const docs: ExternalSavedDoc[] = [];
     const failed: { title: string; message: string }[] = [];
     for (const item of data.items) {
       const r = await attempt(() =>
@@ -141,9 +141,9 @@ export const importTmeetRecordsFn = createServerFn({ method: 'POST' })
         failed.push({ title: item.title || item.id, message: r.problem.message });
         continue;
       }
-      const saved = await saveExternalDocs(context.supabase, context.userId, [r.value], '腾讯会议');
-      results.push(...saved);
+      docs.push(r.value);
     }
+    const results = docs.length ? await saveExternalDocs(context.supabase, context.userId, docs, '腾讯会议') : [];
     return { results, failed };
   });
 
@@ -204,7 +204,7 @@ export const importGetnoteNotesFn = createServerFn({ method: 'POST' })
   .handler(async ({ data, context }) => {
     await guard(context.userId);
     const { readGetnoteNote, saveExternalDocs } = await import('./external-sync.server');
-    const results: ExternalSaveResult[] = [];
+    const docs: ExternalSavedDoc[] = [];
     const failed: { title: string; message: string }[] = [];
     for (const item of data.items) {
       const r = await attempt(() => readGetnoteNote(item.id, item.title));
@@ -212,9 +212,9 @@ export const importGetnoteNotesFn = createServerFn({ method: 'POST' })
         failed.push({ title: item.title || item.id, message: r.problem.message });
         continue;
       }
-      const saved = await saveExternalDocs(context.supabase, context.userId, [r.value], '得到大脑');
-      results.push(...saved);
+      docs.push(r.value);
     }
+    const results = docs.length ? await saveExternalDocs(context.supabase, context.userId, docs, '得到大脑') : [];
     return { results, failed };
   });
 

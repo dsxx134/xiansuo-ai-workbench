@@ -76,52 +76,34 @@ async function insertRestoredItems(
   }));
 
   const plan = planBackupRestore(incoming, existingRefs, strategy);
-  const takenPaths = new Set(active.filter((m) => m.path).map((m) => m.path));
-
-  let added = 0;
+  const { KnowledgeRepository } = await import('./knowledge-store.server');
   const toInsert = plan.toInsert.slice(0, MAX_FILES);
-  for (let i = 0; i < toInsert.length; i += 50) {
-    const chunk = toInsert.slice(i, i + 50).map((item) => {
-      let nextPath = item.path.trim();
-      if (nextPath) {
-        if (takenPaths.has(nextPath)) nextPath = '';
-        else takenPaths.add(nextPath);
-      }
-      return {
-        owner_id: userId,
-        kind: item.kind,
-        title: item.title,
-        category: cleanCategory(item.category),
-        content: item.content,
-        source: item.source || '备份恢复',
-        path: nextPath,
-        alias: item.alias || '',
-        real_name: item.real_name || '',
-      };
-    });
-    const ins = await db.from('workbench_materials').insert(chunk);
-    if (ins.error) throw new Error('写入恢复资料失败，请重试');
-    added += chunk.length;
-  }
+  const saved = await KnowledgeRepository.saveBatch(
+    db,
+    userId,
+    toInsert.map((item) => ({
+      kind: item.kind,
+      title: item.title,
+      category: cleanCategory(item.category),
+      content: item.content,
+      source: item.source || '备份恢复',
+      path: item.path.trim(),
+      alias: item.alias || '',
+      real_name: item.real_name || '',
+    })),
+    {
+      onPathConflict: 'clear',
+      extraFolders: incomingFolders,
+      skipMirror: true,
+    },
+  );
 
-  const kb = kbShape.parse(stRes.data?.kb ?? {});
-  const extraFolders = [
-    ...incomingFolders,
-    ...plan.toInsert.filter((x) => x.kind === 'knowledge' && x.category).map((x) => x.category),
-  ]
-    .map(cleanCategory)
-    .filter(Boolean);
-  const beforeCount = kb.folders.length;
-  const mergedFolders = [...new Set([...kb.folders, ...extraFolders])].slice(0, 200);
-  const foldersAdded = Math.max(0, mergedFolders.length - beforeCount);
-  if (foldersAdded > 0) {
-    await db.from('workbench_settings').upsert({
-      owner_id: userId,
-      kb: json({ ...kb, folders: mergedFolders }),
-    });
-  }
-
-  return { added, skipped: plan.skipped, conflicts: plan.conflicts, foldersAdded };
+  return {
+    added: saved.added,
+    skipped: plan.skipped,
+    conflicts: plan.conflicts,
+    foldersAdded: saved.foldersAdded,
+  };
 }
 
 export interface BackupStatus {
@@ -209,12 +191,8 @@ export const updateMirrorConfigFn = createServerFn({ method: 'POST' })
     if (!checked.ok) throw new Error(checked.error);
 
     await saveLocalMirrorFile({ enabled: data.enabled, dir: checked.normalized });
-    const stRes = await context.supabase.from('workbench_settings').select('kb').maybeSingle();
-    const kb = kbShape.parse(stRes.data?.kb ?? {});
-    await context.supabase.from('workbench_settings').upsert({
-      owner_id: context.userId,
-      kb: json({ ...kb, mirrorEnabled: data.enabled, mirrorDir: checked.normalized }),
-    });
+    const { patchKb } = await import('./kb-settings.server');
+    const savedKb = await patchKb(context.supabase, context.userId, { mirrorEnabled: data.enabled, mirrorDir: checked.normalized });
 
     if (data.enabled) {
       const synced = await syncMirrorNow(context.supabase, context.userId, checked.normalized);
@@ -231,7 +209,7 @@ export const updateMirrorConfigFn = createServerFn({ method: 'POST' })
     return {
       enabled: false,
       dir: checked.normalized,
-      syncedAt: kb.mirrorSyncedAt,
+      syncedAt: savedKb.mirrorSyncedAt,
       diskCount: disk.fileCount,
     };
   });

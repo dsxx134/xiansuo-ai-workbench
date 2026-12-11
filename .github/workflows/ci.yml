@@ -1,0 +1,65 @@
+name: CI Gate
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Tests, Parity, Export & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Install embedded PGlite test runtime
+        run: npm --prefix electron install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run unit & integration tests
+        run: npx vitest run
+
+      - name: Run isolated PGlite database tests
+        run: npm run test:db
+
+      - name: Verify dual-line schema & public stub parity
+        run: node scripts/check-schema-parity.mjs
+
+      - name: Verify public edition export hygiene
+        run: node scripts/public-export.mjs /tmp/public-export-ci && rm -rf /tmp/public-export-ci
+
+      - name: Run 20-case AI quality eval harness
+        run: npm run eval
+
+      - name: Build production bundle
+        env:
+          NITRO_PRESET: node-server
+          VITE_AUTH_MODE: local
+        run: npm run build

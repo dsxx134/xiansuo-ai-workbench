@@ -1,8 +1,8 @@
 import { TuningCard } from "@/components/workbench/TuningCard";
 import { KnowledgeChat } from "@/components/workbench/KnowledgeChat";
 import { ChatBubbleTrigger, ChatSide, useChatOpen } from "@/components/workbench/ChatPanel";
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { Brain, FolderOpen, FolderTree, Library, ShieldCheck } from "lucide-react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { Brain, FolderOpen, FolderTree, History, Library, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -11,9 +11,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { KnowledgeTree, WorkspaceCard } from "@/components/workbench/KnowledgeBase";
 import { KnowledgeBackupCard } from "@/components/workbench/KnowledgeBackupCard";
 import { MemoryVault } from "@/components/workbench/MemoryVault";
+import { WorkbenchAuditBanner } from "@/components/workbench/WorkbenchAuditCard";
 import { PageHeader } from "@/components/workbench/bits";
 import { MaterialTools } from "@/components/workbench/PageTools";
 import { PREVIEW_MEMORIES } from "@/lib/mock/memory-preview";
+import { memoriesForVault } from "@/lib/tuning";
+import { useIsReplayReadOnly } from "@/components/workbench/ReplayWorkbenchProvider";
 import { useWorkbench, type Material, type MaterialDraft } from "@/lib/workbench-store";
 
 export const Route = createFileRoute("/materials")({
@@ -41,21 +44,30 @@ const CATEGORIES = ["产品", "客户常见顾虑", "案例", "其他"];
 const blank = (kind: "business" | "client"): MaterialDraft => ({ kind, category: kind === "business" ? "产品" : "", title: "", content: "", alias: "", real_name: "" });
 
 function MaterialsPage() {
-  const wb = useWorkbench();
   const search = Route.useSearch();
+  return <MaterialsPageContent searchOverride={search} />;
+}
+
+export function MaterialsPageContent({ searchOverride }: { searchOverride?: ReturnType<typeof Route.useSearch> } = {}) {
+  const isReplayReadOnly = useIsReplayReadOnly();
+  const wb = useWorkbench();
+  const routeSearch = searchOverride ?? {};
   const navigate = useNavigate();
+  const [localSearch, setLocalSearch] = useState<{ tab?: "memory" | "files"; sop?: string; panel?: "folders" | "backup" }>(() => routeSearch);
+  const search = isReplayReadOnly ? localSearch : routeSearch;
   const [draft, setDraft] = useState<MaterialDraft | null>(null);
   const activeTab: "files" | "memory" = search.tab ?? (wb.userId ? "files" : "memory");
   const [livePending, setLivePending] = useState<number | null>(null);
   const [chatOpen, setChatOpen] = useChatOpen(true);
   const pendingCount = wb.userId
-    ? wb.memories.filter((m) => m.status === "pending").length
-    : (livePending ?? PREVIEW_MEMORIES.filter((m) => m.status === "pending").length);
+    ? memoriesForVault(wb.memories).filter((m) => m.status === "pending").length
+    : (livePending ?? memoriesForVault(PREVIEW_MEMORIES).filter((m) => m.status === "pending").length);
   const openConflicts = wb.userId ? wb.kb.conflicts.filter((c) => c.status === "open").length : 0;
   const setTab = (tab: "files" | "memory") => {
     const next: { tab: "memory" | "files"; sop?: string; panel?: "folders" | "backup" } = { tab };
     if (tab === "memory" && search.sop) next.sop = search.sop;
     if (search.panel) next.panel = search.panel;
+    if (isReplayReadOnly) { setLocalSearch(next); return; }
     void navigate({ to: "/materials", search: next, replace: true });
   };
   const togglePanel = (target: "folders" | "backup") => {
@@ -63,6 +75,7 @@ function MaterialsPage() {
     if (search.tab) next.tab = search.tab;
     if (search.sop) next.sop = search.sop;
     if (search.panel !== target) next.panel = target;
+    if (isReplayReadOnly) { setLocalSearch(next); return; }
     void navigate({ to: "/materials", search: next, replace: true });
   };
   const edit = (m: Material) => { setDraft({ id: m.id, kind: m.kind === "client" ? "client" : "business", category: m.category, title: m.title, content: m.content, alias: m.alias, real_name: m.real_name, expectedUpdatedAt: m.updated_at }); window.scrollTo({ top: 0 }); };
@@ -95,11 +108,20 @@ function MaterialsPage() {
               <ShieldCheck className="size-4" />
               备份与同步
             </Button>
+            {!isReplayReadOnly && (
+              <Button asChild variant="outline" size="sm" data-testid="materials-replay-link">
+                <Link to="/replay" search={{ board: "materials" }}>
+                  <History className="size-4" />
+                  历史快照
+                </Link>
+              </Button>
+            )}
           </div>
         )}
       </PageHeader>
       {wb.userId && search.panel === "folders" && <div className="mt-4"><WorkspaceCard /></div>}
       {wb.userId && search.panel === "backup" && <div className="mt-4"><KnowledgeBackupCard /></div>}
+      {wb.userId && !isReplayReadOnly && <WorkbenchAuditBanner board="knowledge" />}
       <TuningCard target="knowledge" />
 
       <div className="mt-5 inline-flex max-w-full flex-wrap rounded-2xl border border-border bg-muted/60 p-1 text-sm" role="tablist" aria-label="知识库板块">
@@ -121,6 +143,11 @@ function MaterialsPage() {
         <p className="mt-6 rounded-2xl border border-dashed border-border p-6 text-sm text-muted-foreground"><button type="button" onClick={() => wb.askLogin("登录后可以连接本地文件夹并保存资料")} className="text-primary hover:underline">登录</button>后可以连接本地文件夹、保存你的业务介绍和客户资料；当前可先在左侧「记忆与偏好」体验交互预览。</p>
       ) : (
         <>
+          {wb.materials.length === 0 && search.panel !== "folders" && search.panel !== "backup" && (
+            <div className="mt-4" data-testid="empty-kb-import">
+              <WorkspaceCard />
+            </div>
+          )}
           {draft && <Editor key={draft.id ?? `new-${draft.kind}`} draft={draft} onClose={() => setDraft(null)} />}
           <KnowledgeTree onEdit={edit} onAdd={(kind) => { setDraft(blank(kind)); window.scrollTo({ top: 0 }); }} />
         </>

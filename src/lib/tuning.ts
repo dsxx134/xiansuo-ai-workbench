@@ -6,8 +6,8 @@ import type { WorkflowStep } from './workbench-engine';
 
 export const TUNE_TARGETS = ['preference', 'sop', 'knowledge', 'skill'] as const;
 export type TuneTarget = (typeof TUNE_TARGETS)[number];
-export const TARGET_LABEL: Record<TuneTarget, string> = { preference: '写作偏好', sop: 'SOP', knowledge: '知识库', skill: 'Skill' };
-export const TARGET_PAGE: Record<TuneTarget, '/playbooks' | '/materials' | '/skills'> = { preference: '/playbooks', sop: '/playbooks', knowledge: '/materials', skill: '/skills' };
+export const TARGET_LABEL: Record<TuneTarget, string> = { preference: '记忆偏好', sop: 'SOP', knowledge: '知识库', skill: 'Skill' };
+export const TARGET_PAGE: Record<TuneTarget, '/playbooks' | '/materials' | '/skills'> = { preference: '/materials', sop: '/playbooks', knowledge: '/materials', skill: '/skills' };
 export const TUNE_SOURCES = ['task_tune', 'chat'] as const;
 export const TUNE_ITEM_LIMIT = 5;
 
@@ -98,6 +98,35 @@ export function buildNewSopSteps(input: { name: string; rule: string; said?: str
   ];
 }
 
+// 四象限硬护栏：单句个人表达习惯、避坑约束或单个工具选用规则，除非明确涉及多阶段流程步骤编排/增删步骤/人工卡点，否则拦截误分进 SOP，自动改归「记忆偏好」。
+const MULTI_STAGE_SOP_RE = /(第[一二三四五六七八九十\d]+步|增加一步|新增一步|加一步|删掉这一步|拆成两步|先.+再.+最后|步骤顺序|流程阶段|人工确认节点|发完后|发布前必须停|扇出子任务|端到端流程)/;
+const PREF_RULE_HINT_RE = /(必须用|不要用|别用|禁止|避免|绝不|优先用|不要写|别写|流水账|语气|口吻|工具词|专业名词|字数|开头|结尾|采集工具|默认原地覆盖|先查是否已有|先看有没有旧文件|不要从零新建)/;
+
+export function classifyTuningBoundary(input: {
+  rule: string;
+  said?: string | null;
+  proposedTarget: TuneTarget;
+  stepTitle?: string | null;
+}): { target: TuneTarget; reroutedFrom?: TuneTarget; reason?: string } {
+  const target = tuneTarget(input.proposedTarget);
+  if (target !== 'sop') return { target };
+  const text = `${input.rule ?? ''} ${input.said ?? ''}`.trim();
+  if (!text) return { target };
+  if (MULTI_STAGE_SOP_RE.test(text)) return { target: 'sop' };
+  if (PREF_RULE_HINT_RE.test(text) || (!input.stepTitle?.trim() && text.length <= 220)) {
+    return {
+      target: 'preference',
+      reroutedFrom: 'sop',
+      reason: '单句工具选用、避坑约束或风格习惯属于「记忆偏好」，不进入多阶段「业务 SOP」步骤骨架',
+    };
+  }
+  return { target: 'sop' };
+}
+
+// 统一「记忆与偏好」总览视图的投影：仅归属 preference 的条目，与顶部导航角标口径完全对齐。
+export const memoriesForVault = <T extends { target?: string | null }>(rows: readonly T[]): T[] =>
+  rows.filter((r) => tuneTarget(r.target) === 'preference');
+
 // 统一判断存量匹配 vs 增量新建：
 // - sop：带 new: 或未命中存量 SOP 列表的明确新名 → 增量 SOP 提议；命中存量列表则返回对应 SOP id；空名随当前任务 SOP，无则退回写作偏好。
 // - skill：带 new: 或未命中存量 Skill 的明确新名 → 增量 Skill 提议（不被单个存量 Skill 强行劫持）；仅空名时才兜底唯一存量 Skill 或退回写作偏好。
@@ -131,6 +160,86 @@ export function settleTarget(
   }
   if (item.target === 'knowledge') return { target: 'knowledge', ref: name.replace(/^\/+|\/+$/g, '').slice(0, 120) };
   return { target: 'preference', ref: '' };
+}
+
+export interface TuningDestinationInput {
+  rule: string;
+  said?: string | undefined;
+  target: TuneTarget;
+  targetRef?: string | undefined;
+  stepTitle?: string | undefined;
+  currentPlaybook?: { id: string; title: string } | null | undefined;
+  playbooks?: readonly { id: string; title: string }[] | undefined;
+  steps?: readonly { id: string; title: string }[] | undefined;
+  skills?: readonly { id: string; name: string }[] | undefined;
+}
+
+export interface TuningDestination {
+  target: TuneTarget;
+  targetRef: string;
+  playbookId: string | null;
+  playbookTitle: string;
+  stepId: string;
+  stepTitle: string;
+  reroutedFrom?: TuneTarget;
+  reroutedReason?: string;
+}
+
+// 统一解析一条调优意见的最终去向（先走 settleTarget 匹配存量 SOP/Skill/新建前缀，再过四象限硬护栏）。
+export function resolveTuningDestination(input: TuningDestinationInput): TuningDestination {
+  const playbooks = [...(input.playbooks ?? [])];
+  const skills = [...(input.skills ?? [])];
+  const steps = input.steps ?? [];
+  const currentPb = input.currentPlaybook ?? null;
+  const refName = input.targetRef !== undefined ? input.targetRef : input.target === 'knowledge' ? '业务口径' : '';
+  const rawWhere = settleTarget(
+    { target: input.target, ref_name: refName },
+    { playbook: !!currentPb, playbooks, skills },
+  );
+  const boundary = classifyTuningBoundary({
+    rule: input.rule,
+    said: input.said ?? '',
+    proposedTarget: rawWhere.target,
+    stepTitle: input.stepTitle ?? '',
+  });
+  if (boundary.target !== rawWhere.target) {
+    return {
+      target: boundary.target,
+      targetRef: '',
+      playbookId: currentPb?.id ?? null,
+      playbookTitle: currentPb?.title ?? '',
+      stepId: '',
+      stepTitle: '',
+      ...(boundary.reroutedFrom ? { reroutedFrom: boundary.reroutedFrom } : {}),
+      ...(boundary.reason ? { reroutedReason: boundary.reason } : {}),
+    };
+  }
+  if (rawWhere.target === 'sop' && isNewSopRef(rawWhere.ref)) {
+    return { target: 'sop', targetRef: rawWhere.ref, playbookId: null, playbookTitle: '', stepId: '', stepTitle: '' };
+  }
+  if (rawWhere.target === 'sop' && /^[0-9a-f-]{36}$/i.test(rawWhere.ref) && rawWhere.ref !== currentPb?.id) {
+    const hitPb = playbooks.find((p) => p.id === rawWhere.ref);
+    return {
+      target: 'sop',
+      targetRef: '',
+      playbookId: hitPb?.id ?? null,
+      playbookTitle: hitPb?.title ?? '',
+      stepId: '',
+      stepTitle: (input.stepTitle ?? '').trim().slice(0, 120),
+    };
+  }
+  const stepNeed = (input.stepTitle ?? '').trim();
+  const matchedStep = stepNeed
+    ? steps.find((x) => x.title === stepNeed || x.title.includes(stepNeed) || stepNeed.includes(x.title))
+    : undefined;
+  return {
+    target: rawWhere.target,
+    targetRef: rawWhere.target === 'sop' ? '' : rawWhere.ref,
+    playbookId: currentPb?.id ?? null,
+    playbookTitle: currentPb?.title ?? '',
+    stepId: matchedStep?.id ?? '',
+    stepTitle: matchedStep?.title ?? (rawWhere.target === 'sop' ? stepNeed.slice(0, 120) : ''),
+  };
 }
 
 // 一句意见模型没给出提议时，也原样记下来等机主处理：意见不能丢。
@@ -213,4 +322,123 @@ export function isStale(m: { status: string; enabled?: boolean; used_in?: unknow
   if (usedInSchema.parse(m.used_in ?? []).length) return false;
   const since = Date.parse(m.confirmed_at ?? m.updated_at);
   return Number.isFinite(since) && now - since > STALE_DAYS * 86400000;
+}
+
+// Graphiti/Zep 风格偏好时序失效判定：当新确认一条记忆偏好时，识别同 SOP 作用域下语义高度重合
+// 或主题一致但指令极性反转（不要/禁止/别 vs 必须/一定/优先）的旧生效偏好，保留历史仅置为失效。
+const PREF_NEG_POLARITY_RE = /(?:不要|禁止|严禁|禁用|绝不|切忌|避免|不能|不可|少用|(?<![特区类识辨告离分])别)/;
+const PREF_POS_POLARITY_RE = /(?:必须|(?<!不)一定|优先|务必|多用|坚持)/;
+const PREF_DIRECTIVE_STRIP_RE = /(?:绝对|严格|一律|千万|尽量|适当|不要|禁止|严禁|禁用|绝不|切忌|避免|不能|不可|少用|(?<![特区类识辨告离分])别|必须|(?<!不)一定|优先|务必|多用|坚持)/g;
+const PREF_PUNCT_RE = /[\s\u3000，。！？、；：“”‘’（）()【】[\]《》<>·—\-_.,!?;:'"「」]+/g;
+
+export interface ActivePreferenceCandidate {
+  id: string;
+  rule: string;
+  playbook_id?: string | null | undefined;
+  target?: string | null | undefined;
+  status?: string | null | undefined;
+  enabled?: boolean | undefined;
+  evidence?: unknown;
+}
+
+export type IncomingPreferenceInput =
+  | string
+  | {
+      id?: string | undefined;
+      rule: string;
+      playbook_id?: string | null | undefined;
+    };
+
+type DirectivePolarity = 'negative' | 'positive' | 'neutral';
+
+function detectDirectivePolarity(rule: string): DirectivePolarity {
+  const hasNeg = PREF_NEG_POLARITY_RE.test(rule);
+  const hasPos = PREF_POS_POLARITY_RE.test(rule);
+  if (hasNeg && !hasPos) return 'negative';
+  if (hasPos && !hasNeg) return 'positive';
+  return 'neutral';
+}
+
+function buildRuleBigrams(text: string): Set<string> {
+  const clean = text.toLowerCase().replace(PREF_PUNCT_RE, '');
+  const out = new Set<string>();
+  if (!clean) return out;
+  if (clean.length === 1) {
+    out.add(clean);
+    return out;
+  }
+  for (let i = 0; i < clean.length - 1; i += 1) {
+    out.add(clean.slice(i, i + 2));
+  }
+  return out;
+}
+
+function bigramOverlap(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): { inter: number; dice: number; minOverlap: number } {
+  if (!a.size || !b.size) return { inter: 0, dice: 0, minOverlap: 0 };
+  let inter = 0;
+  for (const g of a) {
+    if (b.has(g)) inter += 1;
+  }
+  return {
+    inter,
+    dice: (2 * inter) / (a.size + b.size),
+    minOverlap: inter / Math.min(a.size, b.size),
+  };
+}
+
+export function findSupersededPreferences<T extends ActivePreferenceCandidate>(
+  incomingRule: IncomingPreferenceInput,
+  existingActivePrefs: readonly T[],
+  opts?: { playbookId?: string | null | undefined; excludeId?: string | undefined },
+): T[] {
+  const ruleText = (typeof incomingRule === 'string' ? incomingRule : incomingRule.rule).trim();
+  if (!ruleText) return [];
+  const scopePlaybookId =
+    opts && 'playbookId' in opts
+      ? (opts.playbookId ?? null)
+      : typeof incomingRule === 'object'
+        ? (incomingRule.playbook_id ?? null)
+        : null;
+  const excludeId = opts?.excludeId ?? (typeof incomingRule === 'object' ? incomingRule.id : undefined);
+
+  const incomingNorm = ruleText.toLowerCase().replace(PREF_PUNCT_RE, '');
+  const incomingTopic = buildRuleBigrams(ruleText.replace(PREF_DIRECTIVE_STRIP_RE, ''));
+  const incomingPolarity = detectDirectivePolarity(ruleText);
+  if (!incomingNorm || !incomingTopic.size) return [];
+
+  const superseded: T[] = [];
+  for (const cand of existingActivePrefs) {
+    if (excludeId && cand.id === excludeId) continue;
+    if (cand.enabled === false) continue;
+    if (cand.target !== undefined && cand.target !== null && tuneTarget(cand.target) !== 'preference') continue;
+    if (cand.status !== undefined && cand.status !== null && cand.status !== 'confirmed' && cand.status !== 'adopted') continue;
+    if ((cand.playbook_id ?? null) !== scopePlaybookId) continue;
+
+    const candRule = (cand.rule ?? '').trim();
+    if (!candRule) continue;
+    const candNorm = candRule.toLowerCase().replace(PREF_PUNCT_RE, '');
+    if (candNorm === incomingNorm) {
+      superseded.push(cand);
+      continue;
+    }
+
+    const candTopic = buildRuleBigrams(candRule.replace(PREF_DIRECTIVE_STRIP_RE, ''));
+    const { inter, dice, minOverlap } = bigramOverlap(incomingTopic, candTopic);
+    if (inter >= 2 && dice >= 0.45) {
+      superseded.push(cand);
+      continue;
+    }
+
+    const candPolarity = detectDirectivePolarity(candRule);
+    const opposing =
+      (incomingPolarity === 'negative' && candPolarity === 'positive') ||
+      (incomingPolarity === 'positive' && candPolarity === 'negative');
+    if (opposing && ((inter === 1 && dice === 1) || (inter >= 2 && (dice >= 0.3 || minOverlap >= 0.45)))) {
+      superseded.push(cand);
+    }
+  }
+  return superseded;
 }

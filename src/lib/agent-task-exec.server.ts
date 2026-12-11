@@ -1,25 +1,34 @@
-// 外部 Agent 参与任务理解与步骤执行的后端逻辑（AX 第二版）：
-// 认领/交回均与内部 AI 共用同一状态机（workbench-engine）和共用产出校验器（step-output-validator），
+// 外部 Agent 参与任务理解与步骤执行的薄适配层（委托 TaskExecution 与 TaskRepo）：
+// 认领/交回均与内部 AI 共用同一状态机（workbench-engine）、同一上下文装配（task-execution.server）和同一仓储乐观锁（task-repo.server），
 // 绝不替机主确认理解、确认步骤、发布、联系客户或花钱。
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { z } from 'zod';
-import type { Database } from '@/integrations/supabase/types';
-import { AgentError, agentFail, asJson, validUuid, waitingFor } from './agent-errors';
-import { BUILTIN_PLAYBOOKS, builtinId } from './builtin-playbooks';
+import { AgentError, agentFail, validUuid, waitingFor } from './agent-errors';
 import type { Caller } from './caller.server';
-import { serverAuthMode } from './hosting';
-import { rulingsFor } from './knowledge-conflict';
-import { PRESET_CATEGORIES, cleanCategory } from './knowledge';
+import {
+  classifyBlockerReport,
+  effectiveExecutionStyle,
+  effectiveStepGoal,
+  type BlockerTier,
+} from './goal-loop-contract';
+import { cleanCategory } from './knowledge';
 import { log } from './log.server';
-import { activeMemoriesForRun } from './memory-preferences';
-import { kbShape } from './settings-shape';
-import { isSavedSkill, truncateSkill, type ExternalCall, type SkillRef } from './skills';
+import { recordMetricEvent } from './observability.server';
+import { StepOutputValidationError, auditStepOutputQuality, validateAndBuildStepOutput } from './step-output-validator';
 import { generalizeSopName, stepSkillsOf } from './sop-skill';
 import { DETAIL_SHOWN, checkPick, settleSop, type DraftStep } from './sop-match';
-import { StepOutputValidationError, validateAndBuildStepOutput } from './step-output-validator';
+import { type ExternalCall, type SkillRef } from './skills';
+import {
+  KIND_LABEL,
+  PROACTIVE_KB_RETRIEVAL_RULE,
+  applyEngineActionWithMeta,
+  assembleStepContext,
+  assembleUnderstandContext,
+  resolveAntigravityEngineLabel,
+  selectMaterialsForStep,
+  triggerServerTaskProgression,
+} from './task-execution.server';
+import { getTask, updateTaskSummaryColumns } from './task-repo.server';
 import { HORIZONS, PRIORITIES, cleanProject } from './task-tree';
-import { recordUse } from './tuning';
-import { STEP_SYSTEM_PROMPT, fileOutputs, withClient } from './workbench-ai.server';
+import { STEP_SYSTEM_PROMPT } from './workbench-ai.server';
 import {
   MATERIAL_KINDS,
   MAX_MORE_QUESTIONS,
@@ -29,51 +38,28 @@ import {
   needsUnderstanding,
   normalizeSteps,
   pendingWork,
+  previouslyAskedQuestions,
   resolveAskChecks,
-  resultsFor,
-  scopeSupplements,
-  stepSchema,
   upgradeState,
-  type TaskAction,
+  type Settled,
   type TaskState,
   type UnderstoodPayload,
   type WorkflowStep,
 } from './workbench-engine';
 
-type Db = SupabaseClient<Database>;
-
-const KIND_LABEL: Record<string, string> = { business: '老板自己的业务资料', client: '客户资料', knowledge: '知识库文件' };
-
-const humanEdits = (o: TaskState['outputs'][number]) => {
-  if (o.held) return { 说明: '这份是先占位做出来的，老板还没看过；【待补充】的地方依然没有答案，不要当成已确认的事实' };
-  const edits = o.items
-    .filter((it) => it.original !== undefined)
-    .map((it) => ({ 名称: it.title, AI原稿: (it.original ?? '').slice(0, 3000), 老板改定: it.body.slice(0, 3000) }));
-  return edits.length
-    ? { 老板改动过的地方: edits, 其余各条: '老板看过，没有改动' }
-    : { 老板改动过的地方: [], 说明: '老板看过并确认了这份成果，一条都没有改；上面的正文就是最终版本' };
-};
-
-async function loadTask(db: Db, taskId: string, revision: number) {
-  const r = await db.from('workbench_tasks').select('*').eq('id', validUuid(taskId)).maybeSingle();
-  if (r.error) agentFail('读取任务失败');
-  if (!r.data) agentFail('没找到这件事');
-  if (r.data.revision !== revision) agentFail('这件事已在其他页面变化，请先用 get_task 获取最新 revision');
-  const state = upgradeState(r.data.state);
+async function loadTaskForAgent(db: Caller['db'], userId: string, taskId: string, revision: number) {
+  let detail;
+  try {
+    detail = await getTask(db, userId, validUuid(taskId), { includeMeta: false });
+  } catch (e) {
+    if (e instanceof AgentError) throw e;
+    agentFail('读取任务失败');
+  }
+  if (!detail) agentFail('没找到这件事');
+  if (detail.row.revision !== revision) agentFail('这件事已在其他页面变化，请先用 get_task 获取最新 revision');
+  const state = upgradeState(detail.state);
   if (state.sample) agentFail('示例任务只供演示，外部 Agent 不能修改');
-  return { row: r.data, state };
-}
-
-async function saveState(db: Db, id: string, revision: number, state: TaskState, action: TaskAction['type'], results: unknown[] = []): Promise<number> {
-  const r = await db.rpc('apply_workbench_task', {
-    p_id: id,
-    p_revision: revision,
-    p_state: asJson(state),
-    p_action: action,
-    p_results: asJson(results),
-  });
-  if (r.error) throw new AgentError(r.error.message || '保存任务状态失败，请先刷新任务');
-  return r.data;
+  return { row: detail.row, state, detail };
 }
 
 const withStepIds = (steps: DraftStep[], prefix: string): WorkflowStep[] =>
@@ -89,82 +75,85 @@ const withStepIds = (steps: DraftStep[], prefix: string): WorkflowStep[] =>
     })),
   );
 
-async function loadSopCandidates(db: Db) {
-  const [pb, vs] = await Promise.all([
-    db.from('workbench_playbooks').select('id,title,current_version,status,purpose').order('created_at', { ascending: false }).limit(50),
-    db.from('workbench_versions').select('playbook_id,version,steps').order('version', { ascending: false }).limit(200),
-  ]);
-  if (pb.error || vs.error) agentFail('读取 SOP 失败');
-  const mine = (pb.data ?? []).flatMap((p) => {
-    const v = (vs.data ?? []).find((x) => x.playbook_id === p.id && x.version === p.current_version);
-    const steps = stepSchema.array().safeParse(v?.steps);
-    return steps.success && steps.data.length
-      ? [{
-          id: p.id,
-          uuid: p.id as string | null,
-          title: p.title,
-          version: p.current_version,
-          when: p.purpose,
-          type: p.status === 'fixed' ? '已固化' : '试跑中',
-          steps: steps.data,
-          basis: `用你的业务 SOP「${p.title}」第 ${p.current_version} 版（${p.status === 'fixed' ? '已固化' : '试跑中'}）`,
-        }]
-      : [];
-  });
-  const builtin = BUILTIN_PLAYBOOKS.map((p) => ({
-    id: builtinId(p.key),
-    uuid: null as string | null,
-    title: p.title,
-    version: 1,
-    when: p.when,
-    type: '参考草稿',
-    steps: p.steps,
-    basis: `参考草稿「${p.title}」（还没经你审定，这次先照它试做）`,
-  }));
-  return { mine, builtin, candidates: [...mine, ...builtin] };
-}
-
-export async function agentClaimUnderstanding({ db }: Caller, input: { taskId: string; revision: number }) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+export async function agentClaimUnderstanding({ db, userId }: Caller, input: { taskId: string; revision: number }) {
+  const { row, state, detail } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   if (!needsUnderstanding(state)) agentFail('这件事现在不需要重新理解');
-  let claimed: TaskState;
-  let newRev: number;
+
+  let claimedRev: number;
+  let claimedRow = row;
+  let claimedState = state;
   try {
-    claimed = applyAction(state, { type: 'claim', target: 'understand' });
-    newRev = await saveState(db, row.id, row.revision, claimed, 'claim');
+    const claimed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'claim', target: 'understand' },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: false },
+    );
+    claimedRev = claimed.revision;
+    claimedRow = claimed.row;
+    claimedState = claimed.state;
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '现在不能认领理解');
   }
 
-  const [{ mine, builtin }, ms, ps, sk] = await Promise.all([
-    loadSopCandidates(db),
-    db.from('workbench_materials').select('id,kind,category,title,content').is('deleted_at' as never, null).order('created_at', { ascending: false }).limit(200),
-    db.from('workbench_tasks').select('project').neq('project', '').limit(500),
-    db.from('workbench_skills').select('id,name,description').order('updated_at', { ascending: false }).limit(80),
-  ]);
-  if (ms.error || ps.error || sk.error) agentFail('读取资料失败');
+  let ctx;
+  try {
+    ctx = await assembleUnderstandContext(db, userId, row.id, {
+      detail: { ...detail, row: claimedRow, state: claimedState },
+    });
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : '').trim() || '读取资料失败';
+    await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'fail', message: message.slice(0, 500) },
+      'agent',
+      { expectedRevision: claimedRev, fileOutputs: false },
+    ).catch(() => undefined);
+    throw new AgentError(message);
+  }
 
-  const fixed = state.steps.length > 0;
   return {
     task_id: row.id,
-    revision: newRev,
-    request: state.input,
-    answer: state.answer ?? '',
-    already_assigned_steps: fixed ? state.steps.map((s) => s.title) : null,
-    already_assigned_step_asks: fixed ? state.steps.filter((s) => s.kind === 'work' && s.ask.trim()).map((s) => ({ title: s.title, ask: s.ask })) : [],
-    existing_projects: [...new Set((ps.data ?? []).map((x) => x.project))].slice(0, 40),
-    knowledge_categories: [...new Set([...PRESET_CATEGORIES, ...(ms.data ?? []).map((m) => m.category).filter(Boolean)])].slice(0, 80),
-    own_sops: fixed ? [] : mine.map((c) => ({ id: c.id, title: c.title, status: c.type, purpose: c.when, version: c.version, steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
-    reference_sops: fixed ? [] : builtin.map((c) => ({ id: c.id, title: c.title, purpose: c.when, steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })) })),
-    own_skills: (sk.data ?? []).map((s) => ({ id: s.id, name: s.name, description: (s.description ?? '').slice(0, 160) })),
-    materials: (ms.data ?? []).map((m) => ({
+    revision: claimedRev,
+    request: claimedState.input,
+    answer: claimedState.answer ?? '',
+    already_assigned_steps: ctx.fixed ? claimedState.steps.map((s) => s.title) : null,
+    already_assigned_step_asks: ctx.fixed
+      ? claimedState.steps.filter((s) => s.kind === 'work' && s.ask.trim()).map((s) => ({ title: s.title, ask: s.ask }))
+      : [],
+    existing_projects: ctx.existingProjects,
+    knowledge_categories: ctx.knowledgeCategories,
+    own_sops: ctx.fixed
+      ? []
+      : ctx.mine.map((c) => ({
+          id: c.id,
+          title: c.title,
+          status: c.type,
+          purpose: c.when,
+          version: c.version,
+          steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })),
+        })),
+    reference_sops: ctx.fixed
+      ? []
+      : ctx.builtin.map((c) => ({
+          id: c.id,
+          title: c.title,
+          purpose: c.when,
+          steps: c.steps.map(({ id: _id, ...rest }) => ({ ...rest, detail: rest.detail.slice(0, DETAIL_SHOWN) })),
+        })),
+    own_skills: ctx.savedSkills.map((s) => ({ id: s.id, name: s.name, description: s.description.slice(0, 160) })),
+    materials: ctx.visibleMaterials.map((m) => ({
       id: m.id,
       kind: m.kind,
       folder: m.category,
       title: m.title,
       opening: m.content.slice(0, 500),
     })),
-    next_step: '分析后调用 submit_task_understanding 提交理解与 SOP 选择（或调用 fail_task_work 释放锁）。提交后仍由机主在工作台确认。',
+    next_step: `${PROACTIVE_KB_RETRIEVAL_RULE}分析后调用 submit_task_understanding 提交理解与 SOP 选择（或调用 fail_task_work 释放锁）。提交后仍由机主在工作台确认。`,
   };
 }
 
@@ -195,26 +184,37 @@ export interface SubmitUnderstandingInput {
 }
 
 export async function agentSubmitUnderstanding({ db, userId }: Caller, input: SubmitUnderstandingInput) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+  const { row, state, detail } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   if (state.working !== 'understand' || !needsUnderstanding(state)) {
     agentFail('这件事还没有认领理解，或已经完成理解');
   }
-  const [{ candidates }, ms, sk] = await Promise.all([
-    loadSopCandidates(db),
-    db.from('workbench_materials').select('id,kind,title').is('deleted_at' as never, null).limit(500),
-    db.from('workbench_skills').select('id,name').limit(200),
-  ]);
-  if (ms.error || sk.error) agentFail('读取资料失败');
-  const savedSkills = sk.data ?? [];
-  const skillById = new Map<string, SkillRef>(savedSkills.map((s) => [s.id, { id: s.id, name: s.name }]));
 
-  const fixed = state.steps.length > 0;
+  let ctx;
+  let ms;
+  try {
+    [ctx, ms] = await Promise.all([
+      assembleUnderstandContext(db, userId, row.id, { detail }),
+      db.from('workbench_materials').select('id,kind,title').is('deleted_at' as never, null).limit(500),
+    ]);
+  } catch (e) {
+    throw new AgentError(e instanceof Error ? e.message : '读取资料失败');
+  }
+  if (ms.error) agentFail('读取资料失败');
+
+  const savedSkills = ctx.savedSkills;
+  const skillById = ctx.skillById;
+  const fixed = ctx.fixed;
+  const candidates = ctx.candidates;
+
   const draftSteps: DraftStep[] = (input.steps ?? []).map((s) => {
     const byIds = (s.skill_ids ?? []).map((sid) => skillById.get(sid)).filter((x): x is SkillRef => !!x);
     const mergedSkills = stepSkillsOf({ skill: s.skill, skills: [...(s.skills ?? []), ...byIds] }).slice(0, 6);
     return {
       title: s.title,
       detail: s.detail,
+      ...(s.goal !== undefined ? { goal: s.goal } : {}),
+      ...(s.acceptance !== undefined ? { acceptance: s.acceptance } : {}),
+      ...(s.executionStyle !== undefined ? { executionStyle: s.executionStyle } : {}),
       kind: s.kind,
       requiresConfirmation: s.requiresConfirmation,
       pauseOnQuestion: !!s.pauseOnQuestion,
@@ -254,9 +254,13 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
     known.flatMap((line, i) => {
       const b = basisList.find((x) => x.i === i + 1);
       if (!b) return [];
-      const sources = b.from === 'material'
-        ? [...new Set(b.material_ids ?? [])].filter((x) => titleOf.has(x)).slice(0, 10).map((x) => ({ id: x, title: (titleOf.get(x) ?? '').slice(0, 200) }))
-        : [];
+      const sources =
+        b.from === 'material'
+          ? [...new Set(b.material_ids ?? [])]
+              .filter((x) => titleOf.has(x))
+              .slice(0, 10)
+              .map((x) => ({ id: x, title: (titleOf.get(x) ?? '').slice(0, 200) }))
+          : [];
       return [[line, { from: b.from === 'material' && !sources.length ? ('guess' as const) : b.from, sources }]];
     }),
   );
@@ -264,7 +268,9 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
   const finalSteps = fixed
     ? state.steps
     : chosen
-      ? (adapted ? withStepIds(settled.steps.slice(0, 20), 's') : chosen.steps)
+      ? adapted
+        ? withStepIds(settled.steps.slice(0, 20), 's')
+        : chosen.steps
       : withStepIds(draftSteps.slice(0, 6), 't');
   const satisfiedAsks = resolveAskChecks(finalSteps, input.ask_checks ?? []);
   const generalizedNewTitle = generalizeSopName((input.sop_title ?? '').trim() || input.title.trim()).suggested;
@@ -275,10 +281,14 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
       if (!cleanName || savedSkills.some((s) => s.name.trim().toLowerCase() === cleanName.toLowerCase())) return null;
       const stepTitles = psItem.step_titles ?? [];
       const stepIds = finalSteps
-        .filter((st) => st.kind === 'work' && stepTitles.some((t) => {
-          const clean = t.trim();
-          return clean.length > 0 && (st.title.includes(clean) || clean.includes(st.title));
-        }))
+        .filter(
+          (st) =>
+            st.kind === 'work' &&
+            stepTitles.some((t) => {
+              const clean = t.trim();
+              return clean.length > 0 && (st.title.includes(clean) || clean.includes(st.title));
+            }),
+        )
         .map((st) => st.id);
       const firstWork = finalSteps.find((st) => st.kind === 'work');
       return {
@@ -293,8 +303,10 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
     .filter((x): x is NonNullable<typeof x> => !!x)
     .slice(0, 6);
 
+  const engineLabel = await resolveAntigravityEngineLabel(db);
   const payload: UnderstoodPayload = {
     ...(Object.keys(refs).length ? { refs } : {}),
+    engineLabel,
     goal: input.goal.slice(0, 5000),
     materials: known,
     deliverables: input.deliverables.slice(0, 30).map((x) => x.slice(0, 500)),
@@ -346,8 +358,16 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
   let next: TaskState;
   let savedRev: number;
   try {
-    next = applyAction(state, { type: 'understood', payload });
-    savedRev = await saveState(db, row.id, row.revision, next, 'understood');
+    const committed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'understood', payload },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: false },
+    );
+    next = committed.state;
+    savedRev = committed.revision;
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '提交理解失败');
   }
@@ -360,7 +380,8 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
         priority: input.priority ?? 'medium',
         horizon: input.horizon ?? 'short',
       };
-  await db.from('workbench_tasks').update({ title, ...placed }).eq('id', row.id);
+  await updateTaskSummaryColumns(db, row.id, { title, ...placed }).catch(() => undefined);
+
   try {
     const { syncBridgeJobOnUnderstandSettled } = await import('./bridge.server');
     await syncBridgeJobOnUnderstandSettled({ db, userId }, { taskId: row.id, outcome: 'done', summary: input.goal || title });
@@ -380,28 +401,8 @@ export async function agentSubmitUnderstanding({ db, userId }: Caller, input: Su
   };
 }
 
-function selectMaterialsForStep(
-  all: { id: string; title: string; kind: string; content: string }[],
-  step: Pick<WorkflowStep, 'id' | 'needs'>,
-  stepMaterials: Record<string, string[]>,
-) {
-  const picked = stepMaterials[step.id] ?? [];
-  const wanted = step.needs.length
-    ? all.filter((m) => m.kind === 'knowledge' || picked.includes(m.id) || (step.needs as string[]).includes(m.kind))
-    : all;
-  let budget = 40000;
-  const cited = wanted
-    .map((m) => {
-      const content = m.content.slice(0, Math.min(10000, Math.max(0, budget)));
-      budget -= content.length;
-      return { id: m.id, title: m.title, kind: m.kind, content };
-    })
-    .filter((m) => m.content);
-  return { wanted, cited };
-}
-
-export async function agentClaimStep({ db }: Caller, input: { taskId: string; revision: number }) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+export async function agentClaimStep({ db, userId }: Caller, input: { taskId: string; revision: number }) {
+  const { row, state, detail } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   if (state.status !== 'running') agentFail('这件事还没开始或正在等机主确认，现在不能认领步骤');
   if (state.paused) agentFail('这件事已暂停，等机主在工作台点继续');
   if (state.working !== null) agentFail(`步骤「${state.working}」正在处理中，请不要重复认领`);
@@ -413,18 +414,28 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
   if (!step) {
     const nextUndone = curState.steps.find((x) => x.status !== 'done');
     if (!nextUndone) {
-      const ticked = applyAction(curState, { type: 'tick' });
-      if (ticked.decisions.length > curState.decisions.length) {
-        await saveState(db, row.id, curRev, ticked, 'tick');
+      const preview = applyAction(curState, { type: 'tick' });
+      if (preview.decisions.length > curState.decisions.length) {
+        try {
+          await applyEngineActionWithMeta(db, userId, row.id, { type: 'tick' }, 'agent', {
+            expectedRevision: curRev,
+            fileOutputs: true,
+          });
+        } catch (e) {
+          throw new AgentError(e instanceof Error ? e.message : '推进任务收尾失败');
+        }
         agentFail('所有步骤已完成，只差机主在工作台确认收尾');
       }
       agentFail('没有需要执行的步骤');
     }
     if (nextUndone.status === 'todo') {
-      const ticked = applyAction(curState, { type: 'tick' });
-      const maybePending = pendingWork(ticked);
-      if (!maybePending) {
-        if (ticked.decisions.some((d) => !d.resolved && d.kind === 'input')) {
+      if ((RISKY_KINDS as readonly string[]).includes(nextUndone.kind)) {
+        agentFail('这一步涉及对外发布、联系客户或花钱，只能由机主本人处理');
+      }
+      const preview = applyAction(curState, { type: 'tick' });
+      const previewPending = pendingWork(preview);
+      if (!previewPending) {
+        if (preview.decisions.some((d) => !d.resolved && d.kind === 'input')) {
           agentFail('这一步开始前需要机主先补充信息，请等待机主在工作台处理');
         }
         if ((RISKY_KINDS as readonly string[]).includes(nextUndone.kind)) {
@@ -432,8 +443,27 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
         }
         agentFail('现在没有需要外部 Agent 执行的步骤');
       }
-      curRev = await saveState(db, row.id, curRev, ticked, 'tick');
-      curState = ticked;
+      let ticked;
+      try {
+        ticked = await applyEngineActionWithMeta(db, userId, row.id, { type: 'tick' }, 'agent', {
+          expectedRevision: curRev,
+          fileOutputs: true,
+        });
+      } catch (e) {
+        throw new AgentError(e instanceof Error ? e.message : '推进任务步骤失败');
+      }
+      const maybePending = pendingWork(ticked.state);
+      if (!maybePending) {
+        if (ticked.state.decisions.some((d) => !d.resolved && d.kind === 'input')) {
+          agentFail('这一步开始前需要机主先补充信息，请等待机主在工作台处理');
+        }
+        if ((RISKY_KINDS as readonly string[]).includes(nextUndone.kind)) {
+          agentFail('这一步涉及对外发布、联系客户或花钱，只能由机主本人处理');
+        }
+        agentFail('现在没有需要外部 Agent 执行的步骤');
+      }
+      curRev = ticked.revision;
+      curState = ticked.state;
       step = maybePending;
     } else if ((RISKY_KINDS as readonly string[]).includes(nextUndone.kind)) {
       agentFail('这一步涉及对外发布、联系客户或花钱，只能由机主本人处理');
@@ -442,60 +472,47 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
     }
   }
 
-  let claimed: TaskState;
   let claimedRev: number;
+  let claimedState: TaskState;
+  let claimedRow = row;
   try {
-    claimed = applyAction(curState, { type: 'claim', target: step.id });
-    claimedRev = await saveState(db, row.id, curRev, claimed, 'claim');
+    const claimed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'claim', target: step.id },
+      'agent',
+      { expectedRevision: curRev, fileOutputs: false },
+    );
+    claimedRev = claimed.revision;
+    claimedState = claimed.state;
+    claimedRow = claimed.row;
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '现在不能认领这一步');
   }
 
-  const ms = curState.materialIds.length
-    ? await db.from('workbench_materials').select('id,kind,category,title,content').is('deleted_at' as never, null).in('id', curState.materialIds)
-    : { data: [], error: null };
-  if (ms.error) agentFail('读取资料失败');
-  const all = ms.data ?? [];
-  const { cited } = selectMaterialsForStep(all, step, curState.stepMaterials);
-
-  const kbRow = cited.length ? await db.from('workbench_settings').select('kb').maybeSingle() : { data: null };
-  const rulings = rulingsFor(kbShape.parse(kbRow.data?.kb ?? {}).conflicts, cited.map((m) => m.id));
-  const memRows = await db.from('workbench_memories').select('id,playbook_id,category,rule,status,enabled,used_in,evidence').in('status', ['confirmed', 'adopted']).eq('enabled', true).limit(40);
-  const activePrefs = activeMemoriesForRun(memRows.data ?? [], curState.playbookId);
-
-  const usedRows = (memRows.data ?? []).filter((m) => m.playbook_id === null || (curState.playbookId !== null && m.playbook_id === curState.playbookId)).slice(0, 20);
-  if (usedRows.length) {
-    const use = { taskId: row.id, taskTitle: row.title, stepId: step.id, stepTitle: step.title, at: new Date().toISOString() };
-    void Promise.all(usedRows.map((m) => db.from('workbench_memories').update({ used_in: recordUse(m.used_in, use) } as never).eq('id', m.id)))
-      .catch(() => log('warn', 'agent.memory_used_failed', { count: usedRows.length }));
+  let ctx;
+  try {
+    ctx = await assembleStepContext(db, userId, row.id, step.id, {
+      detail: { ...detail, row: claimedRow, state: claimedState },
+      runTools: false,
+      recordPreferenceUse: true,
+      onMissingLocalSkill: 'skip',
+    });
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : '').trim() || '读取资料失败';
+    await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'fail', message: message.slice(0, 500) },
+      'agent',
+      { expectedRevision: claimedRev, fileOutputs: false },
+    ).catch(() => undefined);
+    throw new AgentError(message);
   }
 
-  const loadedSkills: { title: string; text: string }[] = [];
-  const attachedSkills = stepSkillsOf(step);
-  if (attachedSkills.length > 0) {
-    let localDirs: string[] | null = null;
-    for (const ref of attachedSkills) {
-      if (isSavedSkill(ref)) {
-        const sRow = await db.from('workbench_skills').select('name,content').eq('id', ref.id).maybeSingle();
-        if (!sRow.data) agentFail(`这一步引用的 Skill「${ref.name}」已经不在了，请提醒机主在工作台更新`);
-        loadedSkills.push({ title: sRow.data.name, text: truncateSkill(sRow.data.content).text });
-      } else if (serverAuthMode() === 'local') {
-        if (localDirs === null) {
-          const st = await db.from('workbench_settings').select('kb').maybeSingle();
-          localDirs = kbShape.parse(st.data?.kb ?? {}).skillDirs;
-        }
-        const { readSkill } = await import('./skills.server');
-        loadedSkills.push(await readSkill(ref, localDirs));
-      }
-    }
-  }
-  const skillInfo = loadedSkills[0] ?? null;
-
-  const { pastAnswers } = await import('./remarks.server');
-  const answered = await pastAnswers(db, 20).catch(() => []);
-  const asked = curState.outputs.filter((o) => o.stepId !== step.id).flatMap((o) => o.questions);
-  const scoped = scopeSupplements(curState, step);
-
+  const skillInfo = ctx.loadedSkills[0] ?? null;
   return {
     task_id: row.id,
     revision: claimedRev,
@@ -503,6 +520,9 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
       id: step.id,
       title: step.title,
       detail: step.detail,
+      goal: effectiveStepGoal(step),
+      ...(step.acceptance?.length ? { acceptance: step.acceptance } : {}),
+      execution_style: effectiveExecutionStyle(step),
       kind: step.kind,
       output: step.output,
       output_name: step.outputName,
@@ -511,29 +531,40 @@ export async function agentClaimStep({ db }: Caller, input: { taskId: string; re
       pause_on_question: step.pauseOnQuestion,
       step_tools: step.tools ?? [],
     },
-    request: curState.input,
-    goal: curState.understanding.goal,
-    deliverables: curState.understanding.deliverables,
-    supplements: scoped,
-    steps_overview: curState.steps.map((s, i) => ({ index: i + 1, id: s.id, title: s.title, status: s.id === step.id ? 'doing' : s.status })),
+    request: claimedState.input,
+    goal: claimedState.understanding.goal,
+    deliverables: claimedState.understanding.deliverables,
+    supplements: ctx.scopedSupplements,
+    steps_overview: claimedState.steps.map((s, i) => ({
+      index: i + 1,
+      id: s.id,
+      title: s.title,
+      status: s.id === step!.id ? 'doing' : s.status,
+    })),
     ...(skillInfo ? { skill: skillInfo } : {}),
-    ...(loadedSkills.length > 0 ? { skills: loadedSkills } : {}),
-    previous_outputs: curState.outputs
-      .filter((o) => o.stepId !== step.id)
-      .map((o) => ({ step_id: o.stepId, title: o.title, content: o.content.slice(0, 8000), ...humanEdits(o) })),
-    previously_asked_questions: curState.outputs.filter((o) => o.stepId !== step.id && !(o.held && !o.asked)).flatMap((o) => o.questions),
-    held_questions_to_ask: curState.outputs.filter((o) => o.held && !o.asked).flatMap((o) => o.questions),
-    past_answers: answered.map((a) => ({ question: a.asked, answer: a.said })),
-    active_preferences: activePrefs,
-    rulings,
-    materials: cited.map((m) => ({ id: m.id, kind: KIND_LABEL[m.kind] ?? m.kind, title: m.title, content: m.content })),
-    missing_material_kinds: step.needs
-      .filter((k) => !all.some((m) => m.kind === k))
-      .map((k) => KIND_LABEL[k] ?? k)
-      .filter((label) => !asked.some((q) => q.includes(label))),
+    ...(ctx.loadedSkills.length > 0 ? { skills: ctx.loadedSkills } : {}),
+    previous_outputs: ctx.previousOutputs.map((o) => ({
+      step_id: o.step_id,
+      title: o.title,
+      content: o.content,
+      ...o.edits,
+    })),
+    previously_asked_questions: previouslyAskedQuestions(claimedState, step!.id),
+    held_questions_to_ask: ctx.heldQuestions,
+    past_answers: ctx.answered.map((a) => ({ question: a.asked, answer: a.said })),
+    active_preferences: ctx.activePrefs,
+    rulings: ctx.rulings,
+    materials: ctx.citedMaterials.map((m) => ({
+      id: m.id,
+      kind: KIND_LABEL[m.kind] ?? m.kind,
+      title: m.title,
+      content: m.content,
+    })),
+    missing_material_kinds: ctx.missingMaterialKinds,
     output_contract: {
       system_rules: STEP_SYSTEM_PROMPT,
-      instructions: '完成后调用 submit_step_output 交回成果（items 至少 1 条非空正文；materialIds 只能填上方 materials 里出现过的 id）；无法完成时调用 fail_task_work 释放锁。',
+      proactive_retrieval_rule: PROACTIVE_KB_RETRIEVAL_RULE,
+      instructions: `${PROACTIVE_KB_RETRIEVAL_RULE}完成后调用 submit_step_output 交回成果（items 至少 1 条非空正文；materialIds 只能填上方 materials 里出现过的 id；若步骤需要配图/真实截图/脑图，可将压缩后的图片经 items[].images 直接挂卡，每张 data:image/jpeg|webp|png;base64,... 不超 110000 字符、单卡最多 9 张）；无法完成时调用 fail_task_work 释放锁。`,
     },
   };
 }
@@ -544,27 +575,56 @@ export interface SubmitStepOutputInput {
   stepId: string;
   title: string;
   summary: string;
-  items: { title: string; body: string; materialIds?: string[] | undefined }[];
+  items: { title: string; body: string; materialIds?: string[] | undefined; images?: { name: string; dataUrl: string }[] | undefined }[];
   questions?: string[] | undefined;
   agentName?: string | undefined;
   connectorCalls?: { name: string; ok?: boolean | undefined; chars?: number | undefined }[] | undefined;
+  bypassedPaths?: readonly string[] | undefined;
+  selfCheckRounds?: number | undefined;
 }
 
 export async function agentSubmitStepOutput({ db, userId }: Caller, input: SubmitStepOutputInput) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+  const { row, state } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   const step = state.steps.find((x) => x.id === input.stepId);
   if (!step) agentFail('没找到这一步');
   if (state.working !== input.stepId) {
-    agentFail(state.working ? `当前正在处理的是步骤「${state.working}」，不是「${input.stepId}」` : '请先调用 claim_task_step 认领这一步再交回成果');
+    agentFail(
+      state.working
+        ? `当前正在处理的是步骤「${state.working}」，不是「${input.stepId}」`
+        : '请先调用 claim_task_step 认领这一步再交回成果',
+    );
   }
 
   const ms = state.materialIds.length
-    ? await db.from('workbench_materials').select('id,kind,title,content').is('deleted_at' as never, null).in('id', state.materialIds)
+    ? await db
+        .from('workbench_materials')
+        .select('id,kind,title,content')
+        .is('deleted_at' as never, null)
+        .in('id', state.materialIds)
     : { data: [], error: null };
   if (ms.error) agentFail('读取资料失败');
-  const { cited } = selectMaterialsForStep(ms.data ?? [], step, state.stepMaterials);
+  const materialRows = [...(ms.data ?? [])];
+  if ((step.needs as string[]).includes('business') && !materialRows.some((m) => m.kind === 'business')) {
+    const bizRes = await db
+      .from('workbench_materials')
+      .select('id,kind,title,content')
+      .eq('kind', 'business')
+      .is('deleted_at' as never, null)
+      .order('updated_at', { ascending: false })
+      .limit(10);
+    if (!bizRes.error && Array.isArray(bizRes.data)) {
+      const seenIds = new Set(materialRows.map((m) => m.id));
+      for (const b of bizRes.data) {
+        if (b?.id && !seenIds.has(b.id)) {
+          seenIds.add(b.id);
+          materialRows.push(b);
+        }
+      }
+    }
+  }
+  const { cited } = selectMaterialsForStep(materialRows, step, state.stepMaterials);
 
-  const asked = state.outputs.filter((o) => o.stepId !== step.id).flatMap((o) => o.questions);
+  const asked = previouslyAskedQuestions(state, step.id);
   const totalChars = input.items.reduce((n, it) => n + it.body.length, 0);
   const calls: ExternalCall[] = [
     {
@@ -608,24 +668,120 @@ export async function agentSubmitStepOutput({ db, userId }: Caller, input: Submi
     throw e;
   }
 
+  const bypassedPaths = (input.bypassedPaths ?? [])
+    .map((p) => p.trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, 8);
+  const selfCheckRounds =
+    typeof input.selfCheckRounds === 'number' && Number.isFinite(input.selfCheckRounds)
+      ? Math.min(5, Math.max(0, Math.floor(input.selfCheckRounds)))
+      : 0;
+  const heldQuestionsCount = state.outputs.filter((o) => o.held).reduce((n, o) => n + o.questions.length, 0);
+  const qualityAudit = auditStepOutputQuality(payload.items, payload.questions, {
+    outputKind: step.output,
+    previouslyAskedCount: asked.length + heldQuestionsCount,
+    ...(step.acceptance?.length ? { acceptanceRubric: step.acceptance } : {}),
+  });
+
+  const engineLabel = await resolveAntigravityEngineLabel(db);
+  let settled: Record<string, Settled> = {};
+  if (payload.questions.length) {
+    try {
+      const { gateQuestions } = await import('./remarks.server');
+      settled = await gateQuestions(
+        db,
+        payload.questions,
+        cited.map((m) => ({ id: m.id, title: m.title, content: m.content })),
+        userId,
+      );
+    } catch {
+      /* 提问核对失败不影响外部 Agent 产出入库 */
+    }
+  }
+
   let next: TaskState;
   let savedRev: number;
   try {
-    next = applyAction(state, { type: 'output', payload });
-    const made = resultsFor(state, next);
-    savedRev = await saveState(db, row.id, row.revision, next, 'output', await withClient(db, next, made));
-    await fileOutputs(db, made, row.id);
+    const committed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      {
+        type: 'output',
+        payload: {
+          ...payload,
+          engineLabel,
+          ...(Object.keys(settled).length ? { settled } : {}),
+        },
+      },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: true },
+    );
+    next = committed.state;
+    savedRev = committed.revision;
+
     try {
       const { syncBridgeJobOnStepSettled } = await import('./bridge.server');
-      await syncBridgeJobOnStepSettled({ db, userId }, { taskId: row.id, stepId: step.id, outcome: 'done', summary: input.summary || input.title });
+      await syncBridgeJobOnStepSettled(
+        { db, userId },
+        { taskId: row.id, stepId: step.id, outcome: 'done', summary: input.summary || input.title },
+      );
     } catch {
       /* 同步跨设备状态失败不影响产出入库 */
+    }
+    const pendingDecision = next.decisions.find((d) => !d.resolved);
+    if (next.status === 'waiting' || pendingDecision) {
+      const hasUnansweredAsk = pendingDecision?.kind === 'input';
+      try {
+        const { enqueueOwnerNotification } = await import('./bridge.server');
+        await enqueueOwnerNotification(db, userId, {
+          kind: hasUnansweredAsk ? 'needs_input' : 'needs_review',
+          taskId: row.id,
+          stepId: step.id,
+          taskTitle: row.title,
+          stepTitle: step.title,
+          summary: input.summary || input.title || pendingDecision?.title || '',
+        });
+      } catch {
+        /* 主动通知入队失败绝不阻断步骤提交 */
+      }
+    } else if (next.status === 'done') {
+      try {
+        const { enqueueOwnerNotification } = await import('./bridge.server');
+        await enqueueOwnerNotification(db, userId, {
+          kind: 'task_done',
+          taskId: row.id,
+          stepId: step.id,
+          taskTitle: row.title,
+          stepTitle: step.title,
+          summary: input.summary || input.title || '',
+        });
+      } catch {
+        /* 主动通知入队失败绝不阻断步骤提交 */
+      }
+    }
+    if (next.status === 'running' && !next.paused && !next.working) {
+      void triggerServerTaskProgression({ db, userId }, row.id, { allowBuiltinBackground: true });
     }
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '交回步骤产出失败');
   }
 
   const savedOut = next.outputs.find((o) => o.stepId === step.id);
+  if (bypassedPaths.length > 0) {
+    recordMetricEvent('ai_path_bypass', { route: 'mcp:submit_step_output' });
+  }
+  if (selfCheckRounds > 0) {
+    recordMetricEvent('ai_self_check_retry', { route: 'mcp:submit_step_output' });
+  }
+  if (qualityAudit.falseBlockerQuestions.length > 0) {
+    recordMetricEvent('ai_false_blocker', { route: 'mcp:submit_step_output' });
+    log('warn', 'ai.false_blocker_question', {
+      taskId: row.id,
+      stepId: step.id,
+      count: qualityAudit.falseBlockerQuestions.length,
+    });
+  }
   return {
     task_id: row.id,
     revision: savedRev,
@@ -636,15 +792,73 @@ export async function agentSubmitStepOutput({ db, userId }: Caller, input: Submi
     needs_owner_confirmation: next.status === 'waiting',
     items_count: savedOut?.items.length ?? 0,
     questions: savedOut?.questions ?? [],
+    autonomy: {
+      bypassedPaths,
+      selfCheckRounds,
+      rubricUncovered: qualityAudit.rubricUncovered,
+      falseBlockerQuestions: qualityAudit.falseBlockerQuestions,
+    },
   };
 }
 
-export async function agentFailTaskWork({ db, userId }: Caller, input: { taskId: string; revision: number; message: string }) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+export interface FailTaskWorkInput {
+  taskId: string;
+  revision: number;
+  message: string;
+  blockerTier?: BlockerTier | undefined;
+  attemptedPaths?: readonly string[] | undefined;
+}
+
+export async function agentFailTaskWork(
+  { db, userId }: Caller,
+  input: FailTaskWorkInput,
+) {
+  const { row, state } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   if (state.working === null) agentFail('当前没有进行中的认领步骤或理解，不需要释放');
   const stepId = state.working;
-  const next = applyAction(state, { type: 'fail', message: input.message.trim().slice(0, 500) || '外部 Agent 未完成这一步' });
-  const savedRev = await saveState(db, row.id, row.revision, next, 'fail');
+
+  const attemptedPaths = (input.attemptedPaths ?? [])
+    .map((p) => p.trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, 8);
+  const decision = classifyBlockerReport({
+    message: input.message,
+    blockerTier: input.blockerTier,
+    attemptedPaths,
+  });
+
+  if (decision.isFalseBlocker) {
+    recordMetricEvent('ai_false_blocker', { route: 'mcp:fail_task_work' });
+    log('warn', 'mcp.false_blocker', {
+      taskId: row.id,
+      stepId: stepId || '',
+      tier: decision.tier,
+      attemptedCount: attemptedPaths.length,
+      allowPause: decision.allowPause,
+    });
+  }
+
+  if (!decision.allowPause) {
+    agentFail(
+      `已拦截 ${decision.tier} 假阻塞（任务锁保持认领状态，未暂停）：${decision.reason}。${decision.bypassSuggestion}`,
+    );
+  }
+
+  let committed;
+  try {
+    committed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'fail', message: input.message.trim().slice(0, 500) || '外部 Agent 未完成这一步' },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: false },
+    );
+  } catch (e) {
+    throw new AgentError(e instanceof Error ? e.message : '释放任务锁失败');
+  }
+  const next = committed.state;
+  const savedRev = committed.revision;
   if (stepId) {
     try {
       const { syncBridgeJobOnStepSettled, syncBridgeJobOnUnderstandSettled } = await import('./bridge.server');
@@ -657,36 +871,75 @@ export async function agentFailTaskWork({ db, userId }: Caller, input: { taskId:
       /* ignore */
     }
   }
+  try {
+    const { enqueueOwnerNotification } = await import('./bridge.server');
+    const failedStep = stepId && stepId !== 'understand' ? next.steps.find((s) => s.id === stepId) : null;
+    await enqueueOwnerNotification(db, userId, {
+      kind: 'step_failed',
+      taskId: row.id,
+      stepId: stepId || '',
+      taskTitle: row.title,
+      stepTitle: stepId === 'understand' ? '对齐理解与挑选 SOP' : (failedStep?.title ?? ''),
+      error: input.message.trim().slice(0, 500) || '外部 Agent 未完成这一步',
+    });
+  } catch {
+    /* 主动通知入队失败绝不阻断任务锁释放 */
+  }
   return {
     task_id: row.id,
     revision: savedRev,
     status: next.status,
     paused: next.paused,
     waiting_for: waitingFor(next),
+    attempted_paths_count: attemptedPaths.length,
+    triage: decision,
   };
 }
 
 export async function agentUpdateDraftItem(
   { db, userId }: Caller,
-  input: { taskId: string; revision: number; stepId: string; itemId: string; body: string; title?: string },
+  input: {
+    taskId: string;
+    revision: number;
+    stepId: string;
+    itemId: string;
+    body: string;
+    title?: string;
+    images?: { name: string; dataUrl: string }[];
+  },
 ) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+  const { row } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
+  const engineLabel = await resolveAntigravityEngineLabel(db);
   let next: TaskState;
+  let savedRev: number;
   try {
-    next = applyAction(state, {
-      type: 'editItem',
-      stepId: input.stepId,
-      itemId: input.itemId,
-      body: input.body.slice(0, 60000),
-      ...(input.title?.trim() ? { title: input.title.trim().slice(0, 300) } : {}),
-    });
+    const committed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      {
+        type: 'editItem',
+        stepId: input.stepId,
+        itemId: input.itemId,
+        body: input.body.slice(0, 60000),
+        engineLabel,
+        ...(input.title?.trim() ? { title: input.title.trim().slice(0, 300) } : {}),
+        ...(input.images !== undefined ? { images: input.images } : {}),
+      },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: false },
+    );
+    next = committed.state;
+    savedRev = committed.revision;
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '修改草稿卡片失败');
   }
-  const savedRev = await saveState(db, row.id, row.revision, next, 'editItem');
   try {
     const { syncBridgeJobOnReviseSettled } = await import('./bridge.server');
-    await syncBridgeJobOnReviseSettled({ db, userId }, { taskId: row.id, stepId: input.stepId, outcome: 'done', summary: input.body.slice(0, 240) });
+    await syncBridgeJobOnReviseSettled(
+      { db, userId },
+      { taskId: row.id, stepId: input.stepId, outcome: 'done', summary: input.body.slice(0, 240) },
+    );
   } catch {
     /* 同步外部会话状态失败不影响草稿保存 */
   }
@@ -700,10 +953,10 @@ export async function agentUpdateDraftItem(
 }
 
 export async function agentAttachTaskContext(
-  { db }: Caller,
+  { db, userId }: Caller,
   input: { taskId: string; revision: number; materialIds?: string[]; note?: string },
 ) {
-  const { row, state } = await loadTask(db, input.taskId, input.revision);
+  const { row } = await loadTaskForAgent(db, userId, input.taskId, input.revision);
   const rawIds = [...new Set((input.materialIds ?? []).map(validUuid))];
   let validIds: string[] = [];
   if (rawIds.length) {
@@ -715,20 +968,27 @@ export async function agentAttachTaskContext(
   const note = (input.note ?? '').trim().slice(0, 2000);
   if (!validIds.length && !note) agentFail('请至少提供要挂载的资料编号或补充说明');
 
-  let next: TaskState;
   try {
-    next = applyAction(state, { type: 'attach', ids: validIds, note });
+    const committed = await applyEngineActionWithMeta(
+      db,
+      userId,
+      row.id,
+      { type: 'attach', ids: validIds, note },
+      'agent',
+      { expectedRevision: row.revision, fileOutputs: false },
+    );
+    if (!committed.changed) {
+      return { task_id: row.id, revision: row.revision, attached_materials: 0, note_added: false };
+    }
+    return {
+      task_id: row.id,
+      revision: committed.revision,
+      attached_materials: validIds.length,
+      note_added: !!note,
+    };
   } catch (e) {
     throw new AgentError(e instanceof Error ? e.message : '现在不能补充资料');
   }
-  if (next === state) return { task_id: row.id, revision: row.revision, attached_materials: 0, note_added: false };
-  const savedRev = await saveState(db, row.id, row.revision, next, 'attach');
-  return {
-    task_id: row.id,
-    revision: savedRev,
-    attached_materials: validIds.length,
-    note_added: !!note,
-  };
 }
 
 // Re-export type constants for tool definitions
